@@ -1,0 +1,223 @@
+/// Turns names and queries into search tokens. The builder and the server both use this file, so
+/// a name and a query are always simplified the same way.
+namespace capillary.text
+
+/// Tokens of one text. `bytes[ends[i - 1]..ends[i]]` is token `i`; `from[i]..to[i]` is where it
+/// stood in the source text.
+pub struct Tokens {
+    pub bytes: std.bytes.Bytes,
+    pub ends: Vec<u32>,
+    pub from: Vec<u32>,
+    pub to: Vec<u32>,
+    /// The token stood inside parentheses.
+    pub aside: Vec<bool>,
+    /// Keep "ae", "oe" and "ue" as typed. Only for finding typos.
+    pub as_typed: bool,
+}
+
+pub fn Tokens.new() -> Tokens {
+    Tokens { bytes: std.bytes.Bytes.with_capacity(256), ends: [], from: [], to: [], aside: [], as_typed: false }
+}
+
+pub fn Tokens.clear(mut t: Tokens) {
+    t.bytes.clear()
+    t.ends.clear()
+    t.from.clear()
+    t.to.clear()
+    t.aside.clear()
+}
+
+pub fn Tokens.len(t: Tokens) -> u64 { t.ends.len() }
+
+@inline
+pub fn Tokens.start(t: Tokens, i: u64) -> u64 { if i == 0 { 0 } else { t.ends[i - 1].to_u64() } }
+
+pub fn Tokens.token(t: Tokens, i: u64) -> [u8] {
+    let lo = t.start(i)
+    let hi = t.ends[i].to_u64()
+    t.bytes.view_range(lo, hi)
+}
+
+@derive(Copy)
+priv struct Scalar { cp: u32, len: u64 }
+
+/// Reads one UTF-8 character. Broken bytes read as U+FFFD with length 1, so the caller always
+/// moves forward.
+@inline
+priv fn read_scalar(s: [u8], at: u64) -> Scalar {
+    let b0 = s[at].to_u32()
+    if b0 < 0x80 { return Scalar { cp: b0, len: 1 } }
+    let left = s.len() - at
+    if b0 >= 0xc2 && b0 < 0xe0 && left >= 2 {
+        return Scalar { cp: ((b0 & 0x1f) << 6) | (s[at + 1].to_u32() & 0x3f), len: 2 }
+    }
+    if b0 >= 0xe0 && b0 < 0xf0 && left >= 3 {
+        let cp = ((b0 & 0x0f) << 12) | ((s[at + 1].to_u32() & 0x3f) << 6) | (s[at + 2].to_u32() & 0x3f)
+        if cp >= 0x800 { return Scalar { cp, len: 3 } }
+    }
+    if b0 >= 0xf0 && b0 < 0xf5 && left >= 4 {
+        let cp = ((b0 & 0x07) << 18) | ((s[at + 1].to_u32() & 0x3f) << 12)
+            | ((s[at + 2].to_u32() & 0x3f) << 6) | (s[at + 3].to_u32() & 0x3f)
+        if cp >= 0x10000 { return Scalar { cp, len: 4 } }
+    }
+    Scalar { cp: 0xfffd, len: 1 }
+}
+
+/// 0 keeps the character, 1 ends the token, 2 drops the character, anything else is the UTF-8
+/// replacement packed little-endian.
+@inline
+priv fn fold(cp: u32) -> u32 {
+    if cp < 0x600 { return FOLD_80[(cp - 0x80).to_u64()] }
+    if cp >= 0x1e00 && cp < 0x2000 { return FOLD_1E00[(cp - 0x1e00).to_u64()] }
+    // Accents that stand on their own, in the rarer blocks.
+    if (cp >= 0x1ab0 && cp < 0x1b00) || (cp >= 0x1dc0 && cp < 0x1e00) || (cp >= 0x20d0 && cp < 0x2100) || (cp >= 0xfe20 && cp < 0xfe30) { return 2 }
+    // The signs for ohm, kelvin and ångström are letters.
+    if cp == 0x2126 { return 0x89cf }
+    if cp == 0x212a { return 'k' }
+    if cp == 0x212b { return 'a' }
+    if cp >= 0x2000 && cp < 0x2c00 { return 1 }
+    if cp >= 0x3000 && cp < 0x3004 { return 1 }
+    if cp == 0xfeff { return 2 }
+    if cp == 0xfffd { return 1 }
+    0
+}
+
+/// Appends the tokens of `s` to `t`.
+pub fn tokenize(s: [u8], mut t: Tokens) {
+    let at: u64 = 0
+    let start = t.bytes.len()
+    let from: u64 = 0
+    let depth: u64 = 0
+    while at < s.len() {
+        let b = s[at]
+        if b < 0x80 {
+            let is_word = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            let is_upper = b >= 'A' && b <= 'Z'
+            if is_word || is_upper {
+                if t.bytes.len() == start { from = at }
+                t.bytes.push_byte(if is_upper { b + 32 } else { b })
+            } else {
+                finish(mut t, start, from, at, depth > 0)
+                start = t.bytes.len()
+                if b == '(' { depth += 1 }
+                if b == ')' && depth > 0 { depth -= 1 }
+            }
+            at += 1
+            continue
+        }
+        let c = read_scalar(s, at)
+        let f = fold(c.cp)
+        if f == 1 {
+            finish(mut t, start, from, at, depth > 0)
+            start = t.bytes.len()
+        } else if f != 2 {
+            if t.bytes.len() == start { from = at }
+            if f == 0 {
+                t.bytes.push_bytes(s[at..at + c.len])
+            } else {
+                let rest = f
+                while rest != 0 {
+                    t.bytes.push_byte((rest & 0xff).to_u8())
+                    rest = rest >> 8
+                }
+            }
+        }
+        at += c.len
+    }
+    finish(mut t, start, from, s.len(), depth > 0)
+}
+
+priv const STRASSE: [u8; 7] = b"strasse"
+pub const MAX_TOKEN: u64 = 64
+
+/// Closes the token that began at `start`: German spelling, "Str." and joined street names.
+priv fn finish(mut t: Tokens, start: u64, from: u64, to: u64, aside: bool) {
+    if t.bytes.len() == start { return }
+    let len = if t.as_typed { t.bytes.len() - start } else { german(mut t.bytes, start) }
+    if len > MAX_TOKEN {
+        // Never leave half a character behind.
+        len = MAX_TOKEN
+        while t.bytes.byte(start + len) & 0xc0 == 0x80 { len -= 1 }
+        t.bytes.truncate(start + len)
+    }
+    let end = start + len
+    let cut: u64 = if ends_with(t.bytes, start, end, STRASSE) { 7 }
+        else if ends_with(t.bytes, start, end, b"str") { 3 }
+        else { 0 }
+    // "haupt|strasse", "haupt|str", "str". Short rests such as "bistr" stay whole.
+    if cut > 0 && (len == cut || len >= cut + 3) {
+        t.bytes.truncate(end - cut)
+        if len > cut { push_end(mut t, from, to, aside) }
+        t.bytes.push_bytes(STRASSE)
+        push_end(mut t, from, to, aside)
+        return
+    }
+    if len == 2 && t.bytes.byte(start) == 's' && t.bytes.byte(start + 1) == 't' {
+        t.bytes.truncate(start)
+        t.bytes.push_bytes(b"sankt")
+    }
+    push_end(mut t, from, to, aside)
+}
+
+priv fn push_end(mut t: Tokens, from: u64, to: u64, aside: bool) {
+    t.ends.push(t.bytes.len().to_u32())
+    t.from.push(from.to_u32())
+    t.to.push(to.to_u32())
+    t.aside.push(aside)
+}
+
+priv fn ends_with(b: std.bytes.Bytes, start: u64, end: u64, tail: [u8]) -> bool {
+    if end - start < tail.len() { return false }
+    std.bytes.eq(b.view_range(end - tail.len(), end), tail)
+}
+
+/// "ae", "oe" and "ue" become "a", "o" and "u", as in Lucene's German filter: "ue" stays after a
+/// vowel or "q" ("neue", "quelle"). Returns the new token length.
+priv fn german(mut b: std.bytes.Bytes, start: u64) -> u64 {
+    // 0: after a consonant, 1: after a vowel, 2: after a, o or u that may start an umlaut.
+    let state: u8 = 0
+    let out = start
+    let end = b.len()
+    for at in start..end {
+        let c = b.byte(at)
+        if c == 'e' && state == 2 {
+            state = 1
+            continue
+        }
+        state = if c == 'a' || c == 'o' { 2 }
+            else if c == 'u' { if state == 0 { 2 } else { 1 } }
+            else if c == 'e' || c == 'i' || c == 'q' || c == 'y' { 1 }
+            else { 0 }
+        b.set(out, c)
+        out += 1
+    }
+    b.truncate(out)
+    out - start
+}
+
+/// Number of letters, whatever their length in bytes.
+pub fn letters(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s { if b < 0x80 || b >= 0xc0 { n += 1 } }
+    n
+}
+
+/// Where the letter after the one at `at` begins.
+@inline
+pub fn next_letter(s: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && s[i] >= 0x80 && s[i] < 0xc0 { i += 1 }
+    i
+}
+
+/// A stable 64-bit hash (FNV-1a with a final mix), written into index files.
+@overflow(wrap)
+pub fn hash(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in b {
+        h = (h ^ x.to_u64()) * 0x100_0000_01b3
+    }
+    h = h ^ (h >> 32)
+    h = h * 0x9e37_79b9_7f4a_7c15
+    h ^ (h >> 29)
+}

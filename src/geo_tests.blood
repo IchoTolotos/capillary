@@ -1,0 +1,16 @@
+namespace capillary.geo
+
+test "distances match known values" {
+    // Cologne cathedral to Berlin Brandenburg Gate: about 477 km.
+    let d = distance(509413000, 69583000, 525163000, 133777000)
+    assert d > 460_000.0 && d < 495_000.0
+    // One thousandth of a degree of latitude is about 111 m.
+    let n = distance(500000000, 80000000, 500010000, 80000000)
+    assert n > 110.0 && n < 113.0
+}
+
+test "a point beside a line is measured to the line, not to its ends" {
+    let line: Vec<i32> = [500000000, 80000000, 500000000, 80200000]
+    let d = line_distance(500010000, 80100000, lon_scale(500010000), line)
+    assert d > 110.0 && d < 113.0
+}

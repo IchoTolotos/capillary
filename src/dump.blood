@@ -1,0 +1,604 @@
+/// Reads Photon dump lines (one JSON object per line) into compact rows.
+namespace capillary.dump
+
+/// Languages a name or a town can be shown in. `Local` is the untagged name.
+pub const LOCAL: u64 = 0
+pub const DE: u64 = 1
+pub const EN: u64 = 2
+pub const FR: u64 = 3
+pub const LANGS: u64 = 4
+/// Name tags after the four languages: names that find a place but are not displayed.
+pub const ALT: u32 = 4
+pub const OLD: u32 = 5
+
+pub const CITY: u64 = 0
+pub const DISTRICT: u64 = 1
+pub const LOCALITY: u64 = 2
+pub const COUNTY: u64 = 3
+pub const STATE: u64 = 4
+pub const PARTS: u64 = 5
+
+/// An area is a list of string numbers: country code, postcode, `PARTS` x `LANGS` names, then
+/// other place names that only help to find something.
+pub const AREA_CC: u64 = 0
+pub const AREA_POSTCODE: u64 = 1
+pub const AREA_NAMES: u64 = 2
+pub const AREA_OTHER: u64 = 2 + PARTS * LANGS
+
+pub const KIND_HOUSE: u8 = 0
+pub const KIND_STREET: u8 = 1
+pub const KIND_LOCALITY: u8 = 2
+pub const KIND_DISTRICT: u8 = 3
+pub const KIND_CITY: u8 = 4
+pub const KIND_COUNTY: u8 = 5
+pub const KIND_STATE: u8 = 6
+pub const KIND_COUNTRY: u8 = 7
+pub const KIND_OTHER: u8 = 8
+/// Islands and regions such as the Allgäu. The dump calls them "other", and so do our answers, but people
+/// look for them like for a town.
+pub const KIND_REGION: u8 = 9
+
+@derive(Copy)
+pub struct Bounds { pub west: i32, pub north: i32, pub east: i32, pub south: i32 }
+
+/// Anything with a name, except streets.
+@derive(Copy)
+pub struct Named {
+    pub names: u32,
+    pub area: u32,
+    pub lat: i32,
+    pub lon: i32,
+    pub bounds: Bounds,
+    /// Type in the top two bits (0 none, 1 node, 2 way, 3 relation), id below.
+    pub osm: u64,
+    pub tag: u32,
+    pub street: u32,
+    pub number: u32,
+    pub importance: u16,
+    pub kind: u8,
+}
+
+/// One street way. Its line is `points[first..first + 2 * count]`, latitude then longitude.
+@derive(Copy)
+pub struct Piece {
+    pub names: u32,
+    pub area: u32,
+    pub lat: i32,
+    pub lon: i32,
+    pub bounds: Bounds,
+    pub osm: u64,
+    pub tag: u32,
+    pub first: u64,
+    pub count: u32,
+    pub importance: u16,
+}
+
+@derive(Copy)
+pub struct House {
+    pub street: u32,
+    pub area: u32,
+    pub lat: i32,
+    pub lon: i32,
+    pub osm: u64,
+    pub number: u32,
+}
+
+/// What became of the places of one country.
+@derive(Copy)
+pub struct Counts {
+    pub places: u64 = 0,
+    pub named: u64 = 0,
+    pub pieces: u64 = 0,
+    pub houses: u64 = 0,
+    pub houses_without_street: u64 = 0,
+    pub nothing_to_find: u64 = 0,
+    /// The country is not wanted.
+    pub unwanted: u64 = 0,
+}
+
+/// One slot for every pair of letters, then one for places without a country.
+pub const LANDS: u64 = 26 * 26 + 1
+
+/// The slot of a country code; the last one if it is no pair of letters.
+pub fn land_of(code: [u8]) -> u64 {
+    if code.len() != 2 { return LANDS - 1 }
+    let a = std.text.ascii_lower(code[0])
+    let b = std.text.ascii_lower(code[1])
+    if a < 'a' || a > 'z' || b < 'a' || b > 'z' { return LANDS - 1 }
+    (a - 'a').to_u64() * 26 + (b - 'a').to_u64()
+}
+
+/// Places of one country.
+pub struct Rows {
+    /// By `land_of`; `LANDS` before the first place.
+    pub land: u64,
+    pub strings: capillary.intern.Interner,
+    pub areas: capillary.intern.Interner,
+    pub names: capillary.intern.Interner,
+    pub named: Vec<Named>,
+    pub pieces: Vec<Piece>,
+    pub points: Vec<i32>,
+    pub houses: Vec<House>,
+    pub counts: Counts,
+    /// Lines that are no places.
+    pub other_lines: u64,
+    /// Lines with places of several countries.
+    pub mixed_lines: u64,
+}
+
+pub fn Rows.new(slots: u64) -> Rows {
+    Rows {
+        land: LANDS,
+        strings: capillary.intern.Interner.new(slots),
+        areas: capillary.intern.Interner.new(slots),
+        names: capillary.intern.Interner.new(slots),
+        named: [],
+        pieces: [],
+        points: [],
+        houses: [],
+        counts: Counts {},
+        other_lines: 0,
+        mixed_lines: 0,
+    }
+}
+
+pub fn add_counts(mut to: Counts, c: Counts) {
+    to.places += c.places
+    to.named += c.named
+    to.pieces += c.pieces
+    to.houses += c.houses
+    to.houses_without_street += c.houses_without_street
+    to.nothing_to_find += c.nothing_to_find
+    to.unwanted += c.unwanted
+}
+
+/// Buffers one place needs while it is read. Reused for every line.
+priv struct Scratch {
+    text: std.bytes.Bytes,
+    key: std.bytes.Bytes,
+    names: std.bytes.Bytes,
+    area: Vec<u32>,
+    area_bytes: std.bytes.Bytes,
+    points: Vec<i32>,
+}
+
+priv fn Scratch.new() -> Scratch {
+    Scratch {
+        text: std.bytes.Bytes.new(),
+        key: std.bytes.Bytes.new(),
+        names: std.bytes.Bytes.new(),
+        area: [],
+        area_bytes: std.bytes.Bytes.new(),
+        points: [],
+    }
+}
+
+pub fn degrees(x: f64) -> i32 { std.f64.round(x * 10000000.0).to_i32() }
+
+priv fn kind_of(s: [u8]) -> u8 {
+    if std.bytes.eq(s, b"house") { return KIND_HOUSE }
+    if std.bytes.eq(s, b"street") { return KIND_STREET }
+    if std.bytes.eq(s, b"locality") { return KIND_LOCALITY }
+    if std.bytes.eq(s, b"district") { return KIND_DISTRICT }
+    if std.bytes.eq(s, b"city") { return KIND_CITY }
+    if std.bytes.eq(s, b"county") { return KIND_COUNTY }
+    if std.bytes.eq(s, b"state") { return KIND_STATE }
+    if std.bytes.eq(s, b"country") { return KIND_COUNTRY }
+    KIND_OTHER
+}
+
+/// Splits "city:de" into the part and the language; languages we do not keep give `.None`.
+priv fn language(suffix: [u8]) -> Option<u64> {
+    if std.bytes.eq(suffix, b"de") { return .Some(DE) }
+    if std.bytes.eq(suffix, b"en") { return .Some(EN) }
+    if std.bytes.eq(suffix, b"fr") { return .Some(FR) }
+    .None
+}
+
+/// Same mapping as Photon 1.3.0 (`PhotonDoc.ADDRESS_TYPE_LOOKUP`).
+priv fn part_of(key: [u8]) -> Option<u64> {
+    if std.bytes.eq(key, b"city") { return .Some(CITY) }
+    if std.bytes.eq(key, b"suburb") { return .Some(DISTRICT) }
+    if std.bytes.eq(key, b"neighbourhood") { return .Some(LOCALITY) }
+    if std.bytes.eq(key, b"county") { return .Some(COUNTY) }
+    if std.bytes.eq(key, b"state") || std.bytes.eq(key, b"province") { return .Some(STATE) }
+    .None
+}
+
+/// Reads every line of `text` into `rows`. `wanted` holds a mark for every country to keep, by `land_of`.
+/// The places of `text`, country after country as they come.
+pub fn read_lines(text: [u8], wanted: Vec<bool>) -> Vec<Rows> fails { std.json.Bad } {
+    let scratch = Scratch.new()
+    let done: Vec<Rows> = []
+    let rows = Rows.new(1 << 16)
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        if end == start || read_line(text[start..end], wanted, mut rows, mut scratch)? { continue }
+        done.push(std.mem.replace(mut rows, Rows.new(1 << 16)))
+        let _ = read_line(text[start..end], wanted, mut rows, mut scratch)?
+    }
+    done.push(move rows)
+    done
+}
+
+/// Returns false, with nothing taken, if the line is about another country than the rows.
+priv fn read_line(line: [u8], wanted: Vec<bool>, mut rows: Rows, mut scratch: Scratch) -> bool fails { std.json.Bad } {
+    let pull = std.json.Pull.new(line)
+    pull.enter_object()?
+    let is_place = false
+    let too_late = false
+    let taken = false
+    while pull.next_field_key()? is .Some(key) {
+        // Every line says first what it is. If not, it is counted, and the build fails.
+        if std.bytes.eq(key, b"content") && !is_place { too_late = true }
+        if std.bytes.eq(key, b"type") {
+            is_place = std.bytes.eq(pull.read_str_raw()?, b"Place")
+        } else if is_place && std.bytes.eq(key, b"content") {
+            pull.enter_array()?
+            while pull.next_elem_kind()? is .Some(_) {
+                if read_place(mut pull, wanted, mut rows, mut scratch)? {
+                    taken = true
+                    continue
+                }
+                if !taken { return false }
+                rows.mixed_lines += 1
+            }
+        } else {
+            pull.skip_value()?
+        }
+    }
+    if !is_place || too_late { rows.other_lines += 1 }
+    true
+}
+
+/// Returns false, with nothing taken, if the place is in another country than the rows.
+priv fn read_place(mut pull: std.json.Pull, wanted: Vec<bool>, mut rows: Rows, mut scratch: Scratch) -> bool fails { std.json.Bad } {
+    let kind = KIND_OTHER
+    let importance: f64 = 0.0
+    let number: u32 = 0
+    let street: u32 = 0
+    let osm_type: u64 = 0
+    let osm_id: u64 = 0
+    let tag_key: u32 = 0
+    let tag_value: u32 = 0
+    let lat: i32 = 0
+    let lon: i32 = 0
+    let bounds: Option<Bounds> = .None
+    scratch.names.clear()
+    scratch.points.clear()
+    scratch.area.clear()
+    for _i in 0..AREA_OTHER { scratch.area.push(0) }
+
+    pull.enter_object()?
+    while pull.next_field_key()? is .Some(key) {
+        if std.bytes.eq(key, b"object_type") {
+            let t = pull.read_str_raw()?
+            osm_type = if std.bytes.eq(t, b"N") { 1 } else if std.bytes.eq(t, b"W") { 2 } else { 3 }
+        } else if std.bytes.eq(key, b"object_id") {
+            osm_id = pull.read_u64()?
+        } else if std.bytes.eq(key, b"osm_key") {
+            tag_key = read_string(mut pull, mut rows, mut scratch)?
+        } else if std.bytes.eq(key, b"osm_value") {
+            tag_value = read_string(mut pull, mut rows, mut scratch)?
+        } else if std.bytes.eq(key, b"address_type") {
+            kind = kind_of(pull.read_str_raw()?)
+        } else if std.bytes.eq(key, b"importance") {
+            importance = pull.read_f64()?
+        } else if std.bytes.eq(key, b"housenumber") {
+            number = read_string(mut pull, mut rows, mut scratch)?
+        } else if std.bytes.eq(key, b"postcode") {
+            scratch.area[AREA_POSTCODE] = read_string(mut pull, mut rows, mut scratch)?
+        } else if std.bytes.eq(key, b"country_code") {
+            scratch.area[AREA_CC] = read_string(mut pull, mut rows, mut scratch)?
+        } else if std.bytes.eq(key, b"name") {
+            read_names(mut pull, mut rows, mut scratch)?
+        } else if std.bytes.eq(key, b"address") {
+            street = read_address(mut pull, mut rows, mut scratch)?
+        } else if std.bytes.eq(key, b"centroid") {
+            pull.enter_array()?
+            let _ = pull.next_elem_kind()?
+            lon = degrees(pull.read_f64()?)
+            let _ = pull.next_elem_kind()?
+            lat = degrees(pull.read_f64()?)
+            while pull.next_elem_kind()? is .Some(_) { pull.skip_value()? }
+        } else if std.bytes.eq(key, b"bbox") {
+            let v: [i32; 4] = [0, 0, 0, 0]
+            let n: u64 = 0
+            pull.enter_array()?
+            while pull.next_elem_kind()? is .Some(_) {
+                let x = degrees(pull.read_f64()?)
+                if n < 4 { v[n] = x }
+                n += 1
+            }
+            bounds = .Some(Bounds { west: v[0], north: v[1], east: v[2], south: v[3] })
+        } else if kind == KIND_STREET && std.bytes.eq(key, b"geometry") {
+            read_geometry(mut pull, mut scratch.points)?
+        } else {
+            pull.skip_value()?
+        }
+    }
+
+    let land = land_of(rows.strings.at(scratch.area[AREA_CC]))
+    if rows.land == LANDS { rows.land = land }
+    if rows.land != land { return false }
+    rows.counts.places += 1
+    if !wanted[land] {
+        rows.counts.unwanted += 1
+        return true
+    }
+    let box = bounds ?? Bounds { west: lon, north: lat, east: lon, south: lat }
+    let has_name = !scratch.names.is_empty()
+    if !has_name && number == 0 {
+        rows.counts.nothing_to_find += 1
+        return true
+    }
+    let osm = (osm_type << 62) | osm_id
+    let level = std.num.clamp(importance * 10000.0, 0.0, 65535.0).to_u16()
+    // Half of the map says "NY", the other half "New York".
+    let state = scratch.area[AREA_NAMES + STATE * LANGS]
+    if state != 0 && capillary.states.find(rows.strings.at(scratch.area[AREA_CC]), rows.strings.at(state)) is .Some(found) {
+        scratch.area[AREA_NAMES + STATE * LANGS] = rows.strings.add(std.bytes.of_str(found.1))
+    }
+    scratch.area_bytes.clear()
+    for id in scratch.area { scratch.area_bytes.push_u32_le(id) }
+    let area = rows.areas.add(scratch.area_bytes)
+    let tag = tag_number(mut rows, mut scratch, tag_key, tag_value)
+
+    if kind == KIND_OTHER && is_region(rows.strings.at(tag)) { kind = KIND_REGION }
+    if has_name {
+        // Towns and streets of two languages: "Alto Adige - Südtirol", "Pamplona / Iruña".
+        if kind != KIND_HOUSE && kind != KIND_OTHER { add_halves(mut rows, mut scratch) }
+        let names = rows.names.add(scratch.names)
+        if kind == KIND_STREET {
+            if scratch.points.is_empty() {
+                scratch.points.push(lat)
+                scratch.points.push(lon)
+            }
+            let first = rows.points.len()
+            rows.points.append_copy(scratch.points)
+            rows.pieces.push(Piece {
+                names, area, lat, lon, bounds: box, osm, tag,
+                first, count: (scratch.points.len() / 2).to_u32(), importance: level,
+            })
+            rows.counts.pieces += 1
+        } else {
+            rows.named.push(Named {
+                names, area, lat, lon, bounds: box, osm, tag, street, number, importance: level, kind,
+            })
+            rows.counts.named += 1
+        }
+    }
+    if number != 0 && kind != KIND_STREET {
+        if street != 0 {
+            rows.houses.push(House { street, area, lat, lon, osm, number })
+            rows.counts.houses += 1
+        } else {
+            rows.counts.houses_without_street += 1
+        }
+    }
+    true
+}
+
+/// The two halves of a name in two languages, or `.None`.
+pub fn halves(name: [u8]) -> Option<(u64, u64)> {
+    for i in 1..name.len().saturating_sub(3) {
+        if name[i] == ' ' && (name[i + 1] == '-' || name[i + 1] == '/') && name[i + 2] == ' ' { return .Some((i, i + 3)) }
+    }
+    .None
+}
+
+priv fn add_halves(mut rows: Rows, mut scratch: Scratch) {
+    let more: Vec<u32> = []
+    for k in 0..scratch.names.len() / 8 {
+        let id = std.bytes.load_u32_le(scratch.names, k * 8 + 4)
+        let name = rows.strings.at(id)
+        let .Some(cut) = halves(name) else { continue }
+        for half in 0..2 {
+            scratch.text.clear()
+            scratch.text.push_bytes(rows.strings.at(id)[if half == 0 { 0 } else { cut.1 }..if half == 0 { cut.0 } else { rows.strings.at(id).len() }])
+            more.push(rows.strings.add(std.bytes.trim_ascii(scratch.text)))
+        }
+    }
+    for id in more {
+        let known = id == 0
+        for k in 0..scratch.names.len() / 8 { if std.bytes.load_u32_le(scratch.names, k * 8 + 4) == id { known = true } }
+        if known { continue }
+        scratch.names.push_u32_le(ALT)
+        scratch.names.push_u32_le(id)
+    }
+}
+
+priv fn is_region(tag: [u8]) -> bool {
+    std.bytes.eq(tag, b"place\0region") || std.bytes.eq(tag, b"place\0island") || std.bytes.eq(tag, b"place\0archipelago")
+}
+
+/// "highway=residential" is stored as one string "highway\0residential".
+priv fn tag_number(mut rows: Rows, mut scratch: Scratch, key: u32, value: u32) -> u32 {
+    scratch.text.clear()
+    scratch.text.push_bytes(rows.strings.at(key))
+    scratch.text.push_byte(0)
+    scratch.text.push_bytes(rows.strings.at(value))
+    rows.strings.add(scratch.text)
+}
+
+priv fn read_string(mut pull: std.json.Pull, mut rows: Rows, mut scratch: Scratch) -> u32 fails { std.json.Bad } {
+    scratch.text.clear()
+    let s = pull.read_str_bytes(mut scratch.text)?
+    rows.strings.add(std.bytes.trim_ascii(s))
+}
+
+/// Names are stored as pairs of tag and string number, languages first.
+priv fn read_names(mut pull: std.json.Pull, mut rows: Rows, mut scratch: Scratch) fails { std.json.Bad } {
+    let shown: [u32; 4] = [0, 0, 0, 0]
+    let more: Vec<(u32, u32)> = []
+    let house_name: u32 = 0
+    pull.enter_object()?
+    while pull.next_field_key()? is .Some(key) {
+        if std.bytes.eq(key, b"addr:housename") {
+            house_name = read_string(mut pull, mut rows, mut scratch)?
+        } else if std.bytes.eq(key, b"name") {
+            shown[LOCAL] = read_string(mut pull, mut rows, mut scratch)?
+        } else if key.len() == 7 && std.bytes.eq(key[0..5], b"name:") && language(key[5..7]) is .Some(lang) {
+            shown[lang] = read_string(mut pull, mut rows, mut scratch)?
+        } else {
+            let tag: u32 = if std.bytes.eq(key, b"old_name") { OLD }
+                else if std.bytes.eq(key, b"alt_name") || std.bytes.eq(key, b"short_name")
+                    || std.bytes.eq(key, b"official_name") || std.bytes.eq(key, b"loc_name")
+                    || std.bytes.eq(key, b"int_name") || std.bytes.eq(key, b"reg_name")
+                    || std.bytes.eq(key, b"brand") || std.bytes.eq(key, b"ref") { ALT }
+                else if key.len() > 9 && std.bytes.eq(key[0..9], b"alt_name:")
+                    && language(key[9..key.len()]) is .Some(_) { ALT }
+                else { 0 }
+            if tag == 0 {
+                pull.skip_value()?
+                continue
+            }
+            scratch.text.clear()
+            let all = pull.read_str_bytes(mut scratch.text)?
+            // "Name one;Name two" holds several names.
+            let from: u64 = 0
+            while from <= all.len() {
+                let to = all.find_byte(from, all.len(), ';')
+                let id = rows.strings.add(std.bytes.trim_ascii(all[from..to]))
+                if id != 0 { more.push((tag, id)) }
+                from = to + 1
+            }
+        }
+    }
+    // "Rose Cottage" is the name of a house that has no other.
+    if shown[LOCAL] == 0 { shown[LOCAL] = house_name } else if house_name != 0 { more.push((ALT, house_name)) }
+    let seen: Vec<u32> = []
+    for lang in 0..LANGS {
+        let id = shown[lang]
+        if id == 0 || (lang != LOCAL && id == shown[LOCAL]) { continue }
+        scratch.names.push_u32_le(lang.to_u32())
+        scratch.names.push_u32_le(id)
+        seen.push(id)
+    }
+    // Old names last, else in the order of the dump.
+    for tag in [ALT, OLD] {
+        for x in more {
+            if x.0 != tag || seen.contains(x.1) { continue }
+            scratch.names.push_u32_le(tag)
+            scratch.names.push_u32_le(x.1)
+            seen.push(x.1)
+        }
+    }
+}
+
+/// Fills `scratch.area` and returns the street.
+priv fn read_address(mut pull: std.json.Pull, mut rows: Rows, mut scratch: Scratch) -> u32 fails { std.json.Bad } {
+    let street: u32 = 0
+    pull.enter_object()?
+    while pull.next_field_key()? is .Some(key) {
+        let colon = key.find_byte(0, key.len(), ':')
+        let base = key[0..colon]
+        let lang: Option<u64> = if colon == key.len() { .Some(LOCAL) } else { language(key[colon + 1..key.len()]) }
+        let .Some(l) = lang else {
+            pull.skip_value()?
+            continue
+        }
+        let part = part_of(base)
+        let is_street = std.bytes.eq(base, b"street")
+        if is_street && l != LOCAL {
+            pull.skip_value()?
+            continue
+        }
+        if pull.peek_kind()? is .Array {
+            pull.enter_array()?
+            while pull.next_elem_kind()? is .Some(_) {
+                let id = read_string(mut pull, mut rows, mut scratch)?
+                if id != 0 { scratch.area.push(id) }
+            }
+            continue
+        }
+        let id = read_string(mut pull, mut rows, mut scratch)?
+        if is_street {
+            street = id
+        } else if part is .Some(p) {
+            scratch.area[AREA_NAMES + p * LANGS + l] = id
+        } else if id != 0 {
+            scratch.area.push(id)
+        }
+    }
+    street
+}
+
+/// Collects all coordinates of a geometry as latitude, longitude.
+priv fn read_geometry(mut pull: std.json.Pull, mut points: Vec<i32>) fails { std.json.Bad } {
+    pull.enter_object()?
+    while pull.next_field_key()? is .Some(key) {
+        if std.bytes.eq(key, b"coordinates") { read_coordinates(pull.read_raw()?, mut points) } else { pull.skip_value()? }
+    }
+}
+
+/// Every "lon,lat" pair, however deeply nested: numbers simply alternate.
+priv fn read_coordinates(raw: [u8], mut points: Vec<i32>) {
+    let at: u64 = 0
+    let lon: Option<i32> = .None
+    while at < raw.len() {
+        let b = raw[at]
+        if (b >= '0' && b <= '9') || b == '-' {
+            let start = at
+            while at < raw.len() && raw[at] != ',' && raw[at] != ']' { at += 1 }
+            let x = degrees(std.num.parse_f64(std.bytes.to_str(raw[start..at]) ?? "") ?? 0.0)
+            if lon is .Some(l) {
+                points.push(x)
+                points.push(l)
+                lon = .None
+            } else {
+                lon = .Some(x)
+            }
+        } else {
+            at += 1
+        }
+    }
+}
+
+/// Adds `part`, read by one worker, to `all` of the same country. String, area and name numbers are translated.
+pub fn merge(mut all: Rows, part: Rows) {
+    let strings: Vec<u32> = Vec.with_capacity(part.strings.len())
+    for i in 0..part.strings.len() { strings.push(all.strings.add(part.strings.at(i.to_u32()))) }
+
+    let bytes = std.bytes.Bytes.new()
+    let areas: Vec<u32> = Vec.with_capacity(part.areas.len())
+    for i in 0..part.areas.len() {
+        let src = part.areas.at(i.to_u32())
+        bytes.clear()
+        for k in 0..src.len() / 4 { bytes.push_u32_le(strings[std.bytes.load_u32_le(src, k * 4).to_u64()]) }
+        areas.push(all.areas.add(bytes))
+    }
+    let names: Vec<u32> = Vec.with_capacity(part.names.len())
+    for i in 0..part.names.len() {
+        let src = part.names.at(i.to_u32())
+        bytes.clear()
+        for k in 0..src.len() / 8 {
+            bytes.push_u32_le(std.bytes.load_u32_le(src, k * 8))
+            bytes.push_u32_le(strings[std.bytes.load_u32_le(src, k * 8 + 4).to_u64()])
+        }
+        names.push(all.names.add(bytes))
+    }
+    for n in part.named {
+        all.named.push(Named {
+            names: names[n.names.to_u64()], area: areas[n.area.to_u64()], tag: strings[n.tag.to_u64()],
+            street: strings[n.street.to_u64()], number: strings[n.number.to_u64()], ..n
+        })
+    }
+    let base = all.points.len()
+    for p in part.pieces {
+        all.pieces.push(Piece {
+            names: names[p.names.to_u64()], area: areas[p.area.to_u64()], tag: strings[p.tag.to_u64()],
+            first: p.first + base, ..p
+        })
+    }
+    all.points.append_copy(part.points)
+    for h in part.houses {
+        all.houses.push(House {
+            street: strings[h.street.to_u64()], area: areas[h.area.to_u64()], number: strings[h.number.to_u64()], ..h
+        })
+    }
+    all.land = part.land
+    add_counts(mut all.counts, part.counts)
+}

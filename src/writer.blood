@@ -1,0 +1,81 @@
+/// Writes a file of numbered sections, one after another, and remembers where they are.
+namespace capillary.build
+
+pub linear struct Writer {
+    fd: std.os.Fd,
+    /// Bytes before `pending`.
+    at: u64,
+    pending: std.bytes.Bytes,
+    spans: Vec<capillary.index.Span>,
+    open_at: u64,
+}
+
+priv const FLUSH: u64 = 4 << 20
+
+pub fn Writer.open(path: str) -> Writer needs { std.sys.Fs } fails { std.sys.IoError } {
+    Writer { fd: std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?, at: 0, pending: std.bytes.Bytes.with_capacity(FLUSH + 65536), spans: [], open_at: 0 }
+}
+
+pub fn Writer.close(move w: Writer) -> Vec<capillary.index.Span> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written = try w.drain(true)
+    let Writer { fd, spans, .. } = move w
+    let closed = try std.sys.Fs.close(move fd)
+    written?
+    closed?
+    spans
+}
+
+pub fn Writer.begin(mut w: Writer, section: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    while (w.at + w.pending.len()) % 64 != 0 { w.pending.push_byte(0) }
+    w.open_at = w.at + w.pending.len()
+    while w.spans.len() <= section { w.spans.push(capillary.index.Span { at: 0, len: 0 }) }
+    w.drain(false)?
+}
+
+pub fn Writer.end(mut w: Writer, section: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.spans[section] = capillary.index.Span { at: w.open_at, len: w.at + w.pending.len() - w.open_at }
+    w.drain(false)?
+}
+
+/// Leaves room for a section of `len` bytes that others write, and returns where it begins.
+pub fn Writer.leave(mut w: Writer, section: u64, len: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.begin(section)?
+    w.drain(true)?
+    w.at += len
+    w.end(section)?
+    w.open_at
+}
+
+@inline
+pub fn Writer.u32(mut w: Writer, x: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.pending.push_u32_le(x)
+    if w.pending.len() >= FLUSH { w.drain(true)? }
+}
+
+@inline
+pub fn Writer.u64(mut w: Writer, x: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.pending.push_u64_le(x)
+    if w.pending.len() >= FLUSH { w.drain(true)? }
+}
+
+pub fn Writer.bytes(mut w: Writer, x: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.pending.push_bytes(x)
+    if w.pending.len() >= FLUSH { w.drain(true)? }
+}
+
+/// Sorts the numbers, writes them as a section and forgets them.
+pub fn Writer.numbers(mut w: Writer, section: u64, mut list: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    list.sort_u64()
+    w.begin(section)?
+    for x in list { w.u64(x)? }
+    w.end(section)?
+    list.clear()
+}
+
+pub fn Writer.drain(mut w: Writer, always: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (!always && w.pending.len() < FLUSH) || w.pending.is_empty() { return }
+    let n = std.sys.Fs.write_at(w.fd, w.at, w.pending)?
+    assert n == w.pending.len()
+    w.at += n
+    w.pending.clear()
+}

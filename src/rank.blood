@@ -1,0 +1,147 @@
+/// The ranking rules, in one place. Points are whole numbers, so every run gives the same order.
+namespace capillary.rank
+
+/// Which kind of place wins when names fit equally well. `tag` is stored as "place\0town". The builder writes
+/// these points into the index.
+pub fn kind_points(kind: u8, tag: [u8]) -> u64 {
+    if kind == capillary.dump.KIND_COUNTRY { return 260 }
+    // Less than for a town: "Freiburg" is the town in the Breisgau before the canton in Switzerland.
+    if kind == capillary.dump.KIND_STATE { return 200 }
+    if kind == capillary.dump.KIND_CITY {
+        // The importance of many a French village is that of a town elsewhere.
+        if std.bytes.eq(tag, b"place\0city") { return 280 }
+        if std.bytes.eq(tag, b"place\0town") { return 260 }
+        if std.bytes.eq(tag, b"place\0village") || std.bytes.eq(tag, b"place\0hamlet") { return 200 }
+        // Some counties are on the map twice, once as a "city".
+        if std.bytes.eq(tag, b"place\0county") { return 90 }
+        return 220
+    }
+    if kind == capillary.dump.KIND_REGION { return 220 }
+    // A lake or mountain range as well-known as a village of the same name comes first: "Bodensee".
+    if kind == capillary.dump.KIND_OTHER && is_landscape(tag) { return 150 }
+    if kind == capillary.dump.KIND_COUNTY { return 90 }
+    if kind == capillary.dump.KIND_DISTRICT { return 120 }
+    if kind == capillary.dump.KIND_LOCALITY { return 90 }
+    if kind == capillary.dump.KIND_STREET { return 60 }
+    0
+}
+
+/// Lakes, rivers, mountains and nature parks.
+priv fn is_landscape(tag: [u8]) -> bool {
+    std.bytes.starts_with(tag, b"water\0") || std.bytes.starts_with(tag, b"natural\0") || std.bytes.eq(tag, b"waterway\0river")
+        || std.bytes.eq(tag, b"boundary\0protected_area") || std.bytes.eq(tag, b"boundary\0national_park")
+}
+
+/// Importance 0 to 1 (stored as 0 to 10,000) gives up to 1,000 points.
+pub fn importance_points(importance: u16) -> u64 { std.num.min(importance.to_u64(), 10_000) / 10 }
+
+/// A name that fits completely.
+pub const NAME_POINTS: u64 = 600
+/// While a word is unfinished: for every letter still missing, but never more than for ten. So "Si" offers the
+/// well-known Siegen before the short Silz.
+pub const MISSING_LETTER_PENALTY: u64 = 20
+pub const MOST_MISSING_LETTERS: u64 = 10
+/// The whole query is found in the name, not only in the town or country around it.
+pub const SHARE_POINTS: u64 = 200
+/// The name is exactly what was typed: "Plaue" before "Plauen". Less if more was typed.
+pub const WHOLE_POINTS: u64 = 100
+/// All of several words are the name and the name has no others: "County Cork" is the county, not the city of Cork
+/// in it. Not if `APART_PENALTY` applies.
+pub const EVERY_WORD_POINTS: u64 = 420
+/// For a single building less: "Potsdam Babelsberg" is the district, not a stop of that name.
+pub const EVERY_WORD_HOUSE_POINTS: u64 = 300
+/// For every word that is the town, district or postcode around the place. A county that only
+/// contains the word ("Marburg-Biedenkopf") gets nothing.
+pub const TOWN_POINTS: u64 = 60
+/// Name and query begin with the same word: "Sussex Road 60 Haywards Heath" is not Haywards Road in West Sussex.
+pub const FIRST_POINTS: u64 = 40
+/// "Paris" is the city before the "Faubourg de Paris" in Valenciennes.
+pub const PART_PENALTY: u64 = 20
+/// For every word found only in the street of a named place.
+pub const BESIDE_PENALTY: u64 = 150
+/// But never for more words than this: some streets have long names.
+pub const MOST_BESIDE: u64 = 3
+/// Words like "am Main" were left out by the user.
+pub const SHORTENED_PENALTY: u64 = 30
+/// Spelled exactly as typed. Whoever types accents means them: "Mureș" is not the French "Mûres".
+pub fn spelling_points(query: [u8]) -> u64 {
+    for b in query { if b >= 0x80 { return 80 } }
+    15
+}
+/// The exact house was found.
+pub const HOUSE_POINTS: u64 = 400
+/// "39" for "727/39", if another street has the plain 39.
+pub const SECOND_NUMBER_PENALTY: u64 = 20
+/// Same number, other letter: "7" for "7b".
+pub const HOUSE_CLOSE_POINTS: u64 = 100
+/// The query has a house number that the street does not have.
+pub const NO_HOUSE_PENALTY: u64 = 150
+pub const TYPO_PENALTY: u64 = 150
+/// On top of that if the word as typed exists: "Ruhr" is hardly a typo for "Rohr".
+pub const KNOWN_WORD_PENALTY: u64 = 250
+/// The town stands between two words of the name: "Via Udine 12, Bicinicco" is not "Via Bicinicco 12, Udine".
+pub const GAP_PENALTY: u64 = 100
+/// The words of a street were typed in another order or with a comma between them: "High Street, Oxford" is not the High Oxford Street
+/// of another town.
+pub const APART_PENALTY: u64 = 200
+/// Two words were typed as one, or one as two: "Bötzow Viertel".
+pub const SPACE_PENALTY: u64 = 60
+/// One word of the query fits nowhere.
+pub const MISSING_PENALTY: u64 = 300
+/// On top of that for a known word, more the rarer it is, for every halving of the number of its entries: in "Wiesenstraße, Braunschweig,
+/// Stadt" it is "Stadt" that can go.
+pub const RARE_PENALTY: u64 = 15
+/// A connecting word ("in", "am") that the name does not have. Not nothing: "Am Weinberg" is another street
+/// than "Weinberg".
+pub const FILLER_PENALTY: u64 = 60
+/// "Weststraße" was typed, but the name has "straße" behind another word.
+pub const TORN_PENALTY: u64 = 100
+/// For a number after the house number, like a floor.
+pub const OTHER_NUMBER_PENALTY: u64 = 50
+/// For a number before the one that was taken as the house number.
+pub const EARLIER_NUMBER_PENALTY: u64 = 150
+pub const OLD_NAME_PENALTY: u64 = 150
+pub const ALT_NAME_PENALTY: u64 = 30
+/// Only the translated name fits. Everybody says Mailand, but few know that a village in Poland was once called
+/// Sophienthal, so it stands behind the Sophienthal in Franconia. Less the better known the place is.
+pub fn translated_penalty(importance: u16) -> u64 { std.num.min(6_000u64.saturating_sub(importance.to_u64()) / 50, 50) }
+/// Germany, Austria and Switzerland win between otherwise equal places.
+pub const HOME_POINTS: u64 = 100
+/// At the given point; half of it 20 km away.
+pub const NEAR_POINTS: f64 = 500.0
+pub const NEAR_HALF_METRES: f64 = 20_000.0
+/// The postcode is not the one of the place. Maps and registers often differ there.
+pub const WRONG_CODE_PENALTY: u64 = 150
+/// Below this, an answer is poor enough to look for typos as well.
+pub const WEAK_ANSWER: i64 = 900
+
+/// Points for a name of `total` letters of which `typed` were typed. `growing` letters are missing only because the
+/// last word is unfinished.
+pub fn name_points(typed: u64, growing: u64, total: u64) -> u64 {
+    let all = std.num.max(total, 1)
+    // The most lies somewhere in between if few letters are missing, see `most_name_points`.
+    NAME_POINTS * std.num.min(typed + growing, all) / all - std.num.min(growing, MOST_MISSING_LETTERS) * MISSING_LETTER_PENALTY * std.num.min(typed + growing, all) / all
+}
+
+/// The most `name_points` can give when up to `missing` letters may belong to the unfinished word. Exact, because
+/// thousands of streets share a name: with one point too much, a search would have to look at all of them.
+pub fn most_name_points(typed: u64, missing: u64, total: u64) -> u64 {
+    // From ten missing letters on, every further one of them that belongs to the word gives more.
+    let most = name_points(typed, missing, total)
+    for growing in 0..std.num.min(missing, MOST_MISSING_LETTERS + 1) { most = std.num.max(most, name_points(typed, growing, total)) }
+    most
+}
+
+test "no name gets more points than the search expects" {
+    for total in 1..80 {
+        for typed in 1..total + 1 {
+            let most = most_name_points(typed, total - typed, total)
+            let reached = false
+            for growing in 0..total - typed + 1 {
+                assert name_points(typed, growing, total) <= most
+                if name_points(typed, growing, total) == most { reached = true }
+            }
+            assert reached
+        }
+    }
+}

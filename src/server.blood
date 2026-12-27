@@ -1,0 +1,611 @@
+/// The HTTP server: `/api`, `/reverse` and `/status`.
+///
+/// Usage: capillary-server INDEX PORT LOOPS STATE_DIR NAME
+///
+/// Every loop has its own mapping of the index file and its own buffers; the system keeps the
+/// file in memory once. A crash ends the whole process, so two processes share the port, and each
+/// writes down the requests it works on. After a crash, every one of those requests is tried again
+/// alone in a separate process. Those that crash again are refused from then on, by both processes,
+/// until the program or the index changes. A request that never ends is ended like a crash.
+namespace capillary.server
+
+/// One record per loop: hash of path and query, their length, a counter, then their text. After the
+/// records follows one more block of that size: the number of refused requests, then their hashes.
+priv const RECORD: u64 = 4096
+/// Longer requests are not answered, so a record always holds the whole request.
+priv const LONGEST_TARGET: u64 = 4000
+priv const TEXT_AT: u64 = 24
+priv const MOST_REFUSED: u64 = RECORD / 8 - 1
+/// The work limit of a search ends it after a small part of a second. Longer means it hangs.
+priv const HANGS_NS: u64 = 10_000_000_000
+/// So long a loop may take to end when the server stops.
+priv const STOPS_NS: u64 = 5_000_000_000
+priv const VERSION: str = "capillary 0.6.0"
+
+/// Counters of one loop, eight bytes each. Only that loop writes them.
+priv const COUNTERS: u64 = 512
+priv const SEARCHES: u64 = 0
+priv const REVERSES: u64 = 1
+priv const BAD: u64 = 2
+priv const REFUSED: u64 = 3
+priv const EMPTY: u64 = 4
+priv const INCOMPLETE: u64 = 5
+priv const TIME: u64 = 6
+/// Answers by duration, up to `STEPS_US` each, then the slower ones.
+priv const STEPS: u64 = 7
+priv const STEPS_US: [u64; 11] = [100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 1_000_000]
+priv const REPORT_NS: u64 = 15_000_000_000
+
+priv linear struct Loop {
+    map: std.ReadMap,
+    layout: capillary.index.Layout,
+    searcher: capillary.search.Searcher,
+    body: std.bytes.Bytes,
+    record: std.SharedRwHandle,
+    record_at: u64,
+    refused_at: u64,
+    counters: std.SharedRwHandle,
+    counters_at: u64,
+    /// A word that surely finds something.
+    sample: u32,
+    fault: Option<str>,
+}
+
+/// The loop as the web server calls it. A trait could not pass on the right to load parts of the index. Every loop
+/// has its own layer, so nobody ever waits for the lock.
+priv layer Handling(held: view std.sync.Mutex<Loop>): http.ConnHandler needs { capillary.paging.Ahead } {
+    fn check_head(head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if head.method is .Get { return true }
+        http.write_bytes_response(mut tx, 405, "application/json", b"{\"message\":\"Only GET is supported.\"}", date, true)
+        false
+    }
+
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        held.with { mut l =>
+            let target = rx[req.head.target.off..req.head.target.off + req.head.target.len]
+            let status = answer(mut l, target)
+            http.write_bytes_response(mut tx, status, "application/json", l.body, date, close)
+        }
+    }
+}
+
+priv fn message(mut body: std.bytes.Bytes, s: str) {
+    body.clear()
+    body.push_str("{\"message\":")
+    std.json.push_str_with(mut body, s, .{})
+    body.push_byte('}')
+}
+
+/// Fills `h.body` and returns the HTTP status.
+priv fn answer(mut h: Loop, target: [u8]) -> u16 needs { capillary.paging.Ahead } {
+    h.body.clear()
+    if target.len() > LONGEST_TARGET {
+        message(mut h.body, "The request is too long.")
+        return 414
+    }
+    let cut = target.find_byte(0, target.len(), '?')
+    let path = target[0..cut]
+    let query = if cut < target.len() { target[cut + 1..target.len()] } else { target[cut..cut] }
+    let is_search = std.bytes.eq(path, b"/api") || std.bytes.eq(path, b"/api/")
+    let is_reverse = std.bytes.eq(path, b"/reverse") || std.bytes.eq(path, b"/reverse/")
+    if std.bytes.eq(path, b"/status") { return write_status(mut h) }
+    if !is_search && !is_reverse {
+        message(mut h.body, "Not found.")
+        return 404
+    }
+    let key = capillary.text.hash(target)
+    if is_refused(h.record, h.refused_at, key) {
+        count(h, REFUSED, 1)
+        message(mut h.body, "This request stopped the server before and is refused.")
+        return 503
+    }
+    note(h.record, h.record_at, key, target)
+    let start = std.perf.now_ns()
+    let status = work(mut h, query, is_reverse)
+    note(h.record, h.record_at, 0, b"")
+    let took = std.perf.now_ns() - start
+    count(h, if is_reverse { REVERSES } else { SEARCHES }, 1)
+    if status != 200 { count(h, BAD, 1) } else if h.searcher.hits.is_empty() { count(h, EMPTY, 1) }
+    if status == 200 && !is_reverse && h.searcher.cut_short { count(h, INCOMPLETE, 1) }
+    count(h, TIME, took)
+    let step: u64 = 0
+    while step < STEPS_US.len() && took > STEPS_US[step] * 1000 { step += 1 }
+    count(h, STEPS + step, 1)
+    status
+}
+
+priv fn count(h: Loop, what: u64, n: u64) {
+    let .Some(pin) = h.counters.try_pin() else { return }
+    let at = h.counters_at + what * 8
+    let _ = pin.store_u64_le(at, pin.load_u64_le(at) + n)
+    pin.release()
+}
+
+/// Writes the counters of all loops as a Prometheus text file. Numbers only, never what was searched.
+priv fn report(file: str, name: str, counters: std.SharedRwHandle, loops: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(pin) = counters.try_pin() else { return }
+    let sum: [u64; 24] = [0u64; 24]
+    for i in 0..loops { for k in 0..24 { sum[k] += pin.load_u64_le(i * COUNTERS + k * 8) } }
+    pin.release()
+    let out = std.bytes.Bytes.new()
+    let label = "process=\"$name\""
+    out.push_str("# TYPE capillary_requests_total counter\n")
+    out.push_str("capillary_requests_total{$label,path=\"api\"} ${sum[SEARCHES]}\n")
+    out.push_str("capillary_requests_total{$label,path=\"reverse\"} ${sum[REVERSES]}\n")
+    let names: [(view str, u64); 4] = [("bad_requests", BAD), ("refused", REFUSED), ("empty_results", EMPTY), ("incomplete_results", INCOMPLETE)]
+    for n in names { out.push_str("# TYPE capillary_${n.0}_total counter\ncapillary_${n.0}_total{$label} ${sum[n.1]}\n") }
+    out.push_str("# TYPE capillary_duration_seconds histogram\n")
+    let below: u64 = 0
+    for i in 0..STEPS_US.len() {
+        below += sum[STEPS + i]
+        out.push_str("capillary_duration_seconds_bucket{$label,le=\"${STEPS_US[i].to_f64() / 1_000_000.0}\"} $below\n")
+    }
+    below += sum[STEPS + STEPS_US.len()]
+    out.push_str("capillary_duration_seconds_bucket{$label,le=\"+Inf\"} $below\n")
+    out.push_str("capillary_duration_seconds_sum{$label} ${sum[TIME].to_f64() / 1_000_000_000.0}\n")
+    out.push_str("capillary_duration_seconds_count{$label} $below\n")
+    // `Fs.write` would make it private, but the collector runs as another user.
+    let fd = std.sys.Fs.open("$file.part", std.sys.OpenHow.Truncate)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.Fs.write_all(fd, out)?
+    std.sys.Fs.rename("$file.part", file)?
+}
+
+priv fn work(mut h: Loop, query: [u8], is_reverse: bool) -> u16 needs { capillary.paging.Ahead } {
+    let params = try capillary.params.read(query, is_reverse)
+    let p = match move params {
+        .Ok(p) => p,
+        .Err(e) => {
+            let text = match e {
+                .Unknown { name } => "Unknown query parameter '$name'.",
+                .Invalid { name } => "Invalid value for query parameter '$name'.",
+                .Missing { name } => "Missing query parameter '$name'.",
+            }
+            message(mut h.body, text)
+            return 400
+        },
+    }
+    if h.fault is .Some(word) { fail_on_purpose(word, p.query) }
+    let db = capillary.index.Db { d: h.map.view_of(), l: h.layout }
+    if is_reverse {
+        h.searcher.fetcher.begin(std.perf.now_ns())
+        if p.request.near is .Some(point) {
+            capillary.reverse.nearest(db, point, p.request.limit, p.request.kinds, mut h.searcher.fetcher, mut h.searcher.hits)
+        }
+    } else {
+        capillary.search.search(db, p.query, p.request, mut h.searcher)
+    }
+    let cut_short = !is_reverse && h.searcher.cut_short
+    capillary.reply.features(db, h.searcher.hits, p.request.lang, cut_short, mut h.searcher.fetcher, mut h.body)
+    h.searcher.tidy()
+    200
+}
+
+/// Only for tests of the restart: a checked overflow, like a real mistake in the code, or an endless loop.
+@inline(never)
+priv fn fail_on_purpose(fault: str, query: [u8]) {
+    let text = std.bytes.of_str(fault).view_of()
+    let colon = text.find_byte(0, text.len(), ':')
+    if colon == text.len() || !std.bytes.eq(text[colon + 1..text.len()], query) { return }
+    let n = query.len()
+    while std.bytes.eq(text[0..colon], b"hang") { n = n.black_box() }
+    let x = std.u64.MAX - n.black_box() + 1
+    let _ = (x + n.black_box()).black_box()
+}
+
+/// Says "Ok" only after a real search worked.
+priv fn write_status(mut h: Loop) -> u16 needs { capillary.paging.Ahead } {
+    let db = capillary.index.Db { d: h.map.view_of(), l: h.layout }
+    let sample = db.term(h.sample)
+    capillary.search.search(db, sample, capillary.search.Request { limit: 1 }, mut h.searcher)
+    let ok = !h.searcher.hits.is_empty()
+    h.body.push_str("{\"status\":\"")
+    h.body.push_str(if ok { "Ok" } else { "Error" })
+    h.body.push_str("\",\"import_date\":\"")
+    h.body.push_bytes(capillary.index.data_date(db.d))
+    h.body.push_str("\",\"version\":\"")
+    h.body.push_str(VERSION)
+    h.body.push_str("\",\"entries\":")
+    h.body.push_u64(db.l.docs)
+    h.body.push_str(",\"houses\":")
+    h.body.push_u64(db.l.houses)
+    h.body.push_byte('}')
+    if ok { 200 } else { 500 }
+}
+
+/// Writes the request into this loop's record. It is plain memory backed by a file, so it survives a
+/// crash of the process and costs no system call.
+priv fn note(record: std.SharedRwHandle, at: u64, key: u64, target: [u8]) {
+    let .Some(pin) = record.try_pin() else { return }
+    if key != 0 {
+        let n = std.num.min(target.len(), LONGEST_TARGET)
+        let _ = pin.store_u64_le(at + 8, n)
+        let i: u64 = 0
+        while i < n {
+            let word: u64 = 0
+            for k in 0..8 { if i + k < n { word |= target[i + k].to_u64() << (k * 8) } }
+            let _ = pin.store_u64_le(at + TEXT_AT + i, word)
+            i += 8
+        }
+    }
+    let _ = pin.store_u64_le(at + 16, pin.load_u64_le(at + 16) + 1)
+    let _ = pin.store_u64_le(at, key)
+    pin.release()
+}
+
+priv fn is_refused(record: std.SharedRwHandle, at: u64, key: u64) -> bool {
+    let .Some(pin) = record.try_pin() else { return false }
+    let found = false
+    for i in 0..std.num.min(pin.load_u64_le(at), MOST_REFUSED) { if pin.load_u64_le(at + 8 + i * 8) == key { found = true } }
+    pin.release()
+    found
+}
+
+/// Requests this process was working on when it ended, as text.
+priv fn suspects(record: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    // The last block holds the refused requests.
+    while at + RECORD * 2 <= record.len() {
+        let n = std.num.min(std.bytes.load_u64_le(record, at + 8), LONGEST_TARGET)
+        let key = std.bytes.load_u64_le(record, at)
+        // A damaged record or one from another version does not match its hash.
+        if key != 0 && key == capillary.text.hash(record[at + TEXT_AT..at + TEXT_AT + n]) {
+            let text = std.text.from_utf8_lossy(record[at + TEXT_AT..at + TEXT_AT + n])
+            if !out.contains(text) { out.push(text) }
+        }
+        at += RECORD
+    }
+    out
+}
+
+/// Tries every suspect alone and adds the guilty ones to the list on disk, which both processes use.
+priv fn learn_from_crash(list: str, build: str, name: str, record: [u8], path: str, fault: Option<str>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, NoTrial }
+{
+    // With another program or index the mistake may be gone. A full list starts again as well: an old
+    // guilty request then costs one more crash, but no request can crash the server for ever.
+    if !same_build(list, build)? || lines(list)? > MOST_REFUSED { std.sys.Fs.write(list, std.bytes.of_str("$build\n"))? }
+    let guilty = std.bytes.Bytes.new()
+    let all = suspects(record)
+    for target in all {
+        let command = std.sys.command("/proc/self/exe")
+        std.sys.arg(mut command, "--try")
+        std.sys.arg(mut command, path)
+        std.sys.arg(mut command, target)
+        if fault is .Some(word) { std.sys.arg(mut command, word) }
+        command.timeout_ns = HANGS_NS
+        let ends = trial(command)?
+        std.sys.Stdio.eprintln("server $name: tried after a crash: ${if ends { "harmless" } else { "refused from now on, see $list" }}")
+        if !ends && !listed(list, target)? {
+            guilty.push_str(target)
+            guilty.push_byte('\n')
+        }
+    }
+    if guilty.is_empty() { return }
+    let fd = std.sys.Fs.open(list, std.sys.OpenHow.Append)?
+    let wrote = try std.sys.Fs.write_all(fd, guilty)
+    std.sys.Fs.close(move fd)?
+    wrote?
+}
+
+/// The trial itself could not run, so nobody is guilty and nobody is cleared.
+priv struct NoTrial { code: u8 }
+
+/// Whether the request ends well when it is alone. Guilty is a trap, a signal or a request that never ends.
+priv fn trial(command: std.sys.Command) -> bool needs { std.sys.Process } fails { std.sys.IoError, NoTrial } {
+    let result = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { path, kind } => {
+            if kind is .TimedOut { return false }
+            fail std.sys.IoError { path, kind }
+        },
+    }
+    match result.status {
+        .Code { code: 0 } => true,
+        .Code { code: 101 } | .Signal { .. } => false,
+        .Code { code } => fail NoTrial { code },
+        .Unknown => fail NoTrial { code: 255 },
+    }
+}
+
+/// The list of refused requests; empty if somebody deleted it to allow them again.
+priv fn read_list(list: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(list) catch {
+        std.sys.IoError { path, kind } => {
+            if kind is .NotFound { return [] }
+            fail std.sys.IoError { path, kind }
+        },
+    }
+}
+
+priv fn lines(list: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for b in read_list(list)? { if b == '\n' { n += 1 } }
+    n
+}
+
+/// The list belongs to one program and one index: they are its first line.
+priv fn same_build(list: str, build: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = read_list(list)?
+    if text.is_empty() { return false }
+    let at: u64 = 0
+    let end = std.bytes.next_line(text, mut at)
+    std.bytes.eq(text.view_of()[0..end], std.bytes.of_str(build))
+}
+
+priv fn listed(list: str, target: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = read_list(list)?
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        if std.bytes.eq(text.view_of()[start..end], std.bytes.of_str(target)) { return true }
+    }
+    false
+}
+
+/// Copies the hashes of all refused requests to where the loops read them. Returns the list's length.
+priv fn load_refused(list: str, record: std.SharedRwHandle, record_at: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let text = read_list(list)?
+    let .Some(pin) = record.try_pin() else { return 0 }
+    let at: u64 = 0
+    // The first line names the program and the index.
+    if !text.is_empty() { let _ = std.bytes.next_line(text, mut at) }
+    let n: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        if end == start { continue }
+        if n == MOST_REFUSED { break }
+        let _ = pin.store_u64_le(record_at + 8 + n * 8, capillary.text.hash(text.view_of()[start..end]))
+        n += 1
+    }
+    let _ = pin.store_u64_le(record_at, n)
+    pin.release()
+    text.len()
+}
+
+/// Waits for the end. Meanwhile it takes over what the other process refuses, and ends this process if
+/// a loop hangs: the restart then finds out why.
+priv fn watch(list: str, name: str, metrics: str, counts: std.SharedRwHandle, record: std.SharedRwHandle, loops: u64, seen: u64, signals: std.sys.SignalWatcher, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process } fails { std.sys.IoError }
+{
+    let length = seen
+    let counters: Vec<u64> = Vec.filled(loops, 0u64)
+    let since: Vec<u64> = Vec.filled(loops, std.perf.now_ns())
+    let reported: u64 = 0
+    while !failed.load(std.sync.Ordering.Acquire) {
+        if reported == 0 || std.perf.now_ns() - reported > REPORT_NS {
+            // A full disk must not end the service. The monitoring sees that the file is old.
+            report(metrics, name, counts, loops) catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("server $name: $path: $kind") }
+            reported = std.perf.now_ns()
+        }
+        if (std.sys.Signals.wait(signals, .Some(500_000_000)) ?? .None) is .Some(_) { return }
+        if read_list(list)?.len() != length { length = load_refused(list, record, loops * RECORD)? }
+        let .Some(pin) = record.try_pin() else { continue }
+        let hangs = false
+        for i in 0..loops {
+            let counter = pin.load_u64_le(i * RECORD + 16)
+            if pin.load_u64_le(i * RECORD) == 0 || counter != counters[i] {
+                counters[i] = counter
+                since[i] = std.perf.now_ns()
+            } else if std.perf.now_ns() - since[i] > HANGS_NS {
+                hangs = true
+            }
+        }
+        pin.release()
+        if hangs {
+            std.sys.Stdio.eprintln("server $name: a request does not end; stopping")
+            std.sys.Process.exit(102)
+        }
+    }
+}
+
+/// Answers one request without a network. Used to try a suspect after a crash.
+priv fn try_one(path: str, target: str, fault: Option<str>) -> u8 needs { capillary.paging.Ahead, std.sys.Fs }
+    fails { std.sys.IoError, capillary.index.BadIndex }
+{
+    let h = open_loop(path, std.SharedRwHandle.empty(), 0, 0, std.SharedRwHandle.empty(), 0, fault)?
+    let status = answer(mut h, std.bytes.of_str(target))
+    let Loop { map, .. } = move h
+    map.close() ?? ()
+    if status < 600 { 0 } else { 1 }
+}
+
+priv fn open_loop(path: str, record: std.SharedRwHandle, record_at: u64, refused_at: u64, counters: std.SharedRwHandle, counters_at: u64, fault: Option<str>) -> Loop
+    needs { capillary.paging.Ahead, std.sys.Fs } fails { std.sys.IoError, capillary.index.BadIndex }
+{
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    // The search says itself what it will need. Whatever it did not say is loaded page by page, without its surroundings.
+    map.advise(std.MmapAdvice.Random) ?? ()
+    let layout = match try capillary.index.read_layout(map.view_of()) {
+        .Ok(l) => l,
+        .Err(e) => {
+            map.close() ?? ()
+            fail e
+        },
+    }
+    // The guides are small and every search needs them.
+    let fetcher = capillary.paging.Fetcher.new()
+    for i in 0..capillary.index.GUIDES { fetcher.fetch(map.view_of(), layout.spans[i].at, layout.spans[i].len) }
+    let sample = sample_term(capillary.index.Db { d: map.view_of(), l: layout })
+    Loop {
+        map: move map, layout, sample, searcher: capillary.search.Searcher.new(), body: std.bytes.Bytes.with_capacity(65536),
+        record, record_at, refused_at, counters, counters_at, fault: fault.clone(),
+    }
+}
+
+/// A term in the middle of the list that some entry has in its name; others occur only in areas. The search
+/// must find something for it: "oel" would be read as "ol".
+priv fn sample_term(db: capillary.index.Db) -> u32 needs { capillary.paging.Ahead } {
+    let middle = (db.l.terms / 2).to_u32()
+    let searcher = capillary.search.Searcher.new()
+    for part in [(middle, db.l.terms.to_u32()), (0u32, middle)] {
+        for t in part.0..part.1 {
+            let (lo, hi) = db.sums(capillary.index.AT_POSTINGS, t, t + 1)
+            if hi == lo { continue }
+            capillary.search.search(db, db.term(t), capillary.search.Request { limit: 1 }, mut searcher)
+            if !searcher.hits.is_empty() { return t }
+        }
+    }
+    middle
+}
+
+priv fn run_loop(path: str, port: u16, record: std.SharedRwHandle, record_at: u64, refused_at: u64, counters: std.SharedRwHandle, counters_at: u64, fault: Option<str>)
+    needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, capillary.index.BadIndex }
+{
+    let h = open_loop(path, record, record_at, refused_at, counters, counters_at, fault)?
+    let held = std.sync.Mutex.new(move h)
+    let result = try { provide { Handling(held) } { listen(port)? } }
+    let Loop { map, .. } = std.sync.Mutex.into_inner(move held)
+    map.close() ?? ()
+    result?
+}
+
+/// The same as `http.serve_handler`, for a layer.
+priv fn listen(port: u16) needs { http.ConnHandler, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = http.listen_reuseport_on(http.ANY_ADDR, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let reactor = http.Reactor.open(http.Config { max_body: 0 }, raw, 4096)?
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let ms = std.sys.Clock.now() / 1_000_000
+    while !std.tasks.scope_cancelled() {
+        reactor.wait(ms)?
+        let now = date.now()
+        reactor.dispatch_handler_service_sockets(sockets, now)?
+        ms = now.ms
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, capillary.paging.Paging, capillary.paging.Ahead.Live } {
+        try {
+            run()?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("server: $path: $kind")
+                1
+            },
+        }
+    }
+}
+
+/// Names the program and the index, or `.None` if the index is not usable.
+priv fn build_name(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { map.close() ?? () }
+    let ok = (try capillary.index.read_layout(map.view_of())).is_ok()
+    if !ok { return .None }
+    let program = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))?
+    let date = std.text.from_utf8_lossy(capillary.index.data_date(map.view_of()))
+    .Some("$VERSION ${program.len} ${program.modified.ns} | $date ${map.view_of().len()}")
+}
+
+priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    if (std.sys.Env.arg(0) ?? "") == "--try" {
+        // The trial ends itself: the server that started it may be gone by then.
+        scope {
+            let limit: std.tasks.Task<(), std.tasks.NoError> = fork {
+                std.sys.Clock.sleep(std.time.Duration { ns: HANGS_NS.to_i64() })
+                std.sys.Process.exit(101)
+            }
+            std.sys.Process.exit(try_one(std.sys.Env.arg(1) ?? "", std.sys.Env.arg(2) ?? "", std.sys.Env.arg(3)) catch { _ => 3 })
+            std.tasks.Task.join_ok(move limit)
+        }
+        return 3
+    }
+    let path = std.sys.Env.arg(0) ?? ""
+    let port = std.num.parse_u64(std.sys.Env.arg(1) ?? "") ?? 0
+    let loops = std.num.clamp(std.num.parse_u64(std.sys.Env.arg(2) ?? "") ?? 0, 0, 64)
+    let dir = std.sys.Env.arg(3) ?? ""
+    let name = std.sys.Env.arg(4) ?? ""
+    if path == "" || port == 0 || port > 65535 || loops == 0 || dir == "" || name == "" {
+        std.sys.Stdio.eprintln("usage: capillary-server INDEX PORT LOOPS STATE_DIR NAME [--fault crash:QUERY | hang:QUERY]")
+        return 2
+    }
+    let fault: Option<str> = if (std.sys.Env.arg(5) ?? "") == "--fault" { std.sys.Env.arg(6) } else { .None }
+
+    // Without a good index nothing may change: the record of a crash waits for the next start.
+    let .Some(build) = build_name(path)? else {
+        std.sys.Stdio.eprintln("server $name: $path: not an index file of this version")
+        return 1
+    }
+    let file = "$dir/$name.record"
+    let list = "$dir/refused"
+    let old: Vec<u8> = if std.sys.Fs.exists(file)? { std.sys.Fs.read(file)? } else { [] }
+    learn_from_crash(list, build, name, old, path, fault) catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        NoTrial { code } => {
+            std.sys.Stdio.eprintln("server $name: the trial after a crash ended with $code; not starting")
+            return 1
+        }
+    }
+    std.sys.Fs.write(file, Vec.filled((loops + 1) * RECORD, 0u8))?
+    let fd = std.sys.Fs.open(file, std.sys.OpenHow.ReadWrite)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let record = std.sys.mmap_shm_rw_fd(fd)?
+    defer { record.close() ?? () }
+    let handle = record.handle()
+    let counter_file = "$dir/$name.counters"
+    std.sys.Fs.write(counter_file, Vec.filled(loops * COUNTERS, 0u8))?
+    let counter_fd = std.sys.Fs.open(counter_file, std.sys.OpenHow.ReadWrite)?
+    defer { std.sys.Fs.close(move counter_fd) ?? () }
+    let counter_map = std.sys.mmap_shm_rw_fd(counter_fd)?
+    defer { counter_map.close() ?? () }
+    let counters = counter_map.handle()
+    let seen = load_refused(list, handle, loops * RECORD)?
+
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    std.sys.Stdio.eprintln("server $name: $path on port $port, $loops loops")
+    // One loop that cannot run ends the server: half a server would hide the problem.
+    let failed = std.sync.Atomic.new<bool>(false)
+    let running = std.sync.Atomic.new<u64>(loops)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..loops {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                try {
+                    run_loop(path, port.to_u16(), handle, i * RECORD, loops * RECORD, counters, i * COUNTERS, fault)?
+                } catch {
+                    std.sys.IoError { path: p, kind } => {
+                        std.sys.Stdio.eprintln("server $name: $p: $kind")
+                        failed.store(true, std.sync.Ordering.Release)
+                    },
+                    _ => {
+                        std.sys.Stdio.eprintln("server $name: not an index file of this version")
+                        failed.store(true, std.sync.Ordering.Release)
+                    },
+                }
+                let _ = running.fetch_sub(1, std.sync.Ordering.AcqRel)
+            }
+            tasks.push_linear(move task)
+        }
+        try { watch(list, name, "$dir/$name.prom", counters, handle, loops, seen, signals, failed)? } catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("server $name: $p: $kind")
+                failed.store(true, std.sync.Ordering.Release)
+            },
+        }
+        std.tasks.scope_token().cancel()
+        // A loop that hangs would keep the process alive for ever.
+        let stop = std.perf.now_ns() + STOPS_NS
+        while running.load(std.sync.Ordering.Acquire) > 0 {
+            if std.perf.now_ns() > stop {
+                std.sys.Stdio.eprintln("server $name: a request does not end; stopping without it")
+                std.sys.Process.exit(102)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        }
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    if std.sync.Atomic.into_inner(move failed) { 1 } else { 0 }
+}

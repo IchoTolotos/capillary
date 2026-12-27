@@ -1,0 +1,109 @@
+/// Short forms people write in addresses, and what they stand for: "Av. da Liberdade", "ul. Długa".
+/// Works in both directions, because the map has some short forms as well.
+namespace capillary.shorts
+
+/// Which words can stand for each other, already simplified like names.
+pub struct Shorts { priv pairs: Vec<(str, str)>, priv numbers: Vec<(str, str)> }
+
+pub fn Shorts.new() -> Shorts {
+    let list: [(view str, view str); 110] = [
+        ("av", "avenue"), ("av", "avenida"), ("av", "avinguda"), ("ave", "avenue"), ("avda", "avenida"),
+        ("bd", "boulevard"), ("blvd", "boulevard"), ("boul", "boulevard"), ("bd", "bulevardul"), ("bul", "bulevar"),
+        ("rd", "road"), ("ln", "lane"), ("sq", "square"), ("dr", "drive"), ("dr", "doktor"), ("dr", "doutor"), ("dr", "docteur"),
+        ("ct", "court"), ("cres", "crescent"), ("gdns", "gardens"), ("pl", "platz"), ("pl", "place"), ("pl", "plaza"),
+        ("pl", "plac"), ("pl", "placa"), ("ul", "ulica"), ("ул", "улица"), ("вул", "вулиця"), ("c", "calle"), ("c", "carrer"),
+        ("ctra", "carretera"), ("pza", "plaza"), ("pza", "piazza"), ("pta", "piata"), ("cso", "corso"), ("vle", "viale"), ("v", "via"),
+        ("r", "rua"), ("r", "rue"), ("che", "chemin"), ("ch", "chemin"), ("rte", "route"), ("fbg", "faubourg"), ("os", "osiedle"),
+        ("al", "aleja"), ("al", "aleea"), ("nam", "namesti"), ("nam", "namestie"), ("tr", "trida"), ("u", "utca"), ("krt", "korut"),
+        ("cam", "caminho"), ("prof", "professor"), ("gen", "general"), ("st", "street"), ("st", "saint"), ("st", "sint"), ("sta", "santa"), ("nrw", "westfalen"),
+        ("cad", "caddesi"), ("cad", "cadde"), ("sk", "sokak"), ("sok", "sokak"), ("mah", "mahallesi"), ("blv", "bulvari"),
+        ("бул", "булевард"), ("св", "свети"), ("св", "света"), ("sv", "sveti"), ("sv", "sveta"), ("sv", "svaty"), ("sv", "svateho"),
+        ("n", "north"), ("s", "south"), ("e", "east"), ("w", "west"), ("ne", "northeast"), ("nw", "northwest"), ("se", "southeast"), ("sw", "southwest"),
+        ("cir", "circle"), ("ter", "terrace"), ("pkwy", "parkway"), ("hwy", "highway"), ("trl", "trail"), ("fwy", "freeway"), ("expy", "expressway"),
+        ("hts", "heights"), ("plz", "plaza"), ("cv", "cove"), ("aly", "alley"), ("mt", "mount"), ("ft", "fort"), ("pt", "point"),
+        ("1st", "first"), ("2nd", "second"), ("3rd", "third"), ("4th", "fourth"), ("5th", "fifth"), ("6th", "sixth"), ("7th", "seventh"), ("8th", "eighth"),
+        ("9th", "ninth"), ("10th", "tenth"),
+        ("i", "primo"), ("ii", "secondo"), ("iv", "quattro"), ("xx", "venti"), ("xxv", "venticinque"), ("josef", "joseph"),
+    ]
+    let tokens = capillary.text.Tokens.new()
+    let pairs: Vec<(str, str)> = []
+    for p in list { pairs.push((simple(p.0, mut tokens), simple(p.1, mut tokens))) }
+    // "Str. Mihai Eminescu" outside Germany. For "Damstr. 5" see `straat` in the search.
+    for long in ["strada", "straat", "street"] { pairs.push(("strasse", simple(long, mut tokens))) }
+    Shorts { pairs, numbers: roman() }
+}
+
+priv fn roman() -> Vec<(str, str)> {
+    let list: [(view str, view str); 16] = [
+        ("1", "i"), ("2", "ii"), ("3", "iii"), ("4", "iv"), ("5", "v"), ("6", "vi"), ("7", "vii"), ("8", "viii"), ("9", "ix"), ("10", "x"),
+        ("11", "xi"), ("20", "xx"), ("24", "xxiv"), ("25", "xxv"), ("27", "xxvii"), ("29", "xxix"),
+    ]
+    let out: Vec<(str, str)> = []
+    for p in list { out.push(("${p.0}", "${p.1}")) }
+    out
+}
+
+/// "Via 4 Novembre" is also "Via IV Novembre" and "Via Quattro Novembre". Only before a month. "due" is simplified to "du".
+pub fn Shorts.dates(s: Shorts, word: [u8], next: [u8], mut out: Vec<str>) {
+    let month = false
+    for m in ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"] {
+        if std.bytes.eq(next, m) { month = true }
+    }
+    if !month { return }
+    for p in s.numbers { 
+        if std.bytes.eq(word, std.bytes.of_str(p.0)) { out.push(p.1.clone()) }
+        // Longer ones are in `others`.
+        if word.len() == 1 && std.bytes.eq(word, std.bytes.of_str(p.1)) { out.push(p.0.clone()) }
+    }
+    let spoken: [(view str, view str); 5] = [("2", "du"), ("4", "quattro"), ("20", "venti"), ("25", "venticinque"), ("24", "ventiquattro")]
+    for p in spoken {
+        if std.bytes.eq(word, p.0) { out.push("${p.1}") }
+        if std.bytes.eq(word, p.1) { out.push("${p.0}") }
+    }
+}
+
+priv fn simple(word: view str, mut tokens: capillary.text.Tokens) -> str {
+    tokens.clear()
+    capillary.text.tokenize(std.bytes.of_str(word), mut tokens)
+    std.text.from_utf8_lossy(tokens.token(0))
+}
+
+/// Adds the other forms of `word`, which was typed as `typed`.
+pub fn Shorts.others(s: Shorts, word: [u8], typed: [u8], mut out: Vec<str>) {
+    // "Straße" is German. Only "str" can mean something else.
+    let is_street = std.bytes.eq(word, b"strasse")
+    if is_street && typed.len() != 3 { return }
+    for p in s.pairs {
+        if std.bytes.eq(std.bytes.of_str(p.0), word) { out.push(p.1.clone()) }
+        else if std.bytes.eq(std.bytes.of_str(p.1), word) && p.0 != "strasse" { out.push(p.0.clone()) }
+    }
+    // A number becomes Roman only before a month, see `dates`.
+    if word.len() > 1 { for p in s.numbers { if std.bytes.eq(word, std.bytes.of_str(p.1)) { out.push(p.0.clone()) } } }
+}
+
+test "short forms work both ways, in the simplified spelling" {
+    let s = Shorts.new()
+    let out: Vec<str> = []
+    s.others(b"av", b"Av", mut out)
+    assert out.contains("avenida")
+    out.clear()
+    s.others(b"ru", b"Rue", mut out)
+    assert out.len() == 1 && out[0] == "r"
+    out.clear()
+    s.others(b"strasse", b"Str", mut out)
+    assert out.contains("strada")
+    out.clear()
+    s.others(b"strasse", b"Strasse", mut out)
+    assert out.is_empty()
+    s.dates(b"2", b"giugno", mut out)
+    assert out.contains("ii") && out.contains("du")
+    out.clear()
+    s.dates(b"20", b"agosto", mut out)
+    assert out.contains("xx")
+    out.clear()
+    s.dates(b"v", b"maggio", mut out)
+    assert out.contains("5")
+    out.clear()
+    s.dates(b"2", b"platz", mut out)
+    assert out.is_empty()
+}

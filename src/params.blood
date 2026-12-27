@@ -1,0 +1,151 @@
+/// Reads the query string of a request. Anything unknown or malformed is an error, never a guess.
+namespace capillary.params
+
+pub enum BadRequest {
+    Unknown { name: str },
+    Invalid { name: str },
+    Missing { name: str },
+}
+
+pub struct Params {
+    pub query: std.bytes.Bytes,
+    pub request: capillary.search.Request,
+}
+
+/// Enough for 200 characters; some scripts need three bytes for each.
+priv const LONGEST_QUERY: u64 = 800
+
+/// Decodes `%41` and `+`. Fails on broken escapes and on text that is not UTF-8.
+priv fn decode(raw: [u8], name: str, mut out: std.bytes.Bytes) fails { BadRequest } {
+    out.clear()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '+' {
+            out.push_byte(' ')
+        } else if b == '%' {
+            if i + 2 >= raw.len() { fail BadRequest.Invalid { name: name.clone() } }
+            let .Some(high) = hex(raw[i + 1]) else { fail BadRequest.Invalid { name: name.clone() } }
+            let .Some(low) = hex(raw[i + 2]) else { fail BadRequest.Invalid { name: name.clone() } }
+            out.push_byte(high * 16 + low)
+            i += 2
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    try { std.bytes.validate_utf8(out)? } catch { std.Malformed { .. } => fail BadRequest.Invalid { name: name.clone() } }
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let l = std.text.ascii_lower(b)
+    if l >= 'a' && l <= 'f' { return .Some(l - 'a' + 10) }
+    .None
+}
+
+/// A decimal number of degrees within `-most..=most`.
+priv fn angle(s: [u8], name: str, most: f64) -> i32 fails { BadRequest } {
+    let x = std.num.parse_f64_bytes(std.bytes.trim_ascii(s)) ?? 1.0e9
+    if !std.f64.is_finite(x) || x < -most || x > most { fail BadRequest.Invalid { name: name.clone() } }
+    capillary.dump.degrees(x)
+}
+
+priv fn kind_bit(s: [u8]) -> Option<u32> {
+    let names: [view str; 8] = ["house", "street", "locality", "district", "city", "county", "state", "country"]
+    if std.bytes.eq(s, b"other") { return .Some((1u32 << capillary.dump.KIND_OTHER.to_u32()) | (1u32 << capillary.dump.KIND_REGION.to_u32())) }
+    for i in 0..8 { if std.bytes.eq(s, names[i]) { return .Some(1u32 << i.to_u32()) } }
+    .None
+}
+
+pub fn read(raw: [u8], reverse: bool) -> Params fails { BadRequest } {
+    let p = Params { query: std.bytes.Bytes.new(), request: capillary.search.Request { limit: if reverse { 1 } else { 15 } } }
+    let value = std.bytes.Bytes.new()
+    let lat: Option<i32> = .None
+    let lon: Option<i32> = .None
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = raw.find_byte(at, raw.len(), '&')
+        let part = raw[at..end]
+        at = end + 1
+        if part.len() == 0 { continue }
+        let cut = part.find_byte(0, part.len(), '=')
+        let key = part[0..cut]
+        let coded = if cut < part.len() { part[cut + 1..part.len()] } else { part[cut..cut] }
+        if !reverse && std.bytes.eq(key, b"q") {
+            decode(coded, "q", mut p.query)?
+            if p.query.len() > LONGEST_QUERY { fail BadRequest.Invalid { name: "q" } }
+        } else if std.bytes.eq(key, b"limit") {
+            decode(coded, "limit", mut value)?
+            let n = std.num.parse_u64(value.to_str() ?? "") ?? 0
+            if n == 0 { fail BadRequest.Invalid { name: "limit" } }
+            p.request.limit = std.num.min(n, 50)
+        } else if std.bytes.eq(key, b"lang") {
+            decode(coded, "lang", mut value)?
+            p.request.lang = if std.bytes.eq(value, b"default") { capillary.dump.LOCAL }
+                else if std.bytes.eq(value, b"de") { capillary.dump.DE }
+                else if std.bytes.eq(value, b"en") { capillary.dump.EN }
+                else if std.bytes.eq(value, b"fr") { capillary.dump.FR }
+                else { fail BadRequest.Invalid { name: "lang" } }
+        } else if std.bytes.eq(key, b"lat") {
+            decode(coded, "lat", mut value)?
+            lat = .Some(angle(value, "lat", 90.0)?)
+        } else if std.bytes.eq(key, b"lon") {
+            decode(coded, "lon", mut value)?
+            lon = .Some(angle(value, "lon", 180.0)?)
+        } else if std.bytes.eq(key, b"layer") {
+            decode(coded, "layer", mut value)?
+            let .Some(bit) = kind_bit(value) else { fail BadRequest.Invalid { name: "layer" } }
+            // Nobody looks for a street by a point yet; a silent empty answer would be wrong.
+            if reverse && bit == 1u32 << capillary.dump.KIND_STREET.to_u32() { fail BadRequest.Invalid { name: "layer" } }
+            p.request.kinds |= bit
+        } else if !reverse && std.bytes.eq(key, b"countrycode") {
+            decode(coded, "countrycode", mut value)?
+            if value.len() != 2 { fail BadRequest.Invalid { name: "countrycode" } }
+            let a = std.text.ascii_lower(value.byte(0))
+            let b = std.text.ascii_lower(value.byte(1))
+            if a < 'a' || a > 'z' || b < 'a' || b > 'z' { fail BadRequest.Invalid { name: "countrycode" } }
+            let code = (a.to_u32() << 8) | b.to_u32()
+            if !p.request.countries.contains(code) { p.request.countries.push(code) }
+        } else if !reverse && std.bytes.eq(key, b"bbox") {
+            decode(coded, "bbox", mut value)?
+            p.request.box = .Some(read_box(value)?)
+        } else if !reverse && std.bytes.eq(key, b"houses") {
+            decode(coded, "houses", mut value)?
+            if !std.bytes.eq(value, b"1") { fail BadRequest.Invalid { name: "houses" } }
+            p.request.houses = true
+        } else if !reverse && std.bytes.eq(key, b"match") {
+            decode(coded, "match", mut value)?
+            if !std.bytes.eq(value, b"name") { fail BadRequest.Invalid { name: "match" } }
+            p.request.whole_name = true
+        } else {
+            fail BadRequest.Unknown { name: std.text.from_utf8_lossy(key) }
+        }
+    }
+    match (lat, lon) {
+        (.Some(a), .Some(o)) => p.request.near = .Some(capillary.search.Point { lat: a, lon: o }),
+        (.None, .None) => {},
+        (.None, .Some(_)) => fail BadRequest.Missing { name: "lat" },
+        (.Some(_), .None) => fail BadRequest.Missing { name: "lon" },
+    }
+    if reverse && p.request.near is .None { fail BadRequest.Missing { name: "lat" } }
+    if !reverse && std.bytes.trim_ascii(p.query).len() == 0 { fail BadRequest.Missing { name: "q" } }
+    p
+}
+
+/// "west,south,east,north" as Photon reads it.
+priv fn read_box(s: [u8]) -> capillary.dump.Bounds fails { BadRequest } {
+    let v: [i32; 4] = [0, 0, 0, 0]
+    let at: u64 = 0
+    for i in 0..4 {
+        if at > s.len() { fail BadRequest.Invalid { name: "bbox" } }
+        let end = s.find_byte(at, s.len(), ',')
+        v[i] = angle(s[at..end], "bbox", if i % 2 == 0 { 180.0 } else { 90.0 })?
+        at = end + 1
+    }
+    if at <= s.len() { fail BadRequest.Invalid { name: "bbox" } }
+    capillary.dump.Bounds {
+        west: std.num.min(v[0], v[2]), south: std.num.min(v[1], v[3]),
+        east: std.num.max(v[0], v[2]), north: std.num.max(v[1], v[3]),
+    }
+}

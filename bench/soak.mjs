@@ -1,0 +1,21 @@
+// Load until a point in time, at a steady rate or, with the rate "max", 12 at once without a pause: 60% real requests, 10% random points, 30% random text. One summary per 10 minutes.
+import http from "node:http";
+import { readFileSync } from "node:fs";
+const [, , base, file, rateArg, endArg] = process.argv, url = new URL(base), end = Number(endArg) * 1000;
+const paths = JSON.parse(readFileSync(file, "utf8")).map((q) => q.path), agent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+const letters = "abcdefghijklmnopqrstuvwxyzäöüß 0123456789-.,";
+const word = () => Array.from({ length: 1 + Math.floor(Math.random() * 14) }, () => letters[Math.floor(Math.random() * letters.length)]).join("");
+const point = () => `lat=${(47.3 + Math.random() * 7.7).toFixed(5)}&lon=${(5.9 + Math.random() * 9).toFixed(5)}`;
+const path = () => { const r = Math.random();
+  if (r < 0.6) return paths[Math.floor(Math.random() * paths.length)];
+  if (r < 0.7) return `/reverse?${point()}&limit=${1 + Math.floor(Math.random() * 10)}`;
+  return `/api?q=${encodeURIComponent(word() + (Math.random() < 0.5 ? " " + word() : ""))}&limit=${1 + Math.floor(Math.random() * 20)}${r < 0.8 ? "&" + point() : ""}`; };
+let sent = 0, wrong = 0, broken = 0, all = 0, ended = 0, skipped = 0, times = [];
+const max = rateArg === "max"; let over = false; const next = () => { if (max && !over) send(); };
+const lost = () => { broken++; ended++; setTimeout(next, 100); };
+const send = () => { sent++; all++; const t = performance.now(); http.get({ host: url.hostname, port: url.port, path: path(), agent }, (r) => { if (r.statusCode !== 200 && r.statusCode !== 400) wrong++; r.resume(); r.on("end", () => { ended++; times.push(performance.now() - t); next(); }); r.on("error", lost); }).on("error", lost); };
+const report = () => { times.sort((a, b) => a - b); console.log(JSON.stringify({ at: new Date().toISOString(), all, sent, wrong, broken, open: all - ended, skipped, p50: +times[times.length >> 1]?.toFixed(2), p95: +times[Math.floor(times.length * 0.95)]?.toFixed(2), max: +times.at(-1)?.toFixed(1) })); sent = 0; times = []; };
+if (max) for (let i = 0; i < 12; i++) send();
+let due = 0;
+const tick = setInterval(() => { if (!max) for (due += Number(rateArg) / 20; due >= 1; due--) { if (all - ended < 64) send(); else skipped++; } }, 50), slow = setInterval(report, max ? 60_000 : 600_000);
+setTimeout(() => { over = true; clearInterval(tick); clearInterval(slow); setTimeout(() => { report(); process.exit(0); }, 2000); }, end - Date.now());

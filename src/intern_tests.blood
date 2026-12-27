@@ -1,0 +1,12 @@
+namespace capillary.intern
+
+test "strings keep their number through growth" {
+    let it = Interner.new(16)
+    for i in 0..5000 { assert it.add(std.bytes.of_str("name $i")).to_u64() == i + 1 }
+    for i in 0..5000 { assert it.add(std.bytes.of_str("name $i")).to_u64() == i + 1 }
+    assert it.len() == 5001
+    assert std.bytes.eq(it.at(1235), b"name 1234")
+    assert it.find(b"name 4999") is .Some(_)
+    assert it.find(b"name 5000") is .None
+    assert it.add(b"") == 0
+}

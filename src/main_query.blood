@@ -1,0 +1,68 @@
+/// Command line search, for looking at results: `capillary-query INDEX "Halle" "S&lat=50&lon=10"`.
+/// After the first "&" a query may have the parameters of `/api`.
+namespace capillary.query
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, capillary.paging.Paging, capillary.paging.Ahead.Live } {
+        try {
+            run()?
+            0u8
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("query: $path: $kind")
+                1
+            },
+            capillary.index.BadIndex.Header | capillary.index.BadIndex.Version { .. } | capillary.index.BadIndex.Size { .. } => {
+                std.sys.Stdio.eprintln("query: not an index file of this version")
+                1
+            },
+        }
+    }
+}
+
+priv fn run() needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, capillary.index.BadIndex } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(std.sys.Env.arg(0) ?? ""))?
+    defer { map.close() ?? () }
+    map.advise(std.MmapAdvice.Random) ?? ()
+    let d = map.view_of()
+    let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+    let s = capillary.search.Searcher.new()
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(query) {
+        i += 1
+        let bytes = std.bytes.of_str(query).view_of()
+        let cut = bytes.find_byte(0, bytes.len(), '&')
+        let options = std.bytes.Bytes.new()
+        options.push_str("q=x&limit=8&lang=de")
+        options.push_bytes(bytes[cut..bytes.len()])
+        let .Ok(p) = try capillary.params.read(options, false) else {
+            std.sys.Stdio.eprintln("query: wrong parameters: $query")
+            continue
+        }
+        let start = std.perf.now_ns()
+        capillary.search.search(db, bytes[0..cut], p.request, mut s)
+        // An answer is only an answer when it is written.
+        let answer = std.bytes.Bytes.new()
+        capillary.reply.features(db, s.hits, p.request.lang, s.cut_short, mut s.fetcher, mut answer)
+        let micros = (std.perf.now_ns() - start) / 1000
+        let out = std.bytes.Bytes.new()
+        out.push_str("== $query  ($micros us, ${s.looked_at} looked at, ${s.fetcher.asked} asked${if s.cut_short { ", cut short" } else { "" }})\n")
+        for h in s.hits {
+            let doc = db.doc(h.doc)
+            out.push_str("  ${h.score} k${doc.kind} ")
+            out.push_bytes(capillary.reply.display_name(db, doc.names, 0))
+            if h.house != capillary.search.NONE {
+                out.push_str(" ")
+                out.push_bytes(db.string(db.house(h.house).number))
+            }
+            out.push_str(" | ")
+            out.push_bytes(db.text(db.area_postcode(doc.area)))
+            for part in 0..capillary.dump.PARTS {
+                out.push_str(" / ")
+                out.push_bytes(db.text(db.area_part(doc.area, part, capillary.dump.DE)))
+            }
+            out.push_str("  imp ${doc.importance}\n")
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+}

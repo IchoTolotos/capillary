@@ -1,0 +1,35 @@
+namespace capillary.params
+
+priv fn error_of(query: str, reverse: bool) -> str {
+    match try read(std.bytes.of_str(query), reverse) {
+        .Ok(_) => "ok",
+        .Err(e) => match e {
+            .Unknown { name } => "unknown $name",
+            .Invalid { name } => "invalid $name",
+            .Missing { name } => "missing $name",
+        },
+    }
+}
+
+test "every wrong request is an error, never a guess" {
+    assert error_of("q=halle", false) == "ok"
+    assert error_of("", false) == "missing q"
+    assert error_of("q=+++", false) == "missing q"
+    assert error_of("q=a&foo=1", false) == "unknown foo"
+    assert error_of("q=%zz", false) == "invalid q"
+    assert error_of("q=%", false) == "invalid q"
+    assert error_of("q=%ff", false) == "invalid q"
+    assert error_of("q=a&limit=0", false) == "invalid limit"
+    assert error_of("q=a&limit=-1", false) == "invalid limit"
+    assert error_of("q=a&lang=xx", false) == "invalid lang"
+    assert error_of("q=a&lat=1", false) == "missing lon"
+    assert error_of("q=a&lat=91&lon=1", false) == "invalid lat"
+    assert error_of("q=a&lat=nan&lon=1", false) == "invalid lat"
+    assert error_of("q=a&layer=planet", false) == "invalid layer"
+    assert error_of("q=a&countrycode=d1", false) == "invalid countrycode"
+    assert error_of("q=a&bbox=1,2,3", false) == "invalid bbox"
+    assert error_of("q=a&bbox=1,2,3,4,5", false) == "invalid bbox"
+    assert error_of("lat=1&lon=2", true) == "ok"
+    assert error_of("lat=1", true) == "missing lon"
+    assert error_of("q=a&lat=1&lon=2", true) == "unknown q"
+}

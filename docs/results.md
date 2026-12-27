@@ -1,0 +1,85 @@
+# Compared with Photon
+
+December 2026. Photon 1.3.0 and Capillary with map data of the same day, 19 December. The samples are random. Improvements were made with separate
+samples; of the ones counted here only totals were ever looked at. Numbers are right first answers.
+
+## Europe
+
+**Official address registers**, random addresses in 23 countries. The truth is the point in the register, not OpenStreetMap: the same house number
+within 150 m.
+
+| Test | Asked | Found by either | Capillary | Photon |
+|---|---|---|---|---|
+| Street, number, postcode, town | 6,883 | 5,042 | 4,994 | 4,663 |
+| Without postcode | 4,848 | 3,758 | 3,729 | 3,715 |
+| Typo in the street | 6,714 | 4,865 | 4,710 | 3,813 |
+
+258 of the 331 more in the first row are in Serbia, where the register is in Latin script. What neither finds is mostly not on the map.
+
+**Map sample**, 43 countries.
+
+| Test | Asked | Capillary | Photon |
+|---|---|---|---|
+| Street, number, postcode, town | 5,215 | 5,184 | 5,181 |
+| Without postcode | 5,215 | 5,153 | 5,146 |
+| Without accents, lower case | 5,215 | 5,180 | 5,136 |
+| Typo in the street | 4,905 | 4,792 | 4,280 |
+| Well-known towns | 1,858 | 1,784 | 1,725 |
+| Town and region | 1,847 | 1,765 | 1,736 |
+| Regions and islands | 120 | 90 | 87 |
+| Nearest house to a point | 2,030 | 2,030 | 2,028 |
+| Letters typed until the town is offered, 1,301 towns (fewer is better) | | 6,044 | 5,877 |
+
+**geocoder-tester**, the community's test set, mostly France: 7,298 to 7,095 of 13,539. Its cases were also used to improve the search, so this
+is no independent number. Photon is ahead for Italian user input (32 to 27 of 68).
+
+These are the numbers of 26 December. Later versions were compared with that one on the same samples and are as good or better, apart from
+single addresses.
+
+## The rest of the world
+
+27 December, 49 countries outside Europe, without a list of countries.
+
+| | Asked | Capillary | Photon |
+|---|---|---|---|
+| USA, 8 ways to write an address | 476 | 470 | 428 |
+| Canada, the same | 468 | 465 | 429 |
+| Addresses in all 49 countries, 5 ways | 1,119 | 1,037 | 1,038 |
+| Well-known towns | 418 | 395 | 368 |
+| Town with region | 276 | 268 | 262 |
+| Regions and islands | 400 | 347 | 351 |
+| Nearest house to a point | 376 | 376 | 372 |
+
+Weak: streets that are only numbers (Costa Rica, Japan), Arabic without its small marks.
+
+## Speed and size
+
+1,000 different requests from all of Europe, only one of the two servers running, on a server with 12 threads that also did other work.
+Milliseconds, p50 / p95. Photon had a heap of 14 GB; with 8 GB it refused requests.
+
+| | Capillary | Photon |
+|---|---|---|
+| One at a time | 0.17 / 1.6 | 4.5 / 14 |
+| 8 at once | 0.27 / 2.8 | 14 / 42 |
+| 16 at once | 0.54 / 6.0 | 29 / 63 |
+| Nothing in memory yet | 0.92 / 5.3 | 11 / 38 |
+| Index of Europe on the disk | 13.0 GB | 48.9 GB |
+| Own memory | about 10 MB, up to 320 MB under full load | 10 GB |
+| Parts of the index the system kept in memory | 1.8 GB | 11.5 GB |
+
+With a limit of 512 MB for everything, 8 at once, no search repeated: 3.5 / 24 ms. With the index of the planet instead of Europe, searches take a little
+longer: 0.4 / 14 instead of 0.3 / 8 ms.
+
+## Builds
+
+| | Time | Memory | Disk at most | Index |
+|---|---|---|---|---|
+| Planet, while it downloads | 14 min | 9 GB | 36 GB | 33.0 GB: 376 million places, 273 million houses |
+| Europe, from a stored dump | 5 min | 5 GB | 1.2 GB besides index and dump | 13.0 GB |
+
+The index is the same byte by byte with two processor cores and with all.
+
+## Checks
+
+85 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
+everything, thousands of random searches without a difference; 1.7 million requests in 5 minutes with a limit of 2 GB, none wrong.

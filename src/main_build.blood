@@ -1,0 +1,396 @@
+namespace capillary.build
+
+/// The input is not a whole dump.
+pub struct BadDump { why: str }
+
+/// Text read from the dump in one go. Workers split it at line ends.
+priv const CHUNK: u64 = 128 << 20
+
+/// Reads a dump from standard input: `zstdcat dump.jsonl.zst | capillary-build INDEX COUNTRIES [REPORTS]`.
+/// COUNTRIES are the codes to keep, like "de,at,ch"; a place anywhere else is counted and dropped. "all" keeps everything.
+/// REPORTS is the beginning of the names of two files that say what became of the places.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run()?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("build: $path: $kind")
+                1
+            },
+            BadDump { why } => {
+                std.sys.Stdio.eprintln("build: $why")
+                1
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("build: the first lines of the dump are not valid JSON")
+                1
+            },
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, BadDump } {
+    let path = std.sys.Env.arg(0) ?? ""
+    let codes = std.sys.Env.arg(1) ?? ""
+    let all = codes == "all"
+    let wanted: Vec<bool> = Vec.filled(capillary.dump.LANDS, all)
+    let good = path != "" && codes != ""
+    let list = std.bytes.of_str(codes).view_of()
+    let at: u64 = 0
+    while !all && at < list.len() {
+        let end = list.find_byte(at, list.len(), ',')
+        let land = capillary.dump.land_of(list[at..end])
+        if land == capillary.dump.LANDS - 1 { good = false } else { wanted[land] = true }
+        at = end + 1
+    }
+    if !good {
+        std.sys.Stdio.eprintln("usage: zstdcat dump.jsonl.zst | capillary-build INDEX COUNTRIES [REPORTS]")
+        return 2
+    }
+    let clock = std.perf.now_ns()
+    let (read, r) = build(.None, wanted, path)?
+    let c = read.counts
+    say("places ${c.places}, in other countries ${c.unwanted}, named ${c.named}, street pieces ${c.pieces}, houses ${c.houses}, houses without street ${c.houses_without_street}, dropped without name and number ${c.nothing_to_find} (${seconds(clock)} s)")
+    for land in 0..capillary.dump.LANDS - 1 {
+        if !all && wanted[land] && !read.seen[land] { say("no places in ${name_of_land(land)}") }
+    }
+    if std.sys.Env.arg(2) is .Some(name) {
+        std.sys.Fs.write_atomic("$name.joins.tsv", sample_report(read.parts).into_vec())?
+        std.sys.Fs.write_atomic("$name.countries.tsv", country_report(read).into_vec())?
+    }
+    let report = "{\"places\":${c.places},\"unwanted\":${c.unwanted},\"named\":${c.named},\"streetPieces\":${c.pieces},\"houses\":${c.houses},\"housesWithoutStreet\":${c.houses_without_street},\"dropped\":${c.nothing_to_find},\"docs\":${r.docs},\"streetParts\":${r.streets},\"areas\":${r.areas},\"terms\":${r.terms},\"postings\":${r.postings},\"bytes\":${r.bytes},\"seconds\":${seconds(clock)}}\n"
+    std.sys.Stdio.write_out(report)?
+    0
+}
+
+/// Builds the index from standard input or from `given`. The file has its final name only when it is complete.
+priv fn build(given: Option<view [u8]>, wanted: Vec<bool>, path: str) -> (Read, Report)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, BadDump }
+{
+    let clock = std.perf.now_ns()
+    let dir = "$path.parts"
+    let partial = "$path.part"
+    std.sys.Fs.remove_tree(dir)?
+    std.sys.Fs.make_dir_all(dir)?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    errdefer { std.sys.Fs.remove(partial) ?? () }
+    let w = Writer.open(partial)?
+    // Everything is on the disk by then, see the end of `write_rest`.
+    defer { let _ = w.close() ?? [] }
+    let ledger = Ledger.new()
+    let read = read_parts(given, wanted, dir, w.fd, mut ledger)?
+    let report = write_rest(mut w, mut read.parts, move ledger, read.date, clock)?
+    std.sys.Fs.rename(partial, path)?
+    (move read, report)
+}
+
+/// What a dump holds, one part per wanted country.
+priv struct Read { parts: Vec<Part>, counts: capillary.dump.Counts, others: Vec<(u64, capillary.dump.Counts)>, date: std.bytes.Bytes, seen: Vec<bool> }
+
+/// So many places may be in memory at once: those of the country that is read and of those that are worked on. A
+/// larger country is read all the same, but alone.
+priv const MOST_PLACES: u64 = 30_000_000
+/// So many countries are worked on at once. The other threads read on.
+priv const MOST_WRITTEN: u64 = 6
+
+/// Whole lines of a dump. They go from one thread to the next, so that unpacking the dump, taking it apart and sorting it
+/// into a country all happen at the same time.
+priv struct Chunk { text: std.bytes.Bytes, found: Vec<Option<Vec<capillary.dump.Rows>>>, last: bool, failed: Option<std.sys.IoError> }
+
+/// So many chunks are on their way at once.
+priv const CHUNKS: u64 = 3
+
+/// Fills chunks from standard input, or takes `given` instead. Always cuts at the same places, however the input arrives
+/// and however many threads there are: the same dump must give the same file.
+priv fn fill_chunks(given: Option<view [u8]>, empty: std.sync.Channel<Chunk>, full: std.sync.Channel<Chunk>) needs { std.sys.Stdio } {
+    let rest = std.bytes.Bytes.new()
+    if given is .Some(text) { rest.push_bytes(text) }
+    loop {
+        let next = try empty.recv()
+        let .Ok(chunk) = move next else { return }
+        chunk.text.clear()
+        chunk.text.push_bytes(rest)
+        rest.clear()
+        while !chunk.last && chunk.text.len() < CHUNK {
+            if given is .Some(_) {
+                chunk.last = true
+                break
+            }
+            match try std.sys.Stdio.read_in(mut chunk.text) {
+                .Ok(n) => { if n == 0 { chunk.last = true } },
+                .Err(e) => {
+                    chunk.failed = .Some(move e)
+                    chunk.last = true
+                },
+            }
+        }
+        let last = chunk.last
+        if !last {
+            let end = CHUNK
+            while end > 0 && chunk.text.byte(end - 1) != '\n' { end -= 1 }
+            rest.push_bytes(chunk.text.view_range(end, chunk.text.len()))
+            chunk.text.truncate(end)
+        }
+        if full.send(move chunk).is_err() || last { return }
+    }
+}
+
+/// Reads the places of every chunk.
+priv fn parse_chunks(wanted: Vec<bool>, full: std.sync.Channel<Chunk>, parsed: std.sync.Channel<Chunk>) needs { std.tasks.Tasks } {
+    loop {
+        let next = try full.recv()
+        let .Ok(chunk) = move next else { return }
+        chunk.found = std.tasks.par_map_dynamic(split(chunk.text), 1) { p => read_piece(chunk.text.view_range(p.at, p.at + p.len), wanted) }
+        let last = chunk.last
+        if parsed.send(move chunk).is_err() || last { return }
+    }
+}
+
+/// `.None` if a line is not valid JSON.
+priv fn read_piece(text: [u8], wanted: Vec<bool>) -> Option<Vec<capillary.dump.Rows>> {
+    match try capillary.dump.read_lines(text, wanted) {
+        .Ok(found) => .Some(move found),
+        .Err(_) => .None,
+    }
+}
+
+/// Work on a country for another thread, and what came of it.
+priv enum Job { Prepare { turn: u64, rows: capillary.dump.Rows, names: [u32; 4], path: str }, Finish { country: Prepared } }
+
+priv enum Done { Prepared { country: Prepared }, Finished { part: Part }, Failed { why: std.sys.IoError } }
+
+/// Does the next job. No job waits for another one, so it does not matter how many threads there are.
+priv fn do_next(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, file: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks } {
+    let next = try jobs.recv()
+    let .Ok(job) = move next else { return }
+    let _ = done.send(match move job {
+        .Prepare { turn, rows, names, path } => match try prepare(move rows, names, path, turn) {
+            .Ok(country) => .Prepared { country: move country },
+            .Err(why) => .Failed { why: move why },
+        },
+        .Finish { country } => match try finish(move country, file) {
+            .Ok(part) => .Finished { part: move part },
+            .Err(why) => .Failed { why: move why },
+        },
+    })
+}
+
+/// The countries that are worked on.
+priv struct Bench {
+    /// Those that wait until all before them have booked.
+    waiting: Vec<Prepared>,
+    /// Whose turn it is to book, and how many countries there are so far.
+    next: u64,
+    begun: u64,
+    /// Countries and places that are not finished.
+    open: u64,
+    places: u64,
+}
+
+/// Takes in what came of a job. Returns the countries that can be finished now.
+priv fn Bench.take(mut b: Bench, move done: Done, mut ledger: Ledger, mut parts: Vec<Part>) -> Vec<Prepared> fails { std.sys.IoError } {
+    match move done {
+        .Failed { why } => { fail move why },
+        .Finished { part } => {
+            b.open -= 1
+            b.places -= part.counts.places
+            parts.push(move part)
+        },
+        .Prepared { country } => b.waiting.push(move country),
+    }
+    let ready: Vec<Prepared> = []
+    let i: u64 = 0
+    while i < b.waiting.len() {
+        if b.waiting[i].turn != b.next {
+            i += 1
+            continue
+        }
+        let .Ok(country) = move try b.waiting.swap_remove(i) else { break }
+        country.book(mut ledger)
+        ready.push(move country)
+        b.next += 1
+        i = 0
+    }
+    ready
+}
+
+priv fn read_header(all: [u8], mut countries: Countries, mut date: std.bytes.Bytes) fails { std.json.Bad } {
+    let at: u64 = 0
+    for _i in 0..2 {
+        if at >= all.len() { return }
+        let start = at
+        let end = std.bytes.next_line(all, mut at)
+        let doc = std.json.Cursor.new(all[start..end])
+        if doc.str_or("type", "")? == "NominatimDumpFile" { date.push_str(doc.field("content")?.str_or("data_timestamp", "")?) }
+        read_countries(all[start..end], mut countries)?
+    }
+}
+
+/// The two letters of a country.
+priv fn name_of_land(land: u64) -> str {
+    if land >= capillary.dump.LANDS - 1 { return "none" }
+    let code: [u8; 2] = ['a' + (land / 26).to_u8(), 'a' + (land % 26).to_u8()]
+    std.bytes.to_str(code) ?? ""
+}
+
+/// Builds an index from a whole dump in memory. For tests.
+pub fn build_from_text(text: [u8], path: str) -> Report
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, BadDump }
+{
+    build(.Some(text), Vec.filled(capillary.dump.LANDS, true), path)?.1
+}
+
+/// What became of every place of every country. A house on no known street and in no village of that name is
+/// still found, as part of a street that is only known from its houses.
+priv fn country_report(read: Read) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("country\tplaces\tunwanted\tnothing to find\tnamed\tstreet pieces\thouses\thouses without street\ton a street\tin a village\twithout both\ton a street or in a village %\n")
+    // Country, houses on a street, houses in a village.
+    let rows: Vec<(u64, capillary.dump.Counts, u64, u64)> = [(p.land, p.counts, p.joined, p.in_village) for p in read.parts]
+    for x in read.others { rows.push((x.0, x.1, 0, 0)) }
+    rows.sort_unstable_by { (a: (u64, capillary.dump.Counts, u64, u64), b: (u64, capillary.dump.Counts, u64, u64)) -> Ordering => a.0.cmp(b.0) }
+    for x in rows {
+        let c = x.1
+        out.push_str(name_of_land(x.0))
+        for n in [c.places, c.unwanted, c.nothing_to_find, c.named, c.pieces, c.houses, c.houses_without_street, x.2, x.3, c.houses - x.2 - x.3] {
+            out.push_byte('\t')
+            out.push_u64(n)
+        }
+        out.push_byte('\t')
+        let share = (x.2 + x.3) * 10_000 / std.num.max(c.houses, 1)
+        out.push_u64(share / 100)
+        out.push_byte('.')
+        out.push_byte('0' + (share / 10 % 10).to_u8())
+        out.push_byte('0' + (share % 10).to_u8())
+        out.push_byte('\n')
+    }
+    out
+}
+
+priv fn sample_report(parts: Vec<Part>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("result\thouse\tnumber\tstreet\tpostcode\ttown\tdistrict\tpiece\tpiece name\tpiece postcode\tpiece town\tpiece district\tmetres\n")
+    for p in parts { out.push_bytes(p.sample) }
+    out
+}
+
+/// Reads a dump, which has one country after another, from standard input or from `given`. Whenever a country is
+/// complete, other threads write it to `file` and its part to `dir` while the next one is read.
+priv fn read_parts(given: Option<view [u8]>, wanted: Vec<bool>, dir: str, file: std.os.Fd, mut ledger: Ledger) -> Read
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, BadDump }
+{
+    let clock = std.perf.now_ns()
+    let out = Read { parts: [], counts: capillary.dump.Counts {}, others: [], date: std.bytes.Bytes.new(), seen: Vec.filled(capillary.dump.LANDS, false) }
+    let countries = Countries { codes: [], names: [] }
+    let empty: std.sync.Channel<Chunk> = std.sync.Channel.new(CHUNKS)
+    defer { std.sync.Channel.release(move empty) }
+    let full: std.sync.Channel<Chunk> = std.sync.Channel.new(CHUNKS)
+    defer { std.sync.Channel.release(move full) }
+    let parsed: std.sync.Channel<Chunk> = std.sync.Channel.new(CHUNKS)
+    defer { std.sync.Channel.release(move parsed) }
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    defer { std.sync.Channel.release(move jobs) }
+    let done: std.sync.Channel<Done> = std.sync.Channel.new(0)
+    defer { std.sync.Channel.release(move done) }
+    for _i in 0..CHUNKS { let _ = empty.send(Chunk { text: std.bytes.Bytes.with_capacity(CHUNK + (1 << 20)), found: [], last: false, failed: .None }) }
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        defer { Vec.drain_with(move threads) { move t => std.tasks.Task.join_ok(move t) } }
+        // On an error nobody takes the chunks any more, and the threads must not wait for that.
+        defer {
+            std.sync.Channel.close(empty)
+            std.sync.Channel.close(full)
+            std.sync.Channel.close(parsed)
+        }
+        threads.push_linear(fork { fill_chunks(given, empty, full) })
+        threads.push_linear(fork { parse_chunks(wanted, full, parsed) })
+        let rows = capillary.dump.Rows.new(1 << 16)
+        let bench = Bench { waiting: [], next: 0, begun: 0, open: 0, places: 0 }
+        let bytes: u64 = 0
+        let other_lines: u64 = 0
+        let last = false
+        while !last {
+            let next = try parsed.recv()
+            let .Ok(chunk) = move next else { fail BadDump { why: "reading stopped" } }
+            if move chunk.failed is .Some(e) { fail move e }
+            chunk.failed = .None
+            last = chunk.last
+            if !last && chunk.text.is_empty() { fail BadDump { why: "a line is longer than 128 MiB" } }
+            if bytes == 0 {
+                read_header(chunk.text, mut countries, mut out.date)?
+                if out.date.is_empty() { fail BadDump { why: "the input does not start with the header of a dump" } }
+            }
+            // `.None` is the end of the dump.
+            let found: Vec<Option<capillary.dump.Rows>> = []
+            for result in move std.mem.replace(mut chunk.found, []) {
+                let .Some(more) = move result else { fail BadDump { why: "the dump holds a line that is not valid JSON" } }
+                for x in move more { found.push(.Some(move x)) }
+            }
+            if last { found.push(.None) }
+            bytes += chunk.text.len()
+            let _ = empty.send(move chunk)
+            for part in move found {
+                let land = capillary.dump.LANDS
+                if part is .Some(p) {
+                    if p.mixed_lines > 0 { fail BadDump { why: "a line holds places of several countries" } }
+                    other_lines += p.other_lines
+                    // The header and the list of countries.
+                    if other_lines > 2 { fail BadDump { why: "a line is neither a place nor the header" } }
+                    if p.land == capillary.dump.LANDS { continue }
+                    land = p.land
+                    capillary.dump.add_counts(mut out.counts, p.counts)
+                }
+                if land != rows.land {
+                    let complete = std.mem.replace(mut rows, capillary.dump.Rows.new(1 << 16))
+                    if land != capillary.dump.LANDS {
+                        if out.seen[land] { fail BadDump { why: "the dump is not sorted by country: ${name_of_land(land)} comes twice" } }
+                        out.seen[land] = true
+                    }
+                    if complete.land != capillary.dump.LANDS && !wanted[complete.land] { out.others.push((complete.land, complete.counts)) }
+                    if complete.land != capillary.dump.LANDS && wanted[complete.land] {
+                        bench.places += complete.counts.places
+                        let names = names_of_land(countries, complete.land, mut complete.strings)
+                        let path = "$dir/${name_of_land(complete.land)}"
+                        let _ = jobs.send(.Prepare { turn: bench.begun, rows: move complete, names, path })
+                        threads.push_linear(fork { do_next(jobs, done, file) })
+                        bench.begun += 1
+                        bench.open += 1
+                    }
+                }
+                // Take in what is done. Wait for it if there is too much at once, and at the end for everything.
+                loop {
+                    let wait = bench.open > 0 && (part is .None || bench.open > MOST_WRITTEN || bench.places + rows.counts.places > MOST_PLACES)
+                    let next: Option<Done> = if wait { try done.recv() } else { match done.try_recv() { .Ok(x) => .Some(move x), .Err(_) => .None } }
+                    let .Some(result) = move next else { break }
+                    for country in move bench.take(move result, mut ledger, mut out.parts)? {
+                        let _ = jobs.send(.Finish { country: move country })
+                        threads.push_linear(fork { do_next(jobs, done, file) })
+                    }
+                }
+                if move part is .Some(p) { capillary.dump.merge(mut rows, p) }
+            }
+            say("read ${bytes >> 20} MiB, ${out.counts.places} places (${seconds(clock)} s)")
+        }
+    }
+    if out.parts.is_empty() { fail BadDump { why: "the dump holds no places in the wanted countries" } }
+    // A country without any entry begins where the next one does, and has to stand before it.
+    out.parts.sort_unstable_by { (a: Part, b: Part) -> Ordering =>
+        if a.doc == b.doc { a.docs.cmp(b.docs) } else { a.doc.cmp(b.doc) }
+    }
+    out
+}
+
+priv const PART: u64 = 2 << 20
+
+priv fn split(text: [u8]) -> Vec<capillary.index.Span> {
+    let out: Vec<capillary.index.Span> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + PART, text.len())
+        while end < text.len() && text[end - 1] != '\n' { end += 1 }
+        out.push(capillary.index.Span { at, len: end - at })
+        at = end
+    }
+    out
+}

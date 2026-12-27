@@ -1,0 +1,650 @@
+/// The index file: one read-only file of numbered sections, mapped into memory. All numbers are
+/// little-endian. docs/index-format.md describes every section.
+///
+/// It is made for a disk: what one step of a search needs lies side by side, and the few small sections that
+/// lead there (the guides) are read again and again, so they stay in memory.
+namespace capillary.index
+
+pub const MAGIC: u64 = 0x3158_4449_4f45_4753 // "SGEOIDX1"
+pub const VERSION: u32 = 9
+pub const HEADER: u64 = 4096
+/// Where the date of the map data is in the header.
+pub const DATE_AT: u64 = 1024
+
+/// Entries, houses and details have no section: those of every country lie together, between header and sections.
+///
+/// Section numbers. The header holds offset and length of each. First the guides.
+/// First term of every page of `TERMS`: its number, the end of its text, its text.
+pub const TERM_FIRST: u64 = 0
+pub const TERM_GUIDE_AT: u64 = 1
+pub const TERM_GUIDE: u64 = 2
+/// Where every group of 64 entries is, and its length, see `group_word`.
+pub const ENTRIES_AT: u64 = 3
+/// The best that every `BLOCK` postings in a row can reach, their first entry, and where they are in `POSTINGS`.
+pub const BLOCKS: u64 = 4
+/// Common beginnings ("s", "ha") with an own list of entries in `POSTINGS`.
+pub const BEGINNINGS: u64 = 5
+/// Every country in the order of the entries: code, first entry and the one after the last, the same for houses, a
+/// free word, then where its details and houses are in the file.
+pub const COUNTRIES: u64 = 6
+/// Where the entries of every beginning of a hash start in `TYPOS`.
+pub const TYPOS_AT: u64 = 7
+/// First house of every group of 64 entries.
+pub const FIRST_HOUSE: u64 = 8
+/// Every 256th cell of `CELLS` and `DOC_CELLS`.
+pub const CELL_GUIDE: u64 = 9
+pub const DOC_CELL_GUIDE: u64 = 10
+/// House numbers; tags; streets as addresses write them.
+pub const STRINGS: u64 = 11
+/// Entries number the terms in the order in which the builder met them. This says where each is in the alphabet.
+pub const RANKS: u64 = 12
+/// All terms in pages of 4 KB, each with the numbers a search needs of it.
+pub const TERMS: u64 = 13
+pub const POSTINGS: u64 = 14
+/// For every term, the entry ranges of all areas that hold it.
+pub const AREA_RANGES: u64 = 15
+pub const TYPOS: u64 = 16
+/// Eight bytes per entry: importance and kind points (11 bits), kind (4 bits), letters of the shortest
+/// name (6 bits), what kind of place it is (4 bits), marks of its words (15 bits). For going through whole ranges of entries.
+pub const STANDINGS: u64 = 17
+/// House and street, for houses whose address writes the street differently than the map does.
+pub const OWN_STREETS: u64 = 18
+pub const CELLS: u64 = 19
+pub const CELL_HOUSES: u64 = 20
+pub const DOC_CELLS: u64 = 21
+pub const CELL_DOCS: u64 = 22
+pub const SECTIONS: u64 = 23
+/// Sections before this one are guides.
+pub const GUIDES: u64 = 13
+
+pub const BLOCK: u64 = 64
+pub const BLOCK_SIZE: u64 = 24
+pub const CELL_STEP: u64 = 256
+/// In the width of a block: the numbers as they are, not their distances.
+pub const RAW: u8 = 0x80
+
+pub const PAGE: u64 = 4096
+/// Numbers of a term: first posting, first range of areas, first entry on a street of that name, entries in its
+/// areas (all four summed up over the terms before), then points of its best entry and the end of its text.
+pub const TERM_WORDS: u64 = 5
+pub const AT_POSTINGS: u64 = 0
+pub const AT_RANGES: u64 = 1
+pub const AT_BESIDE: u64 = 2
+pub const AT_INSIDE: u64 = 3
+pub const AT_BEST: u64 = 4
+
+pub const ENTRY_WORDS: u64 = 7
+/// Number, country, postcode, three lists of terms, six names. Names and lists lie in the same group.
+pub const AREA_WORDS: u64 = 12
+pub const AREA_PART_COUNTRY: u64 = capillary.dump.PARTS
+pub const DETAIL_SIZE: u64 = 28
+pub const HOUSE_SIZE: u64 = 24
+/// In the string number of a house: its address writes the street differently.
+pub const OWN_STREET: u32 = 0x8000_0000
+/// In the string number of a house: listed once more, by its second number.
+pub const SECOND_NUMBER: u32 = 0x4000_0000
+
+/// Words of a country in `COUNTRIES`.
+pub const COUNTRY_WORDS: u64 = 10
+
+/// Place and length of a group of entries, both a multiple of eight, in one number.
+pub fn group_word(at: u64, len: u64) -> u64 {
+    assert at % 8 == 0 && len % 8 == 0 && len >> 3 < 1 << 24
+    (at >> 3 << 24) | (len >> 3)
+}
+
+/// Bits of a standing.
+pub const STANDING_BITS: u64 = 40
+/// The first 25 bits; in the 15 after them, `mark` of every word in every name of the entry.
+pub const OWN_BITS: u64 = 25
+pub const ALL_MARKS: u64 = 0x7fff
+
+/// Every word sets one of 15 bits, by its first two letters. So an entry says without a further look that a word, even
+/// an unfinished one, is not in its name.
+pub fn mark(word: [u8]) -> u64 {
+    if word.len() == 0 { return ALL_MARKS }
+    1u64 << ((word[0].to_u64() * 7 + (if word.len() > 1 { word[1].to_u64() } else { 0 }) * 11) % 15)
+}
+pub const VILLAGE: u32 = 1 << 21
+pub const NUMBERED: u32 = 1 << 22
+pub const LONG: u32 = 1 << 23
+pub const MUNICIPALITY: u32 = 1 << 24
+
+/// Bits of a hash that choose the place in `TYPOS_AT`, and those left over.
+pub const TYPO_BUCKETS: u64 = 1 << 20
+pub const TYPO_REST: u32 = 12
+
+/// Grid cells for "what is near this point": 0.002 degrees, about 220 x 140 m in Germany.
+pub const CELL_UNITS: i64 = 20_000
+
+/// A term inside a name: number of the term, its length and whether it is a minor part of the
+/// name ("Saale" in "Halle (Saale)").
+pub const TERM_BITS: u32 = 26
+pub const TERM_MASK: u32 = 0x3ff_ffff
+/// Marks an area term that comes from the postcode, town, district or locality.
+pub const NEAR_TERM: u32 = 0x8000_0000
+
+pub enum BadIndex { Header, Version { found: u32 }, Size { expected: u64, found: u64 } }
+
+@derive(Copy)
+pub struct Span { pub at: u64, pub len: u64 }
+
+@derive(Copy)
+pub struct Layout {
+    pub spans: [Span; 23],
+    pub docs: u64,
+    pub terms: u64,
+    pub houses: u64,
+    pub cells: u64,
+    pub doc_cells: u64,
+    pub term_bits: u32,
+    pub beginnings: u64,
+}
+
+/// The mapped bytes and where everything is. Cheap to copy.
+@derive(Copy)
+pub struct Db { pub d: [u8], pub l: Layout }
+
+/// Bits that hold every number below `n`.
+pub fn bits_for(n: u64) -> u32 {
+    let bits: u32 = 0
+    while bits < 64 && n > 1u64 << bits { bits += 1 }
+    bits
+}
+
+/// How a hash is kept beside a term of `term_bits`: as much of its last bits as fits.
+@inline
+pub fn typo_rest(hash: u64, term_bits: u32) -> u32 {
+    let kept = std.num.min(TYPO_REST, 32 - term_bits)
+    ((hash & ((1u64 << TYPO_REST) - 1)) >> (TYPO_REST - kept)).to_u32()
+}
+
+pub fn read_layout(d: [u8]) -> Layout fails { BadIndex } {
+    if d.len() < HEADER || std.bytes.load_u64_le(d, 0) != MAGIC { fail BadIndex.Header }
+    let version = std.bytes.load_u32_le(d, 8)
+    if version != VERSION { fail BadIndex.Version { found: version } }
+    let total = std.bytes.load_u64_le(d, 16)
+    // The end carries the mark again: a copy that stopped half way may still have the full length.
+    if std.bytes.load_u64_le(d, d.len() - 8) != MAGIC { fail BadIndex.Header }
+    if total != d.len() { fail BadIndex.Size { expected: total, found: d.len() } }
+    let spans: [Span; 23] = [Span { at: 0, len: 0 }; 23]
+    for i in 0..SECTIONS {
+        let at = std.bytes.load_u64_le(d, 64 + i * 16)
+        let len = std.bytes.load_u64_le(d, 72 + i * 16)
+        if at > total || len > total - at { fail BadIndex.Header }
+        spans[i] = Span { at, len }
+    }
+    // Lists that belong together must have fitting lengths. A file that was cut or comes from another version of
+    // the builder stops here, not in the middle of a search.
+    let docs = spans[STANDINGS].len / 8
+    let pages = spans[TERMS].len / PAGE
+    let ok = spans[TERMS].len % PAGE == 0 && spans[TERMS].at % PAGE == 0
+        && spans[TERM_FIRST].len == (pages + 1) * 4 && spans[TERM_GUIDE_AT].len == (pages + 1) * 4
+        && spans[ENTRIES_AT].len == (docs + BLOCK - 1) / BLOCK * 8 && spans[FIRST_HOUSE].len == spans[ENTRIES_AT].len / 2 + 4
+        && spans[COUNTRIES].len % (COUNTRY_WORDS * 4) == 0
+        && spans[CELL_GUIDE].len == (spans[CELLS].len / 16 + CELL_STEP - 1) / CELL_STEP * 8 && spans[DOC_CELL_GUIDE].len == (spans[DOC_CELLS].len / 16 + CELL_STEP - 1) / CELL_STEP * 8
+        && spans[TYPOS_AT].len == (TYPO_BUCKETS + 1) * 4
+    if !ok { fail BadIndex.Header }
+    for k in 0..spans[COUNTRIES].len / (COUNTRY_WORDS * 4) {
+        let row = d[spans[COUNTRIES].at + k * COUNTRY_WORDS * 4..spans[COUNTRIES].at + (k + 1) * COUNTRY_WORDS * 4]
+        for x in [(4u64, 24u64, DETAIL_SIZE), (12u64, 32u64, HOUSE_SIZE)] {
+            let from = std.bytes.load_u32_le(row, x.0).to_u64()
+            let to = std.bytes.load_u32_le(row, x.0 + 4).to_u64()
+            let at = std.bytes.load_u64_le(row, x.1)
+            if from > to || at > total || (to - from) * x.2 > total - at { fail BadIndex.Header }
+        }
+    }
+    let terms = std.bytes.load_u32_le(d, spans[TERM_FIRST].at + pages * 4).to_u64()
+    if spans[RANKS].len != terms * 4 { fail BadIndex.Header }
+    Layout {
+        spans, docs, terms,
+        houses: spans[CELL_HOUSES].len / 4,
+        cells: spans[CELLS].len / 16,
+        doc_cells: spans[DOC_CELLS].len / 16,
+        term_bits: bits_for(terms),
+        beginnings: spans[BEGINNINGS].len / 16,
+    }
+}
+
+/// Date of the map data as written in the dump header, e.g. "2026-12-19T23:59:17.000+00:00".
+pub fn data_date(d: [u8]) -> [u8] {
+    let n = std.num.min(std.bytes.load_u32_le(d, DATE_AT).to_u64(), 64)
+    d[DATE_AT + 4..DATE_AT + 4 + n]
+}
+
+@inline
+pub fn Db.u32_at(db: Db, section: u64, i: u64) -> u32 {
+    std.bytes.load_u32_le(db.d, db.l.spans[section].at + i * 4)
+}
+
+@inline
+pub fn Db.u64_at(db: Db, section: u64, i: u64) -> u64 {
+    std.bytes.load_u64_le(db.d, db.l.spans[section].at + i * 8)
+}
+
+/// The number at a place in the file.
+@inline
+pub fn Db.word(db: Db, at: u64) -> u32 { std.bytes.load_u32_le(db.d, at) }
+
+/// A string by number (its offset in the string section). 0 is the empty string.
+pub fn Db.string(db: Db, id: u32) -> [u8] from { db } {
+    let at = db.l.spans[STRINGS].at + id.to_u64()
+    let n = std.bytes.load_u16_le(db.d, at).to_u64()
+    db.d[at + 2..at + 2 + n]
+}
+
+/// A text inside a group of entries: number, length, letters. Equal texts of one country have equal numbers.
+pub fn Db.text(db: Db, at: u64) -> [u8] from { db } { db.d[at + 8..at + 8 + db.word(at + 4).to_u64()] }
+
+/// Where the group of an entry is, and its length.
+@inline
+pub fn Db.group(db: Db, doc: u32) -> (u64, u64) {
+    let x = db.u64_at(ENTRIES_AT, doc.to_u64() / BLOCK)
+    (x >> 24 << 3, (x & 0xff_ffff) << 3)
+}
+
+/// The place in the alphabet of a term as the entries and areas name it.
+@inline
+pub fn Db.rank(db: Db, word: u32) -> u32 { db.u32_at(RANKS, (word & TERM_MASK).to_u64()) }
+
+/// Where in `COUNTRIES` the last country is whose word `which` is not above `id`.
+@inline
+priv fn Db.country_row(db: Db, which: u64, id: u32) -> u64 {
+    let at = db.l.spans[COUNTRIES].at
+    let lo: u64 = 0
+    let n = db.l.spans[COUNTRIES].len / (COUNTRY_WORDS * 4)
+    while n > 1 {
+        let half = n / 2
+        if db.word(at + ((lo + half) * COUNTRY_WORDS + which) * 4) <= id { lo += half }
+        n -= half
+    }
+    at + lo * COUNTRY_WORDS * 4
+}
+
+/// Where the details of an entry are.
+pub fn Db.details_at(db: Db, id: u32) -> u64 {
+    let row = db.country_row(1, id)
+    std.bytes.load_u64_le(db.d, row + 24) + (id - db.word(row + 4)).to_u64() * DETAIL_SIZE
+}
+
+/// Where a house is. All houses of an entry lie together.
+pub fn Db.house_at(db: Db, id: u32) -> u64 {
+    let row = db.country_row(3, id)
+    std.bytes.load_u64_le(db.d, row + 32) + (id - db.word(row + 12)).to_u64() * HOUSE_SIZE
+}
+
+/// Whether there is an entry with this number. Every country begins with a new group, so the last group of the one
+/// before may have fewer than 64.
+@inline
+pub fn Db.has(db: Db, id: u32) -> bool { id.to_u64() % BLOCK < db.word(db.group(id).0).to_u64() }
+
+@derive(Copy)
+pub struct Doc {
+    pub lat: i32,
+    pub lon: i32,
+    /// Where its area is in the file.
+    pub area: u64,
+    /// Where its names are in the file.
+    pub names: u64,
+    pub first_house: u32,
+    pub houses: u32,
+    pub importance: u16,
+    pub kind: u8,
+    /// Stored like a street, but its name is that of the village around the houses.
+    pub village: bool,
+    /// For a street: number shared by all parts of the same street, within its country.
+    pub street: u32,
+    /// For a named place: where the name of its street is in the file, or 0.
+    pub beside: u64,
+    pub osm: u64,
+    pub tag: u32,
+    pub number: u32,
+    pub west: i32,
+    pub north: i32,
+    pub east: i32,
+    pub south: i32,
+}
+
+/// What a search needs to judge an entry and to tell it from others. All of it is in one group.
+@derive(Copy)
+pub struct Entry {
+    pub id: u32,
+    pub standing: u32,
+    pub lat: i32,
+    pub lon: i32,
+    pub importance: u16,
+    pub kind: u8,
+    pub area: u64,
+    pub names: u64,
+    pub street: u32,
+    pub beside: u64,
+    pub first_house: u32,
+    pub houses: u32,
+    /// Its own house number (string number), for a named place.
+    pub number: u32,
+}
+
+pub fn Db.entry(db: Db, id: u32) -> Entry {
+    let (group, _) = db.group(id)
+    let at = group + 4 + (id.to_u64() % BLOCK) * ENTRY_WORDS * 4
+    let d = db.d[at..at + ENTRY_WORDS * 4]
+    let standing = std.bytes.load_u32_le(d, 0)
+    let mixed = std.bytes.load_u32_le(d, 12)
+    let more = std.bytes.load_u32_le(d, 24)
+    let kind = ((standing >> 11) & 15).to_u8()
+    let is_street = kind == capillary.dump.KIND_STREET
+    let street = std.bytes.load_u32_le(d, 16)
+    let number = std.bytes.load_u32_le(d, 20)
+    Entry {
+        id, standing, lat: std.bytes.load_u32_le(d, 4).to_i32(), lon: std.bytes.load_u32_le(d, 8).to_i32(),
+        importance: (mixed & 0xffff).to_u16(), kind,
+        area: group + (more >> 16).to_u64() * 4, names: group + (mixed >> 16).to_u64() * 4,
+        street: if is_street { street } else { 0 }, beside: if is_street || street == 0 { 0 } else { group + street.to_u64() * 4 },
+        first_house: if is_street { number } else { 0 }, houses: more & 0xffff, number: if is_street { 0 } else { number },
+    }
+}
+
+/// Everything about an entry; only for those that are shown.
+pub fn Db.doc(db: Db, id: u32) -> Doc {
+    let e = db.entry(id)
+    let at = db.details_at(id)
+    let d = db.d[at..at + DETAIL_SIZE]
+    Doc {
+        lat: e.lat, lon: e.lon, area: e.area, names: e.names, first_house: e.first_house, houses: e.houses,
+        importance: e.importance, kind: e.kind, village: e.standing & VILLAGE != 0, street: e.street, beside: e.beside,
+        osm: std.bytes.load_u64_le(d, 0), tag: std.bytes.load_u32_le(d, 8), number: e.number,
+        west: std.bytes.load_u32_le(d, 12).to_i32(), north: std.bytes.load_u32_le(d, 16).to_i32(),
+        east: std.bytes.load_u32_le(d, 20).to_i32(), south: std.bytes.load_u32_le(d, 24).to_i32(),
+    }
+}
+
+/// Number of an area, the same in every group.
+@inline
+pub fn Db.area_id(db: Db, area: u64) -> u32 { db.word(area) }
+
+/// Two letters, packed, or 0.
+@inline
+pub fn Db.area_country(db: Db, area: u64) -> u32 { db.word(area + 4) }
+
+/// Place in the file of a text or list that belongs to an area. It lies before the area, so many words away.
+@inline
+priv fn Db.of_area(db: Db, area: u64, word: u64) -> u64 { area - db.word(area + word * 4).to_u64() * 4 }
+
+/// Where the postcode of an area is, for `text` and `word`.
+@inline
+pub fn Db.area_postcode(db: Db, area: u64) -> u64 { db.of_area(area, 2) }
+
+/// Where the terms of the postcode (0), of the town with its parts (1) and of the rest (2) are: their number, then they.
+@inline
+pub fn Db.area_terms(db: Db, area: u64, list: u64) -> u64 { db.of_area(area, 3 + list) }
+
+/// Where the name of part `part` of an area is, for `text` and `word`. The builder already filled gaps from other languages.
+@inline
+pub fn Db.area_part(db: Db, area: u64, part: u64, lang: u64) -> u64 {
+    let four = db.of_area(area, 6 + part)
+    four - db.word(four + lang * 4).to_u64() * 4
+}
+
+@derive(Copy)
+pub struct House { pub lat: i32, pub lon: i32, pub value: u32, pub number: u32, pub own_street: bool, pub osm: u64 }
+
+pub fn Db.house(db: Db, id: u32) -> House {
+    let at = db.house_at(id)
+    let d = db.d[at..at + HOUSE_SIZE]
+    let number = std.bytes.load_u32_le(d, 12)
+    House {
+        lat: std.bytes.load_u32_le(d, 0).to_i32(),
+        lon: std.bytes.load_u32_le(d, 4).to_i32(),
+        value: std.bytes.load_u32_le(d, 8),
+        number: number & ~(OWN_STREET | SECOND_NUMBER), own_street: number & OWN_STREET != 0,
+        osm: std.bytes.load_u64_le(d, 16),
+    }
+}
+
+/// The last page of `TERMS` whose first term fits `low`; the first page if none does.
+priv fn Db.last_page(db: Db, low: u64 -> bool) -> u64 {
+    let lo: u64 = 0
+    let hi = db.l.spans[TERMS].len / PAGE
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if low(mid) { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Db.guide_text(db: Db, page: u64) -> [u8] from { db } {
+    let lo = if page == 0 { 0 } else { db.u32_at(TERM_GUIDE_AT, page - 1).to_u64() }
+    let at = db.l.spans[TERM_GUIDE].at
+    db.d[at + lo..at + db.u32_at(TERM_GUIDE_AT, page).to_u64()]
+}
+
+/// Page of a term.
+pub fn Db.page_of(db: Db, term: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = db.l.spans[TERMS].len / PAGE
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if db.u32_at(TERM_FIRST, mid) <= term { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Page where `key` is, if it is a term.
+pub fn Db.page_for(db: Db, key: [u8]) -> u64 { db.last_page() { p => std.bytes.cmp(db.guide_text(p), key) != Ordering.Greater } }
+
+/// Page where the terms that begin with `key` end.
+pub fn Db.page_after(db: Db, key: [u8]) -> u64 { db.last_page() { p => std.bytes.cmp(db.guide_text(p), key) != Ordering.Greater || std.bytes.starts_with(db.guide_text(p), key) } }
+
+/// Where a page of terms is in the file.
+@inline
+pub fn Db.page_at(db: Db, page: u64) -> u64 { db.l.spans[TERMS].at + page * PAGE }
+
+/// Text number `k` of a page.
+priv fn Db.text_in(db: Db, page: u64, k: u64) -> [u8] from { db } {
+    let at = db.page_at(page)
+    let n = db.word(at).to_u64()
+    let texts = at + 4 + (n + 1) * TERM_WORDS * 4
+    let lo = if k == 0 { 0 } else { (db.word(at + 4 + ((k - 1) * TERM_WORDS + AT_BEST) * 4) >> 16).to_u64() }
+    db.d[texts + lo..texts + (db.word(at + 4 + (k * TERM_WORDS + AT_BEST) * 4) >> 16).to_u64()]
+}
+
+pub fn Db.term(db: Db, id: u32) -> [u8] from { db } {
+    let page = db.page_of(id)
+    db.text_in(page, (id - db.u32_at(TERM_FIRST, page)).to_u64())
+}
+
+/// First term that is not smaller than `key`.
+pub fn Db.lower_term(db: Db, key: [u8]) -> u32 { db.first_where(db.page_for(key)) { t => std.bytes.cmp(t, key) != Ordering.Less } }
+
+/// First term after all terms that start with `key`.
+pub fn Db.prefix_end(db: Db, key: [u8], from: u32) -> u32 {
+    std.num.max(from, db.first_where(db.page_after(key)) { t => std.bytes.cmp(t, key) == Ordering.Greater && !std.bytes.starts_with(t, key) })
+}
+
+/// The first term of a page for which `high` holds, or the first of the next page.
+priv fn Db.first_where(db: Db, page: u64, high: [u8] -> bool) -> u32 {
+    let lo: u64 = 0
+    let hi = db.word(db.page_at(page)).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if high(db.text_in(page, mid)) { hi = mid } else { lo = mid + 1 }
+    }
+    db.u32_at(TERM_FIRST, page) + lo.to_u32()
+}
+
+/// One of the summed up numbers before a term, and after the last term of `from..to`. The difference is what the
+/// terms have together, because those of neighbouring terms lie side by side.
+@inline
+pub fn Db.sums(db: Db, which: u64, from: u32, to: u32) -> (u64, u64) {
+    let a = db.page_of(from)
+    let b = if to.to_u64() < db.u32_at(TERM_FIRST, a + 1).to_u64() + 1 { a } else { db.page_of(to - 1) }
+    (db.sum_in(a, from, which), db.sum_in(b, to, which))
+}
+
+@inline
+priv fn Db.sum_in(db: Db, page: u64, term: u32, which: u64) -> u64 {
+    db.word(db.page_at(page) + 4 + ((term - db.u32_at(TERM_FIRST, page)).to_u64() * TERM_WORDS + which) * 4).to_u64()
+}
+
+/// Points of the best entry of a term.
+pub fn Db.term_best(db: Db, term: u32) -> u32 { (db.sum_in(db.page_of(term), term, AT_BEST) & 0xffff).to_u32() }
+
+/// Entries in areas that hold one of the terms `from..to`; twice if two terms fit one area.
+@inline
+pub fn Db.inside(db: Db, from: u32, to: u32) -> u64 {
+    let (lo, hi) = db.sums(AT_INSIDE, from, to)
+    hi - lo
+}
+
+/// Where the list of a common beginning lies in `POSTINGS`.
+pub fn Db.beginning(db: Db, text: [u8]) -> Option<Span> {
+    let key = capillary.text.hash(text)
+    let lo: u64 = 0
+    let hi = db.l.beginnings
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if db.u64_at(BEGINNINGS, mid * 2) < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == db.l.beginnings || db.u64_at(BEGINNINGS, lo * 2) != key { return .None }
+    let at = db.u32_at(BEGINNINGS, lo * 4 + 2).to_u64()
+    .Some(Span { at, len: db.u32_at(BEGINNINGS, lo * 4 + 3).to_u64() - at })
+}
+
+@inline
+pub fn Db.standing(db: Db, doc: u32) -> u64 { db.u64_at(STANDINGS, doc.to_u64()) }
+
+/// The first entry of a block of postings.
+@inline
+pub fn Db.block_first(db: Db, i: u64) -> u32 { db.word(db.l.spans[BLOCKS].at + i * BLOCK_SIZE + 16) }
+
+/// Where the packed numbers of a block begin.
+@inline
+pub fn Db.block_data(db: Db, i: u64) -> u64 { db.l.spans[POSTINGS].at + db.word(db.l.spans[BLOCKS].at + i * BLOCK_SIZE + 20).to_u64() * 8 }
+
+/// The most bytes a block takes.
+pub const MOST_BLOCK: u64 = (BLOCK * 32 + BLOCK * STANDING_BITS) / 8 + 1 + BLOCK * 2 + 8
+
+/// A block divides its box into at most 256 columns or rows, each a power of two wide: the exponent for one side.
+pub fn cell_bits(from: u16, to: u16) -> u32 { bits_for((to.to_u64().saturating_sub(from.to_u64()) >> 8) + 1) }
+
+/// The part of the block's box in which entry `k` of block `i` itself lies, without its houses.
+pub fn Db.place(db: Db, i: u64, k: u64, b: Block) -> Block {
+    let bits = (db.d[db.l.spans[BLOCKS].at + i * BLOCK_SIZE + 3] & ~RAW).to_u64()
+    let at = db.block_data(i) + ((BLOCK - 1) * bits + BLOCK * STANDING_BITS + 7) / 8 + k * 2
+    let x = cell_bits(b.west, b.east)
+    let y = cell_bits(b.south, b.north)
+    let west = b.west.to_u32() + (db.d[at].to_u32() << x)
+    let south = b.south.to_u32() + (db.d[at + 1].to_u32() << y)
+    Block {
+        west: west.to_u16(), south: south.to_u16(),
+        east: std.num.min(west + (1u32 << x) - 1, b.east.to_u32()).to_u16(), north: std.num.min(south + (1u32 << y) - 1, b.north.to_u32()).to_u16(),
+        ..b
+    }
+}
+
+/// Unpacks the entries of a block and their standings. After the end of the last list, they hold nonsense.
+pub fn Db.unpack(db: Db, i: u64, mut docs: [u32; 64], mut standings: [u64; 64]) {
+    let head = db.l.spans[BLOCKS].at + i * BLOCK_SIZE
+    let width = db.d[head + 3]
+    let bits = (width & ~RAW).to_u64()
+    let mask = (1u64 << bits) - 1
+    let from = db.block_data(i)
+    let last = db.word(head + 16)
+    let ordered = width & RAW == 0
+    docs[0] = last
+    let at: u64 = 0
+    for k in 1..64 {
+        let x = ((std.bytes.load_u64_le(db.d, from + at / 8) >> (at % 8)) & mask).to_u32()
+        at += bits
+        last = if ordered { last.wrapping_add(x).wrapping_add(1) } else { x }
+        docs[k] = last
+    }
+    for k in 0..64 {
+        standings[k] = ((std.bytes.load_u64_le(db.d, from + at / 8) >> (at % 8)) & ((1u64 << STANDING_BITS) - 1))
+        at += STANDING_BITS
+    }
+}
+
+/// What the entries of a block have in common.
+@derive(Copy)
+pub struct Block {
+    /// Highest points for importance and kind.
+    pub standing: u16,
+    /// Letters of the shortest name that holds the list's term.
+    pub letters: u8,
+    /// Bit `kind` is set for every kind in the block.
+    pub kinds: u16,
+    /// Box around the entries and their houses, in `BOX_STEP` units.
+    pub west: u16,
+    pub south: u16,
+    pub east: u16,
+    pub north: u16,
+}
+
+/// 0.0055 degrees; 65,535 of them go around the world.
+pub const BOX_STEP: i64 = 54_932
+
+@inline
+pub fn box_x(lon: i32) -> u16 { std.num.clamp((lon.to_i64() + 1_800_000_000) / BOX_STEP, 0, 65_535).to_u16() }
+
+@inline
+pub fn box_y(lat: i32) -> u16 { std.num.clamp((lat.to_i64() + 900_000_000) / BOX_STEP, 0, 65_535).to_u16() }
+
+@inline
+pub fn Db.block(db: Db, i: u64) -> Block {
+    let at = db.l.spans[BLOCKS].at + i * BLOCK_SIZE
+    let a = std.bytes.load_u64_le(db.d, at)
+    let b = std.bytes.load_u64_le(db.d, at + 8)
+    Block {
+        standing: (a & 0xffff).to_u16(), letters: ((a >> 16) & 0xff).to_u8(), kinds: ((a >> 32) & 0xffff).to_u16(),
+        west: (b & 0xffff).to_u16(), south: ((b >> 16) & 0xffff).to_u16(),
+        east: ((b >> 32) & 0xffff).to_u16(), north: (b >> 48).to_u16(),
+    }
+}
+
+/// Row and column of a point in the grid.
+@inline
+pub fn cell_row(lat: i32) -> u64 { std.num.max((lat.to_i64() + 900_000_000) / CELL_UNITS, 0).to_u64() }
+
+@inline
+pub fn cell_column(lon: i32) -> u64 { std.num.max((lon.to_i64() + 1_800_000_000) / CELL_UNITS, 0).to_u64() }
+
+/// 17 bits of row, 18 bits of column.
+@inline
+pub fn cell_key(row: u64, column: u64) -> u64 { (row << 18) | column }
+
+/// The street as the address of this house has it, or 0 if that is the name on the map.
+pub fn Db.own_street(db: Db, house: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = db.l.spans[OWN_STREETS].len / 8
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let found = db.u32_at(OWN_STREETS, mid * 2)
+        if found == house { return db.u32_at(OWN_STREETS, mid * 2 + 1) }
+        if found < house { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+/// The street part that owns a house.
+pub fn Db.doc_of_house(db: Db, house: u32) -> u32 {
+    let group = db.group_of_house(house)
+    for k in 0..BLOCK {
+        let e = db.entry(group * BLOCK.to_u32() + k.to_u32())
+        if e.houses > 0 && house >= e.first_house && house < e.first_house + e.houses { return e.id }
+    }
+    // Every house has a street, so this is a broken file.
+    assert false
+    0
+}
+
+/// The group of 64 entries that has the street of a house.
+pub fn Db.group_of_house(db: Db, house: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = db.l.spans[FIRST_HOUSE].len / 4
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if db.u32_at(FIRST_HOUSE, mid) <= house { lo = mid + 1 } else { hi = mid }
+    }
+    (lo - 1).to_u32()
+}

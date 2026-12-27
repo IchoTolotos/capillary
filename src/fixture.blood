@@ -1,0 +1,41 @@
+/// A tiny dump for tests: a few towns, streets with the same name, houses and a named place.
+namespace capillary.fixture
+
+pub fn area(town: str, district: str, county: str, postcode: str) -> str {
+    let d = if district == "" { "" } else { "\"suburb\":\"$district\"," }
+    "\"address\":{\"street\":\"@\",$d\"city\":\"$town\",\"county\":\"$county\",\"state\":\"Hessen\",\"state:en\":\"Hesse\"},\"postcode\":\"$postcode\",\"country_code\":\"de\""
+}
+
+pub fn place(id: u64, key: str, value: str, kind: str, importance: str, more: str, lon: str, lat: str) -> str {
+    "{\"type\":\"Place\",\"content\":[{\"place_id\":\"$id\",\"object_type\":\"W\",\"object_id\":$id,\"osm_key\":\"$key\",\"osm_value\":\"$value\",\"address_type\":\"$kind\",\"importance\":$importance,$more,\"centroid\":[$lon,$lat]}]}\n"
+}
+
+/// The same place in another country of `header`.
+pub fn abroad(place: str, code: str) -> str { place.replace("\"country_code\":\"de\"", "\"country_code\":\"$code\"") }
+
+pub fn header() -> str {
+    "{\"type\":\"NominatimDumpFile\",\"content\":{\"version\":\"0.1.0\",\"data_timestamp\":\"2026-12-19T23:59:17Z\"}}\n{\"type\":\"CountryInfo\",\"content\":[{\"country_code\":\"de\",\"name\":{\"name\":\"Deutschland\",\"name:en\":\"Germany\",\"name:fr\":\"Allemagne\"}},{\"country_code\":\"dk\",\"name\":{\"name\":\"Danmark\",\"name:en\":\"Denmark\"}}]}\n"
+}
+
+pub fn dump() -> str {
+    let marburg = area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("\"street\":\"@\",", "")
+    let other = area("Gladenbach", "", "Marburg-Biedenkopf", "35075").replace("\"street\":\"@\",", "")
+    let s = header()
+    s.push(place(1, "place", "city", "city", "0.66", "\"name\":{\"name\":\"Halle (Saale)\"},\"country_code\":\"de\"", "11.97", "51.48"))
+    s.push(place(2, "place", "village", "city", "0.41", "\"name\":{\"name\":\"Halle\"},\"country_code\":\"de\"", "9.56", "51.99"))
+    s.push(place(3, "place", "city", "city", "0.75", "\"name\":{\"name\":\"Köln\",\"name:en\":\"Cologne\",\"alt_name\":\"Kölle;Colonia\"},\"country_code\":\"de\"", "6.96", "50.94"))
+    s.push(place(4, "place", "city", "city", "0.78", "\"name\":{\"name\":\"Hamburg\"},\"country_code\":\"de\"", "10.0", "53.55"))
+    // Two streets with one name in two towns, and a street that used to have that name next door.
+    let line = "\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.770,50.7780],[8.780,50.7780]]}"
+    s.push(place(10, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Königsberger Straße\"},$marburg,$line", "8.775", "50.778"))
+    s.push(place(11, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Königsberger Straße\"},$other", "8.58", "50.77"))
+    s.push(place(12, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Neue Straße\",\"old_name\":\"Königsberger Straße\"},$marburg", "8.776", "50.7781"))
+    let house = area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("@", "Königsberger Str.")
+    let far = area("Gladenbach", "", "Marburg-Biedenkopf", "35075").replace("@", "Königsberger Straße")
+    s.push(place(20, "building", "yes", "house", "0.0", "\"housenumber\":\"6\",$house", "8.7748", "50.7785"))
+    s.push(place(21, "building", "yes", "house", "0.0", "\"housenumber\":\"6 a\",$house", "8.7749", "50.7785"))
+    s.push(place(22, "building", "yes", "house", "0.0", "\"housenumber\":\"6\",$far", "8.5801", "50.7701"))
+    s.push(place(23, "building", "yes", "house", "0.0", "\"housenumber\":\"12-14\",$house", "8.7760", "50.7785"))
+    s.push(place(30, "amenity", "cafe", "house", "0.0", "\"name\":{\"name\":\"Café \\\"Zum Eck\\\"\"},\"housenumber\":\"3\",$house", "8.7750", "50.7786"))
+    s
+}

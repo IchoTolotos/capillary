@@ -1,0 +1,76 @@
+namespace capillary.text
+
+priv fn tokens(s: str) -> str {
+    let t = Tokens.new()
+    tokenize(s, mut t)
+    let out = ""
+    for i in 0..t.len() {
+        if i > 0 { out.push("|") }
+        out.push(std.bytes.to_str(t.token(i)) ?? "?")
+    }
+    out
+}
+
+test "German spellings meet in one form" {
+    assert tokens("Köln") == "koln"
+    assert tokens("KOELN") == "koln"
+    assert tokens("Koln") == "koln"
+    assert tokens("Neue Straße") == "neue|strasse"
+    assert tokens("Düsseldorf") == tokens("Duesseldorf")
+    assert tokens("Quelle") == "quelle"
+}
+
+test "street spellings meet in one form" {
+    let want = "haupt|strasse"
+    assert tokens("Hauptstraße") == want
+    assert tokens("Hauptstrasse") == want
+    assert tokens("Hauptstr.") == want
+    assert tokens("Haupt Str") == want
+    assert tokens("HAUPTSTRASSE") == want
+    assert tokens("Haupt-Straße") == want
+}
+
+test "words that only look like streets stay whole" {
+    assert tokens("Bistr") == "bistr"
+}
+
+test "separators, parentheses and accents" {
+    assert tokens("Halle (Saale)") == "halle|saale"
+    assert tokens("Baden-Württemberg") == "baden|wurttemberg"
+    assert tokens("L'Isle-Adam") == "l|isle|adam"
+    assert tokens("Łódź") == "lodz"
+    assert tokens("St. Gallen") == "sankt|gallen"
+    assert tokens("Praça São João") == "praca|sao|joao"
+    assert tokens("") == ""
+    assert tokens(" ,-/ ") == ""
+}
+
+test "asides are marked" {
+    let t = Tokens.new()
+    tokenize("Halle (Saale) Ost", mut t)
+    assert !t.aside[0]
+    assert t.aside[1]
+    assert !t.aside[2]
+}
+
+test "broken UTF-8 never traps" {
+    let bad: Vec<u8> = [0xff, 'a', 0xc3, 0xe2, 0x82, 'b', 0xf0, 0x9f]
+    let t = Tokens.new()
+    tokenize(bad, mut t)
+    assert t.len() > 0
+}
+
+test "any bytes tokenize without a trap" (seed: u64) {
+    let x = seed % 2147483648
+    let t = Tokens.new()
+    for _round in 0..200 {
+        let b = std.bytes.Bytes.new()
+        for _i in 0..24 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            b.push_byte((x >> 8).to_u8())
+        }
+        t.clear()
+        tokenize(b, mut t)
+        for i in 0..t.len() { assert t.token(i).len() > 0 }
+    }
+}

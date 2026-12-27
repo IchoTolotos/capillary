@@ -1,0 +1,84 @@
+# Capillary
+
+A fast geocoder for the whole world that needs almost no memory: it turns typed addresses and places into coordinates, and coordinates
+into addresses. Written in [Blood](https://github.com/anomalyco/blood) 0.0.23, built from OpenStreetMap data, and a drop-in replacement
+for [Photon](https://github.com/komoot/photon)'s `/api` and `/reverse`.
+
+- **Small:** the index of the planet is one file of 33 GB (Europe 13 GB) that stays on the disk. The server itself needs about 9 MB of
+  memory; the operating system keeps in memory what is used often.
+- **Fast:** half of all searches take less than half a millisecond, 95 % less than 15 ms.
+- **Forgiving:** typos, missing accents, short forms, any order of the parts, house numbers with letters and ranges, American addresses.
+- **Quick to build:** the planet in a quarter of an hour with 9 GB of memory, while the map data downloads.
+
+[How good it is, compared with Photon](docs/results.md) · [What is in an index file and why a search is fast](docs/index-format.md)
+
+## Start
+
+You need Linux, Docker and Node.js (only for the comparisons).
+
+1. Build the image with the pinned compiler, see `container/Dockerfile`.
+2. `./run.sh --net blood check` once, which fetches the packages. Then `./build-programs.sh`.
+3. `./build-index.sh europe/luxemburg lux` builds a small index, `./build-index.sh planet world` that of the world.
+4. `bench/servers.sh ours lux` starts a server and prints its address. Ask it: `<address>/api?q=Rue de la Gare 5, Luxembourg`.
+
+For real use, `./build-image.sh` packs the server alone into an image and shows how to run it.
+
+Downloads, programs and indexes live in `../capillary-data` (change with `CAPILLARY_DATA`), never in this repository.
+
+## Requests
+
+| | |
+|---|---|
+| `/api?q=…` | Finds places and addresses. `limit`, `lang` (de, en, fr or the local name), `layer` (house, street, locality, district, city, county, state, country, other), `countrycode`, `bbox`, `lat` and `lon` for places nearby first |
+| `/reverse?lat=…&lon=…` | What is nearest, within a kilometre |
+| `/status` | Does a real search; shows the date of the map data |
+
+Replies are GeoJSON in the shape of Photon. Differences from Photon:
+
+- `/reverse` finds houses and named places, not streets; `layer=street` there is an error.
+- Unknown parameters are an error.
+- `houses=1` puts two houses in place of a street that was typed without a number, for forms where only a house can be chosen.
+- `match=name` finds whole names only, for places named in a text. It never completes a beginning and allows no typos.
+- `"incomplete": true` in a reply means the search stopped early: the query was too broad, took longer than two seconds (only on a very slow
+  disk), or has more than twelve words.
+- Within a kilometre of the poles, `/reverse` may miss a place.
+
+## Countries
+
+`planet` keeps all countries. Every other build keeps those in `countries.txt` unless told otherwise (`all`, or codes like `de,at,ch`); places
+elsewhere are counted and dropped. Every build writes `<name>.countries.tsv` (what became of the places of each country) and
+`<name>.joins.tsv` (a sample of houses with and without a street) next to the index.
+
+## Metrics
+
+Each server process writes `<state folder>/<name>.prom` every 15 seconds, in the format of the Prometheus text file collector: requests, bad
+and refused requests, empty and incomplete results, durations. Logs and metrics never hold what was searched. Only the record of a
+crash does (`<name>.record`, `refused`); it stays on the host.
+
+## Code
+
+- `src/`: the programs. `text` simplifies names, `dump` reads GraphHopper's Photon dump, `streets` joins houses to streets, `build` and `link`
+  write the index, `index` reads it, `search` and `rank` find and order places, `reverse` finds what is near a point, `params`, `reply` and
+  `server` are the HTTP side.
+- `container/`: the images of the compiler and of the server, and the script that keeps two server processes running.
+- `bench/`: tests of quality, speed and breakage. `tools/`: samples from map data and official registers, the table of accents.
+
+| Command | What it does |
+|---|---|
+| `./run.sh blood test --release` | Tests; also with `--asan` and `--tsan` (this one needs `CAPILLARY_DOCKER_ARGS="--security-opt seccomp=unconfined"`) |
+| `./run.sh /data/bin/capillary-query /data/index/lux.geo "Echternach"` | Shows hits with their points |
+| `./run.sh /data/bin/capillary-verify /data/index/lux.geo 3000` | Compares the fast search with one that looks at everything |
+| `bench/europe-all.sh <sample.tsv> 125 <out folder> ours=<url> photon=<url>` | Addresses, names, beginnings and points in every country |
+| `node bench/states.mjs <sample.tsv> 400 ours=<url> photon=<url>` | American, Canadian and Australian addresses, as people write them |
+| `node bench/forms.mjs <sample.jsonl> 1500 ours=<url> photon=<url>` | German addresses in seven ways |
+| `python3 -I tools/sample-registers.py <download folder> <out.tsv>`, then `bench/registers-all.sh <out.tsv> <out folder> ours=<url> photon=<url>` | Random addresses from official registers in 23 countries |
+| `node bench/geocoder-tester.mjs <checkout>/geocoder_tester/world ours=<url> photon=<url>` | Community test set, [geocoder-tester](https://github.com/geocoders/geocoder-tester) |
+| `python3 -I tools/check_fold.py <NormalizationTest.txt> ./run.sh /data/bin/capillary-tokens` | Accents against Unicode's own test file |
+| `bench/compare.sh eu bench/queries-eu.json <folder with photon_data>` | Speed against Photon |
+| `bench/server-faults.sh` | Crashes, hangs, damaged files |
+| `MEMORY=2g bench/soak.sh 5 max <folder> eu` | Millions of requests with a memory log |
+
+## Map data
+
+© OpenStreetMap contributors, [ODbL](https://opendatacommons.org/licenses/odbl/). An index is a database derived from it: whoever shows results must name
+the source. Builds use the Photon dumps that [GraphHopper](https://download1.graphhopper.com/public/) publishes.

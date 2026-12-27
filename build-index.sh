@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Builds one index. Usage: ./build-index.sh <region, like planet or europe/germany, or dump.jsonl.zst in dumps/> <index name> [countries]
+# Countries: `all` (the default for the planet), or codes like de,at,ch (the default for everything else: those in countries.txt).
+# A region is built while it downloads: the index is ready soon after the last byte, and the download is never stored.
+# The data comes from a mirror, because GraphHopper's own server is slow. The checksum comes from GraphHopper itself, so the
+# mirror cannot change anything. While the mirror still has an older version than GraphHopper, there is no build.
+# The old index is replaced only after the whole dump was read without an error. One build per index at a time.
+set -euo pipefail
+cd "$(dirname "$0")"
+countries=${3:-$([[ $1 == planet ]] && echo all || cat countries.txt)}
+echo "countries: $countries" >&2
+mirror=https://r2.koalasec.org/public; origin=https://download1.graphhopper.com/public
+if [[ $1 != *.zst ]]; then
+  dir=$1/; [[ $1 == planet ]] && dir=
+  file=${dir}photon-dump-${1##*/}-1.0-latest.jsonl.zst
+  sum() { curl -fsSL --retry 5 -m 60 "$1/$file.md5" | cut -d' ' -f1; }
+  want=$(sum "$origin"); [[ $want =~ ^[0-9a-f]{32}$ ]] || { echo "no checksum for $file" >&2; exit 1; }
+  [[ $(sum "$mirror") == "$want" ]] || { echo "the mirror does not have GraphHopper's newest version of $file yet" >&2; exit 1; }
+fi
+read_dump() { if [[ $1 != *.zst ]]; then ./stream-dump.sh "$mirror/$file" "$want"; fi; }
+read_dump "$1" | CAPILLARY_DOCKER_ARGS="--memory=12g --memory-swap=12g" ./run.sh bash -euo pipefail -c '
+  index=/data/index/$2.geo; new=$index.new
+  mkdir -p /data/index
+  exec 9> "$index.lock"
+  flock -n 9 || { echo "another build of $2 is running" >&2; exit 1; }
+  trap '\''rm -rf "$new" "$new.part" "$new.parts" "$new.countries.tsv" "$new.joins.tsv"'\'' EXIT
+  # Bash waits for the build before it obeys, but then the old index stays.
+  trap "exit 130" INT TERM
+  # zstd compares the end of the dump with its checksum, so a damaged download fails here.
+  if [[ $1 != *.zst ]]; then zstdcat; else zstdcat "/data/dumps/$1"; fi | /data/bin/capillary-build "$new" "$3" "$new"
+  for report in countries joins; do mv "$new.$report.tsv" "/data/index/$2.$report.tsv"; done
+  mv "$new" "$index"' build "$1" "$2" "$countries"

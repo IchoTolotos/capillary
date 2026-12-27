@@ -1,0 +1,186 @@
+/// Writes results in the shape Photon uses, so that a program can switch without a change.
+namespace capillary.reply
+
+priv fn text(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    for b in s {
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, std.enc.Case.Lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn field(mut out: std.bytes.Bytes, key: str, value: [u8]) {
+    if value.len() == 0 { return }
+    out.push_byte(',')
+    text(mut out, std.bytes.of_str(key))
+    out.push_byte(':')
+    text(mut out, value)
+}
+
+/// 69583000 is written as 6.9583.
+pub fn degrees(mut out: std.bytes.Bytes, x: i32) {
+    let v = x.to_i64()
+    if v < 0 {
+        out.push_byte('-')
+        v = -v
+    }
+    let u = v.to_u64()
+    out.push_u64(u / 10_000_000)
+    let rest = u % 10_000_000
+    if rest == 0 { return }
+    out.push_byte('.')
+    let unit: u64 = 1_000_000
+    while rest > 0 {
+        out.push_byte('0' + (rest / unit).to_u8())
+        rest = rest % unit
+        unit = std.num.max(unit / 10, 1)
+    }
+}
+
+/// The street of a house: in the wanted language if the map has it, else as the address writes it. Apps compare it
+/// with what somebody entered.
+pub fn street_name(db: capillary.index.Db, names_at: u64, lang: u64, house: u32) -> [u8] from { db } {
+    if !db.house(house).own_street { return display_name(db, names_at, lang) }
+    let k = names_at + 4
+    for _n in 0..db.word(names_at) {
+        if lang != capillary.dump.LOCAL && (db.word(k + 4) & 0xff).to_u64() == lang { return name_text(db, k) }
+        k = next_name(db, k)
+    }
+    db.string(db.own_street(house))
+}
+
+/// Letters of the name at `k`.
+pub fn name_text(db: capillary.index.Db, k: u64) -> [u8] from { db } {
+    let head = db.word(k + 4)
+    let at = k + 8 + ((head >> 8) & 0xff).to_u64() * 4
+    db.d[at..at + (head >> 16).to_u64()]
+}
+
+priv fn next_name(db: capillary.index.Db, k: u64) -> u64 {
+    let head = db.word(k + 4)
+    k + 8 + ((head >> 8) & 0xff).to_u64() * 4 + ((head >> 16).to_u64() + 3) / 4 * 4
+}
+
+/// The name in the wanted language, else the local one.
+pub fn display_name(db: capillary.index.Db, names_at: u64, lang: u64) -> [u8] from { db } {
+    let k = names_at + 4
+    let first: u64 = 0
+    let local: u64 = 0
+    let wanted: u64 = 0
+    for _n in 0..db.word(names_at) {
+        let tag = (db.word(k + 4) & 0xff).to_u64()
+        if first == 0 { first = k }
+        if tag == capillary.dump.LOCAL { local = k }
+        if tag == lang { wanted = k }
+        k = next_name(db, k)
+    }
+    let at = if wanted != 0 { wanted } else if local != 0 { local } else { first }
+    if at == 0 { b"" } else { name_text(db, at) }
+}
+
+priv fn kind_name(kind: u8) -> str {
+    match kind.to_u64() {
+        0 => "house", 1 => "street", 2 => "locality", 3 => "district", 4 => "city",
+        5 => "county", 6 => "state", 7 => "country", _ => "other",
+    }
+}
+
+pub fn features(db: capillary.index.Db, hits: Vec<capillary.search.Hit>, lang: u64, cut_short: bool, mut fetcher: capillary.paging.Fetcher, mut out: std.bytes.Bytes) needs { capillary.paging.Ahead } {
+    // Load all that the hits need at once: first the entries and houses, then the texts they name.
+    let strings = db.l.spans[capillary.index.STRINGS].at
+    for hit in hits {
+        let (at, len) = db.group(hit.doc)
+        fetcher.fetch(db.d, at, len)
+        fetcher.fetch(db.d, db.details_at(hit.doc), capillary.index.DETAIL_SIZE)
+        if hit.house != capillary.search.NONE { fetcher.fetch(db.d, db.house_at(hit.house), capillary.index.HOUSE_SIZE) }
+    }
+    for hit in hits {
+        let doc = db.doc(hit.doc)
+        for id in [doc.tag, if hit.house == capillary.search.NONE { doc.number } else { db.house(hit.house).number }] { fetcher.fetch(db.d, strings + id.to_u64(), 64) }
+    }
+    out.push_str("{\"type\":\"FeatureCollection\",")
+    // The search gave up on an extreme query: these hits fit, but there may be better ones.
+    if cut_short { out.push_str("\"incomplete\":true,") }
+    out.push_str("\"features\":[")
+    for i in 0..hits.len() {
+        if i > 0 { out.push_byte(',') }
+        feature(db, hits[i], lang, mut out)
+    }
+    out.push_str("]}")
+}
+
+priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mut out: std.bytes.Bytes) {
+    let doc = db.doc(hit.doc)
+    let is_street = doc.kind == capillary.dump.KIND_STREET
+    let has_house = hit.house != capillary.search.NONE
+    let osm = doc.osm
+    let lat = doc.lat
+    let lon = doc.lon
+    out.push_str("{\"type\":\"Feature\",\"properties\":{\"type\":")
+    text(mut out, std.bytes.of_str(kind_name(if has_house { 0 } else { doc.kind })))
+    let name = display_name(db, doc.names, lang)
+    if has_house {
+        let h = db.house(hit.house)
+        osm = h.osm
+        lat = h.lat
+        lon = h.lon
+        field(mut out, "housenumber", db.string(h.number))
+        field(mut out, "street", street_name(db, doc.names, lang, hit.house))
+    } else {
+        field(mut out, "name", name)
+        if !is_street {
+            field(mut out, "housenumber", db.string(doc.number))
+            if doc.beside != 0 { field(mut out, "street", name_text(db, doc.beside + 4)) }
+        }
+        let tag = db.string(doc.tag)
+        let cut = tag.find_byte(0, tag.len(), 0)
+        if cut < tag.len() {
+            field(mut out, "osm_key", tag[0..cut])
+            field(mut out, "osm_value", tag[cut + 1..tag.len()])
+        }
+    }
+    if osm != 0 {
+        out.push_str(",\"osm_type\":\"")
+        out.push_str(if osm >> 62 == 1 { "N" } else if osm >> 62 == 2 { "W" } else { "R" })
+        out.push_str("\",\"osm_id\":")
+        out.push_u64(osm & 0x3fff_ffff_ffff_ffff)
+    }
+    field(mut out, "locality", db.text(db.area_part(doc.area, capillary.dump.LOCALITY, lang)))
+    field(mut out, "district", db.text(db.area_part(doc.area, capillary.dump.DISTRICT, lang)))
+    field(mut out, "city", db.text(db.area_part(doc.area, capillary.dump.CITY, lang)))
+    field(mut out, "county", db.text(db.area_part(doc.area, capillary.dump.COUNTY, lang)))
+    field(mut out, "state", db.text(db.area_part(doc.area, capillary.dump.STATE, lang)))
+    field(mut out, "country", db.text(db.area_part(doc.area, capillary.index.AREA_PART_COUNTRY, lang)))
+    field(mut out, "postcode", db.text(db.area_postcode(doc.area)))
+    let cc = db.area_country(doc.area)
+    if cc != 0 {
+        out.push_str(",\"countrycode\":\"")
+        out.push_byte((cc >> 8).to_u8() - 32)
+        out.push_byte((cc & 0xff).to_u8() - 32)
+        out.push_byte('"')
+    }
+    if !has_house && (doc.west != doc.east || doc.north != doc.south) {
+        out.push_str(",\"extent\":[")
+        degrees(mut out, doc.west)
+        out.push_byte(',')
+        degrees(mut out, doc.north)
+        out.push_byte(',')
+        degrees(mut out, doc.east)
+        out.push_byte(',')
+        degrees(mut out, doc.south)
+        out.push_byte(']')
+    }
+    out.push_str("},\"geometry\":{\"type\":\"Point\",\"coordinates\":[")
+    degrees(mut out, lon)
+    out.push_byte(',')
+    degrees(mut out, lat)
+    out.push_str("]}}")
+}
