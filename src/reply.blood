@@ -100,7 +100,7 @@ pub fn features(db: capillary.index.Db, hits: Vec<capillary.search.Hit>, lang: u
         let (at, len) = db.group(hit.doc)
         fetcher.fetch(db.d, at, len)
         fetcher.fetch(db.d, db.details_at(hit.doc), capillary.index.DETAIL_SIZE)
-        if hit.house != capillary.search.NONE { fetcher.fetch(db.d, db.house_at(hit.house), capillary.index.HOUSE_SIZE) }
+        for house in [hit.house, hit.closest] { if house != capillary.search.NONE { fetcher.fetch(db.d, db.house_at(house), capillary.index.HOUSE_SIZE) } }
     }
     for hit in hits {
         let doc = db.doc(hit.doc)
@@ -115,6 +115,51 @@ pub fn features(db: capillary.index.Db, hits: Vec<capillary.search.Hit>, lang: u
         feature(db, hits[i], lang, mut out)
     }
     out.push_str("]}")
+}
+
+/// The answer to a question for a postcode: one feature with its middle and its bounds, or none.
+pub fn postcode(db: capillary.index.Db, area: Option<capillary.postcode.Area>, mut out: std.bytes.Bytes) {
+    out.push_str("{\"type\":\"FeatureCollection\",\"features\":[")
+    if area is .Some(a) {
+        let at = db.entry(a.doc).area
+        out.push_str("{\"type\":\"Feature\",\"properties\":{\"type\":\"postcode\"")
+        field(mut out, "postcode", db.text(db.area_postcode(at)))
+        country_code(db.area_country(at), mut out)
+        out.push_str(",\"entries\":")
+        out.push_u64(a.entries)
+        extent(a.bounds.west, a.bounds.north, a.bounds.east, a.bounds.south, mut out)
+        point(a.lat, a.lon, mut out)
+    }
+    out.push_str("]}")
+}
+
+priv fn country_code(cc: u32, mut out: std.bytes.Bytes) {
+    if cc == 0 { return }
+    out.push_str(",\"countrycode\":\"")
+    out.push_byte((cc >> 8).to_u8() - 32)
+    out.push_byte((cc & 0xff).to_u8() - 32)
+    out.push_byte('"')
+}
+
+priv fn extent(west: i32, north: i32, east: i32, south: i32, mut out: std.bytes.Bytes) {
+    out.push_str(",\"extent\":[")
+    degrees(mut out, west)
+    out.push_byte(',')
+    degrees(mut out, north)
+    out.push_byte(',')
+    degrees(mut out, east)
+    out.push_byte(',')
+    degrees(mut out, south)
+    out.push_byte(']')
+}
+
+/// Ends the properties and the feature.
+priv fn point(lat: i32, lon: i32, mut out: std.bytes.Bytes) {
+    out.push_str("},\"geometry\":{\"type\":\"Point\",\"coordinates\":[")
+    degrees(mut out, lon)
+    out.push_byte(',')
+    degrees(mut out, lat)
+    out.push_str("]}}")
 }
 
 priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mut out: std.bytes.Bytes) {
@@ -136,6 +181,13 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
         field(mut out, "street", street_name(db, doc.names, lang, hit.house))
     } else {
         field(mut out, "name", name)
+        if hit.closest != capillary.search.NONE {
+            // The typed number is unknown, but this one stands close to where it must be.
+            let h = db.house(hit.closest)
+            lat = h.lat
+            lon = h.lon
+            field(mut out, "closest_housenumber", db.string(h.number))
+        }
         if !is_street {
             field(mut out, "housenumber", db.string(doc.number))
             if doc.beside != 0 { field(mut out, "street", name_text(db, doc.beside + 4)) }
@@ -160,27 +212,7 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
     field(mut out, "state", db.text(db.area_part(doc.area, capillary.dump.STATE, lang)))
     field(mut out, "country", db.text(db.area_part(doc.area, capillary.index.AREA_PART_COUNTRY, lang)))
     field(mut out, "postcode", db.text(db.area_postcode(doc.area)))
-    let cc = db.area_country(doc.area)
-    if cc != 0 {
-        out.push_str(",\"countrycode\":\"")
-        out.push_byte((cc >> 8).to_u8() - 32)
-        out.push_byte((cc & 0xff).to_u8() - 32)
-        out.push_byte('"')
-    }
-    if !has_house && (doc.west != doc.east || doc.north != doc.south) {
-        out.push_str(",\"extent\":[")
-        degrees(mut out, doc.west)
-        out.push_byte(',')
-        degrees(mut out, doc.north)
-        out.push_byte(',')
-        degrees(mut out, doc.east)
-        out.push_byte(',')
-        degrees(mut out, doc.south)
-        out.push_byte(']')
-    }
-    out.push_str("},\"geometry\":{\"type\":\"Point\",\"coordinates\":[")
-    degrees(mut out, lon)
-    out.push_byte(',')
-    degrees(mut out, lat)
-    out.push_str("]}}")
+    country_code(db.area_country(doc.area), mut out)
+    if !has_house && (doc.west != doc.east || doc.north != doc.south) { extent(doc.west, doc.north, doc.east, doc.south, mut out) }
+    point(lat, lon, mut out)
 }

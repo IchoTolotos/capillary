@@ -54,6 +54,8 @@ pub struct Hit {
     pub whole: bool = false,
     /// A house number was typed that the street does not have.
     pub missed: bool = false,
+    /// The house with the closest number, if the street does not have the typed one.
+    pub closest: u32 = NONE,
     /// Only a house with a similar number was found.
     pub loose: bool = false,
     /// What tells this entry from one that would read the same.
@@ -2123,7 +2125,8 @@ priv fn judge(db: capillary.index.Db, query: [u8], request: Request, id: u32, mo
         municipality: doc.standing & capillary.index.MUNICIPALITY != 0,
         county: db.word(db.area_part(doc.area, capillary.dump.COUNTY, request.lang)), importance: doc.importance,
     }
-    keep(mut s, Hit { score: best, doc: id, house: best_house, name: best_name, begun: best_begun, missed: best_missed, loose: best_loose, whole: best_whole, place })
+    let closest = if best_missed && is_street { closest_house(db, doc, s, best_hit) } else { NONE }
+    keep(mut s, Hit { score: best, doc: id, house: best_house, name: best_name, begun: best_begun, missed: best_missed, closest, loose: best_loose, whole: best_whole, place })
 }
 
 /// How far the next piece of a street may be, if the house has another postcode than the one typed.
@@ -2418,6 +2421,20 @@ priv fn find_house(
     // A lettered word that is something else, like a postcode, is no missing house.
     if explained == 0 { return (NONE, 0, 0) }
     (NONE, -capillary.rank.NO_HOUSE_PENALTY.to_i64(), explained)
+}
+
+/// The house of a street whose number is closest to the typed one, which the street does not have. `in_name`: words of the name.
+priv fn closest_house(db: capillary.index.Db, doc: capillary.index.Entry, s: Searcher, in_name: u32) -> u32 {
+    for n in s.numbers {
+        if n.words > 1 || n.five || n.value == 0 || in_name & number_words(n) != 0 { continue }
+        let end = doc.first_house + doc.houses
+        let at = first_house(db, doc.first_house, end, n.value).to_u32()
+        if doc.houses == 0 { return NONE }
+        if at == end { return end - 1 }
+        if at == doc.first_house { return at }
+        return if n.value - db.house(at - 1).value <= db.house(at).value - n.value { at - 1 } else { at }
+    }
+    NONE
 }
 
 /// The number a house number begins with.

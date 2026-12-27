@@ -9,6 +9,8 @@ pub enum BadRequest {
 
 pub struct Params {
     pub query: std.bytes.Bytes,
+    /// Asks only where this postcode is, in the one country of the request.
+    pub postcode: std.bytes.Bytes,
     pub request: capillary.search.Request,
 }
 
@@ -59,7 +61,7 @@ priv fn kind_bit(s: [u8]) -> Option<u32> {
 }
 
 pub fn read(raw: [u8], reverse: bool) -> Params fails { BadRequest } {
-    let p = Params { query: std.bytes.Bytes.new(), request: capillary.search.Request { limit: if reverse { 1 } else { 15 } } }
+    let p = Params { query: std.bytes.Bytes.new(), postcode: std.bytes.Bytes.new(), request: capillary.search.Request { limit: if reverse { 1 } else { 15 } } }
     let value = std.bytes.Bytes.new()
     let lat: Option<i32> = .None
     let lon: Option<i32> = .None
@@ -75,6 +77,9 @@ pub fn read(raw: [u8], reverse: bool) -> Params fails { BadRequest } {
         if !reverse && std.bytes.eq(key, b"q") {
             decode(coded, "q", mut p.query)?
             if p.query.len() > LONGEST_QUERY { fail BadRequest.Invalid { name: "q" } }
+        } else if !reverse && std.bytes.eq(key, b"postcode") {
+            decode(coded, "postcode", mut p.postcode)?
+            if std.bytes.trim_ascii(p.postcode).len() == 0 || p.postcode.len() > 20 { fail BadRequest.Invalid { name: "postcode" } }
         } else if std.bytes.eq(key, b"limit") {
             decode(coded, "limit", mut value)?
             let n = std.num.parse_u64(value.to_str() ?? "") ?? 0
@@ -129,6 +134,11 @@ pub fn read(raw: [u8], reverse: bool) -> Params fails { BadRequest } {
         (.Some(_), .None) => fail BadRequest.Missing { name: "lon" },
     }
     if reverse && p.request.near is .None { fail BadRequest.Missing { name: "lat" } }
+    if p.postcode.len() > 0 {
+        if p.query.len() > 0 { fail BadRequest.Invalid { name: "q" } }
+        if p.request.countries.len() != 1 { fail BadRequest.Missing { name: "countrycode" } }
+        return p
+    }
     if !reverse && std.bytes.trim_ascii(p.query).len() == 0 { fail BadRequest.Missing { name: "q" } }
     p
 }

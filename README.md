@@ -30,6 +30,7 @@ Downloads, programs and indexes live in `../capillary-data` (change with `CAPILL
 | | |
 |---|---|
 | `/api?q=…` | Finds places and addresses. `limit`, `lang` (de, en, fr or the local name), `layer` (house, street, locality, district, city, county, state, country, other), `countrycode`, `bbox`, `lat` and `lon` for places nearby first |
+| `/api?postcode=…&countrycode=…` | Where a postcode is: one feature with its middle and its `extent`, from everything that has it in its address |
 | `/reverse?lat=…&lon=…` | What is nearest, within a kilometre |
 | `/status` | Does a real search; shows the date of the map data |
 
@@ -37,6 +38,7 @@ Replies are GeoJSON in the shape of Photon. Differences from Photon:
 
 - `/reverse` finds houses and named places, not streets; `layer=street` there is an error.
 - Unknown parameters are an error.
+- A street without the typed house number is shown at its house with the closest number, named in `closest_housenumber`.
 - `houses=1` puts two houses in place of a street that was typed without a number, for forms where only a house can be chosen.
 - `match=name` finds whole names only, for places named in a text. It never completes a beginning and allows no typos.
 - `"incomplete": true` in a reply means the search stopped early: the query was too broad, took longer than two seconds (only on a very slow

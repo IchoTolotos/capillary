@@ -787,3 +787,26 @@ test "directions, streets with a letter for a name, flats and state codes that a
 test "near is also across the date line" {
     assert capillary.geo.distance(0, 1_799_999_000, 0, -1_799_999_000) < 30.0
 }
+
+test "a missing house number points to the closest one, and a postcode has a middle and bounds" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let _ = capillary.build.build_from_text(std.bytes.of_str(capillary.fixture.dump()), "p.geo")?
+        let d = std.sys.Fs.read("p.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        for x in [("Königsberger Str. 11, Marburg", "12-14"), ("Königsberger Str. 99, Marburg", "12-14"), ("Königsberger Str. 1, Marburg", "3")] {
+            search(db, std.bytes.of_str(x.0), Request { limit: 1 }, mut s)
+            assert s.hits[0].house == NONE && std.bytes.eq(db.string(db.house(s.hits[0].closest).number), x.1)
+        }
+        search(db, b"Koenigsberger Str. 6, Marburg", Request { limit: 1 }, mut s)
+        assert s.hits[0].house != NONE && s.hits[0].closest == NONE
+        let de: u32 = 0x6465
+        let found = capillary.postcode.find(db, b"35043", de, mut s.fetcher)
+        assert found is .Some(_)
+        let .Some(area) = move found else { return }
+        assert area.bounds.west <= area.lon && area.lon <= area.bounds.east && area.entries > 1
+        assert area.lat > 507_000_000 && area.lat < 508_000_000
+        assert capillary.postcode.find(db, b"99999", de, mut s.fetcher) is .None
+        assert capillary.postcode.find(db, b"35043", 0x646b, mut s.fetcher) is .None
+    }
+}
