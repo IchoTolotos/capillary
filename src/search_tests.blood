@@ -784,6 +784,32 @@ test "directions, streets with a letter for a name, flats and state codes that a
     }
 }
 
+test "the town where the mail comes from, a wrong postcode with letters, and five digits before a postcode" {
+    let dump = capillary.fixture.dump()
+    let at = 90
+    // Town, land, state, postcode, street, house.
+    for t in [
+        ("Woodridge", "us", "IL", "60516", "Drover Lane", "3072"), ("Downers Grove", "us", "IL", "60515", "Drover Lane", "5"), ("Downers Grove", "us", "IL", "60516", "Lane Place", "3"),
+        ("Scott Township", "us", "IA", "50662", "18th Street", "12408"), ("Oelwein", "us", "IA", "50662", "18th Street", "7"), ("Toronto", "ca", "ON", "M9P 1A1", "Anthia Drive", "130"),
+    ] {
+        let bare = capillary.fixture.area(t.0, "", "Some", t.3).replace("\"de\"", "\"${t.1}\"").replace("\"Hessen\",\"state:en\":\"Hesse\"", "\"${t.2}\"").replace("\"street\":\"@\",", "")
+        dump.push(capillary.fixture.place(at, "place", "town", "city", "0.4", "\"name\":{\"name\":\"${t.0}\"},$bare", "10.$at", "47.39"))
+        dump.push(capillary.fixture.place(at + 1, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"${t.4}\"},$bare", "10.$at", "47.391"))
+        dump.push(capillary.fixture.place(at + 2, "building", "yes", "house", "0.0", "\"housenumber\":\"${t.5}\",\"address\":{\"street\":\"${t.4}\",${bare.replace("\"address\":{", "")}", "10.$at", "47.3911"))
+        at += 3
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        for x in [
+            ("3072+Drover+Lane,+Downers+Grove,+IL+60516", "Drover Lane 3072, Woodridge"), ("Drover+Lane+3072,+60516+Downers+Grove", "Drover Lane 3072, Woodridge"),
+            ("5+Drover+Lane,+Downers+Grove,+IL+60515", "Drover Lane 5, Downers Grove"),
+            // Without a postcode the town counts, and the house number is never what is wrong.
+            ("3072+Drover+Lane,+Downers+Grove", "Drover Lane, Downers Grove"), ("3073+Drover+Lane,+Downers+Grove,+IL+60515", "Drover Lane, Downers Grove"),
+            ("12408+18th+Street,+Oelwein+50662", "18th Street 12408, Scott Township"),
+            ("130+Anthia+Drive,+Toronto,+ON+L4L+4T5", "Anthia Drive 130, Toronto"), ("130+Anthia+Drive,+Toronto,+ON+M9P+1A1", "Anthia Drive 130, Toronto"),
+        ] { assert ask_in(dump, x.0, "&layer=house&layer=street&limit=1")? == x.1 }
+    }
+}
+
 test "near is also across the date line" {
     assert capillary.geo.distance(0, 1_799_999_000, 0, -1_799_999_000) < 30.0
 }

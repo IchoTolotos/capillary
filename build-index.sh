@@ -20,7 +20,7 @@ if [[ $1 != *.zst ]]; then
   [[ $(sum "$mirror") == "$want" ]] || { echo "the mirror does not have GraphHopper's newest version of $file yet" >&2; exit 1; }
 fi
 read_dump() { if [[ $1 != *.zst ]]; then ./stream-dump.sh "$mirror/$file" "$want"; fi; }
-read_dump "$1" | CAPILLARY_DOCKER_ARGS="--memory=12g --memory-swap=12g" ./run.sh bash -euo pipefail -c '
+read_dump "$1" | CAPILLARY_DOCKER_ARGS="--memory=22g --memory-swap=22g" ./run.sh bash -euo pipefail -c '
   index=/data/index/$2.geo; new=$index.new
   mkdir -p /data/index; pipes=$(mktemp -d)
   exec 9> "$index.lock"

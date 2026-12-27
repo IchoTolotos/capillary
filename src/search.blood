@@ -311,8 +311,8 @@ pub fn search(db: capillary.index.Db, asked: [u8], wish: Request, mut s: Searche
         try_street_ending(db, query, request, mut s)
         try_whole_word(db, query, request, mut s)
     }
-    if !request.whole_name && s.hits.is_empty() && first_is_five(s) {
-        // "15402 Admiral Baker Circle"
+    if !request.whole_name && first_is_five(s) && (s.hits.is_empty() || (s.hits[0].house == NONE && typed_codes(s).0.popcount() > 1)) {
+        // "15402 Admiral Baker Circle", "12408 18th Street, Oelwein 50662"
         s.five_digits = true
         read_words(db, query, unfinished, mut s)
         collect(db, query, request, mut s)
@@ -343,6 +343,7 @@ pub fn search(db: capillary.index.Db, asked: [u8], wish: Request, mut s: Searche
             // "Dresdne" is the beginning of Dresdner Heide. That must not hide Dresden.
             if add_typos(db, query, s.words.len() - 1, false, mut s) { collect(db, query, request, mut s) }
         }
+        if s.hits.is_empty() || s.hits[0].missed || s.hits[0].loose { try_other_town(db, query, request, mut s) }
         if s.hits.is_empty() { try_other_code(db, query, request, mut s) }
         if s.hits.is_empty() { try_without_a_word(db, query, request, mut s) }
         if s.hits.is_empty() { try_without_words(db, query, request, mut s) }
@@ -816,20 +817,23 @@ priv const FIVE_CODE: u8 = 2
 priv const PT_CODE: u8 = 4
 priv const NL_CODE: u8 = 8
 priv const MT_CODE: u8 = 16
+priv const CA_CODE: u8 = 32
+/// Those with letters: never a house number.
+priv const LETTER_CODES: u8 = GB_CODE | NL_CODE | MT_CODE | CA_CODE
 
 /// Which postcodes a country has, if they can be mistaken for house numbers: "HD8 8JG", "664 61", "78-640".
 priv fn code_shape(country: u32) -> u8 {
     let at = [(0x6762u32, GB_CODE), (0x637a, FIVE_CODE), (0x736b, FIVE_CODE), (0x7365, FIVE_CODE), (0x6772, FIVE_CODE),
-        (0x706c, FIVE_CODE), (0x7074, PT_CODE), (0x6e6c, NL_CODE), (0x6d74, MT_CODE)]
+        (0x706c, FIVE_CODE), (0x7074, PT_CODE), (0x6e6c, NL_CODE), (0x6d74, MT_CODE), (0x6361, CA_CODE)]
     for x in at { if x.0 == country { return x.1 } }
     0
 }
 
 /// Marks words that together look like a postcode. 9 stands for a digit, A for a letter.
 priv fn mark_codes(query: [u8], mut s: Searcher) {
-    let shapes: [(view str, u8); 10] = [
+    let shapes: [(view str, u8); 11] = [
         ("A99AA", GB_CODE), ("A999AA", GB_CODE), ("AA99AA", GB_CODE), ("AA999AA", GB_CODE), ("A9A9AA", GB_CODE), ("AA9A9AA", GB_CODE),
-        ("99999", FIVE_CODE), ("9999999", PT_CODE), ("9999AA", NL_CODE), ("AAA9999", MT_CODE),
+        ("99999", FIVE_CODE), ("9999999", PT_CODE), ("9999AA", NL_CODE), ("AAA9999", MT_CODE), ("A9A9A9", CA_CODE),
     ]
     for shape in shapes {
         let want = std.bytes.of_str(shape.0)
@@ -2810,7 +2814,9 @@ priv fn typed_codes(s: Searcher) -> (u32, u64) {
         while digits < text.len() && text[digits] >= '0' && text[digits] <= '9' { digits += 1 }
         // Four digits may be a house number, unless there is another one.
         let another = s.numbers.len() > 1 && s.numbers[0].first < i
+        if s.five_digits && !s.numbers.is_empty() && s.numbers[0].first == i { continue }
         if digits == text.len() && (digits == 5 || digits == 6 || (digits == 4 && another)) { codes |= 1u32 << i.to_u32() }
+        else if s.words[i].code & LETTER_CODES != 0 { codes |= 1u32 << i.to_u32() }
         else if !s.words[i].filler && !s.words[i].numeric { left += 1 }
     }
     (codes, left)
@@ -2826,6 +2832,57 @@ priv fn try_other_code(db: capillary.index.Db, query: [u8], request: Request, mu
     collect_without(db, query, request, codes, capillary.rank.WRONG_CODE_PENALTY.to_i64(), false, mut s)
     s.needs_town = false
     s.close_to = Option.None
+}
+
+/// "113 Cavalier Drive, Jacksonville, NC 28546": people write the town their mail comes from, but the map has the one where the house is.
+/// So if the house is missing and the postcode is right, one part between commas may be wrong, but not the one with the house number.
+priv fn try_other_town(db: capillary.index.Db, query: [u8], request: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
+    let (codes, _) = typed_codes(s)
+    if codes == 0 { return }
+    // Only the last one is the postcode: "15402 Admiral Baker Circle, San Diego 92124".
+    let n = s.words.len()
+    let last = 31 - codes.leading_zeros()
+    let code: u32 = 0
+    for i in 0..n { if i == last.to_u64() || (codes >> i.to_u32() & 1 == 1 && s.words[i].code & s.words[last.to_u64()].code & LETTER_CODES != 0) { code |= 1u32 << i.to_u32() } }
+    let parts: Vec<u32> = []
+    let street = false
+    let from: u64 = 0
+    while from < n {
+        let words: u32 = 0
+        let numbers: u64 = 0
+        let to = from
+        while to < n && (to == from || !s.words[to].after_comma) {
+            if code >> to.to_u32() & 1 == 0 {
+                words |= 1u32 << to.to_u32()
+                if s.words[to].numeric { numbers += 1 }
+            }
+            to += 1
+        }
+        if numbers == 0 { if words != 0 { parts.push(words) } } else if words.popcount() > 1 { street = true } else { return }
+        from = to
+    }
+    if !street { return }
+    s.sure_code = true
+    defer { s.sure_code = false }
+    let hits = s.hits.clone()
+    let hidden = s.hidden.clone()
+    for part in parts {
+        collect_without(db, query, request, part, capillary.rank.WRONG_CODE_PENALTY.to_i64(), true, mut s)
+        if !s.hits.is_empty() && s.hits[0].house != NONE && has_code(db, s, s.hits[0].doc, code) { return }
+        // Anything else would only be in the way of what comes next.
+        s.hits = hits.clone()
+        s.hidden = hidden.clone()
+        if s.cut_short { return }
+    }
+}
+
+/// Whether the words `code` together are the postcode of an entry, whatever stands between them.
+priv fn has_code(db: capillary.index.Db, s: Searcher, id: u32, code: u32) -> bool {
+    let typed = std.bytes.Bytes.new()
+    for i in 0..s.words.len() { if code >> i.to_u32() & 1 == 1 { typed.push_bytes(s.tokens.token(s.words[i].at.to_u64())) } }
+    let plain = std.bytes.Bytes.new()
+    for b in db.text(db.area_postcode(db.doc(id).area)) { if b != ' ' && b != '-' { plain.push_byte(std.text.ascii_lower(b)) } }
+    std.bytes.eq(typed, plain)
 }
 
 /// The postcode is wrong and one more word fits nowhere, but the street and the town are right.

@@ -1,11 +1,11 @@
 // Compares geocoders on addresses from official registers (tools/sample-registers.py). The truth is the point in the
 // register, not what either geocoder knows. Both are judged by the same rule: the first answer has the same house
 // number and lies near that point.
-// Usage: node bench/registers.mjs <sample.tsv> <out.json> name=url…   SHOW=<name> prints what only the others got right.
+// Usage: node bench/registers.mjs <sample.tsv> <out.json> name=url…  COUNTRIES=us,ca asks for those instead of countries.txt; SHOW=<name> prints what only the others got right.
 import { readFileSync, writeFileSync } from "node:fs";
 const [file, out, ...list] = process.argv.slice(2);
 const servers = list.map((s) => s.split(/=(.*)/s).slice(0, 2));
-const CODES = readFileSync(new URL("../countries.txt", import.meta.url), "utf8").trim().split(",");
+const CODES = (process.env.COUNTRIES ?? readFileSync(new URL("../countries.txt", import.meta.url), "utf8").trim()).split(",");
 // "7 b" is "7B" and "7-9" is "7/9", but "1/2" is not 12.
 const number = (s) => (s ?? "").toLowerCase().replace(/(\d)[^\p{L}\p{N}]+(?=\d)/gu, "$1/").replace(/[^\p{L}\p{N}/]|(?<!\d)\/|\/(?!\d)/gu, "").replace(/^0+(?=.)/, "");
 const metres = (a, lat, lon) => Math.hypot((a[1] - lat) * 111320, (a[0] - lon) * 111320 * Math.cos((lat * Math.PI) / 180));

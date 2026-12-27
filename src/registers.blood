@@ -17,6 +17,8 @@ priv const SAME_HOUSE_METRES: f64 = 300.0
 priv const WRONG_CODE_METRES: f64 = 100.0
 /// An address on no street of the map belongs to another one of that street name only if it is this close.
 priv const SAME_PLACE_METRES: f64 = 1500.0
+/// So near a place with the same postcode says in which town and district an address is.
+priv const CODE_METRES: f64 = 2500.0
 /// Grid to look for the nearest place of the map: 0.01 degrees, and so many cells in every direction.
 priv const GRID: i64 = 100_000
 priv const FAR: i64 = 6
@@ -150,6 +152,8 @@ priv fn plain_number(s: [u8], mut out: std.bytes.Bytes) {
     for i in 0..s.len() {
         let b = s[i]
         if b == ' ' { continue }
+        // In Taiwan "75號" is number 75.
+        if b == 0xe8 && i + 3 == s.len() && s[i + 1] == 0x99 && s[i + 2] == 0x9f { break }
         // Only between two digits do they mean something: "12/1" and "12-14" are not "121" and "1214".
         if b == '/' || b == '-' || b == '.' {
             let next = i + 1
@@ -272,9 +276,10 @@ pub fn settle(mut rows: capillary.dump.Rows, mut joined: capillary.streets.Joine
     // An address without a street, or with a postcode that its street does not have, may be in the next town.
     let grid = Grid { cells: [], houses: known }
     grid.fill(rows)
+    let by_code = sort_by_code(rows, keys, known)
     let fates: Vec<Fate> = Vec.with_capacity(tally.read)
     for list in found { fates.append_copy(list) }
-    let placed = std.tasks.par_map_dynamic(stretches(fates.len(), 1 << 14), 1) { x => [if fates[i].what == LOST || fates[i].code != 0 { place_by_code(rows, keys, grid, fates[i]) } else { fates[i] } for i in x.0..x.1] }
+    let placed = std.tasks.par_map_dynamic(stretches(fates.len(), 1 << 14), 1) { x => [if fates[i].what == LOST || fates[i].code != 0 { place_by_code(rows, keys, grid, by_code, fates[i]) } else { fates[i] } for i in x.0..x.1] }
     fates.clear()
     for list in placed { fates.append_copy(list) }
 
@@ -358,7 +363,8 @@ priv fn settle_street(rows: capillary.dump.Rows, keys: Keys, known: u64, members
         spots.push(Spot { lat: p.lat, lon: p.lon, area: p.area, street: 0 })
     }
     numbers.sort_u64()
-    spots.sort_unstable_by { (a: Spot, b: Spot) -> Ordering => if a.lat != b.lat { a.lat.cmp(b.lat) } else if a.lon != b.lon { a.lon.cmp(b.lon) } else { a.area.cmp(b.area) } }
+    spots.sort_unstable_by { (a: Spot, b: Spot) -> Ordering => if a.lat != b.lat { a.lat.cmp(b.lat) } else if a.lon != b.lon { a.lon.cmp(b.lon) } else if a.area != b.area { a.area.cmp(b.area) } else { a.street.cmp(b.street) } }
+    let codes = codes_of(keys, spots)
 
     let own: Vec<u64> = []
     for m in members[of_map..members.len()] { own.push((keys.number[rows.houses[m & 0xffff_ffff].number.to_u64()].to_u64() << 32) | (m & 0xffff_ffff)) }
@@ -370,56 +376,58 @@ priv fn settle_street(rows: capillary.dump.Rows, keys: Keys, known: u64, members
         let first = lower(numbers, own[from] >> 32)
         let last = first
         while last < numbers.len() && numbers[last] >> 32 == own[from] >> 32 { last += 1 }
-        settle_number(rows, keys, spots, own.view_of()[from..to], numbers.view_of()[first..last], alone, mut out)
+        settle_number(rows, keys, spots, codes, own.view_of()[from..to], numbers.view_of()[first..last], alone, mut out)
         from = to
     }
 
     // A street of which no house has its postcode has the wrong one.
+    if pieces.len() == 0 { return }
+    let given: Vec<Spot> = [Spot { lat: rows.houses[o & 0xffff_ffff].lat, lon: rows.houses[o & 0xffff_ffff].lon, area: rows.houses[o & 0xffff_ffff].area, street: 0 } for o in own]
+    given.sort_unstable_by { (a: Spot, b: Spot) -> Ordering => if a.lat != b.lat { a.lat.cmp(b.lat) } else if a.lon != b.lon { a.lon.cmp(b.lon) } else { a.area.cmp(b.area) } }
+    let theirs = codes_of(keys, given)
+    if holds(theirs, 0) { return }
     for x in pieces {
         let p = rows.pieces[x & 0xffff_ffff]
-        let code: u32 = 0
-        let metres: f64 = 1.0e18
-        for o in own {
-            let h = rows.houses[o & 0xffff_ffff]
-            let theirs = keys.code[h.area.to_u64()]
-            if theirs == keys.code[p.area.to_u64()] || theirs == 0 {
-                code = 0
-                break
-            }
-            let d = capillary.geo.distance(p.lat, p.lon, h.lat, h.lon)
-            if d < metres {
-                metres = d
-                code = theirs
-            }
-        }
-        if code != 0 { out.push(Fate { house: (x & 0xffff_ffff).to_u32(), what: PIECE_CORRECTS, area: p.area, code, street: 0 }) }
+        if holds(theirs, keys.code[p.area.to_u64()]) { continue }
+        let .Some(s) = nearest(0, given.len(), p.lat, p.lon, 1.0e18, |i| given[i], |_| true) else { continue }
+        out.push(Fate { house: (x & 0xffff_ffff).to_u32(), what: PIECE_CORRECTS, area: p.area, code: keys.code[s.area.to_u64()], street: 0 })
     }
+}
+
+/// All postcodes of these places, sorted.
+priv fn codes_of(keys: Keys, spots: Vec<Spot>) -> Vec<u64> {
+    let all: Vec<u64> = [keys.code[s.area.to_u64()].to_u64() for s in spots]
+    all.sort_u64()
+    let out: Vec<u64> = []
+    for c in all { if out.is_empty() || out[out.len() - 1] != c { out.push(c) } }
+    out
+}
+
+priv fn holds(codes: Vec<u64>, code: u32) -> bool {
+    let at = codes.view_of().partition_point(|c: u64| -> bool { c < code.to_u64() })
+    at < codes.len() && codes[at] == code.to_u64()
 }
 
 /// All addresses with one number on one street. `own` are those of the register, `theirs` the houses of the map: the number in
 /// the upper half, the house in the lower.
-priv fn settle_number(rows: capillary.dump.Rows, keys: Keys, spots: Vec<Spot>, own: [u64], theirs: [u64], alone: bool, mut out: Vec<Fate>) {
+priv fn settle_number(rows: capillary.dump.Rows, keys: Keys, spots: Vec<Spot>, codes: Vec<u64>, own: [u64], theirs: [u64], alone: bool, mut out: Vec<Fate>) {
+    let twice = find_twice(rows, own)
     // Houses of the map that have found their address in the register.
     let claimed: Vec<bool> = Vec.filled(theirs.len(), false)
     let left: Vec<(u32, Option<(Spot, u32)>)> = []
     for i in 0..own.len() {
         let id = (own[i] & 0xffff_ffff).to_u32()
         let h = rows.houses[id.to_u64()]
-        // The same house twice in the register has the same town and postcode.
-        let twice = false
-        for k in 0..i {
-            let other = rows.houses[own[k] & 0xffff_ffff]
-            if other.area == h.area && capillary.geo.distance(h.lat, h.lon, other.lat, other.lon) <= SAME_PLACE_METRES { twice = true }
-        }
-        if twice {
+        if twice[i] {
             out.push(Fate { house: id, what: TWICE, area: 0, code: 0, street: 0 })
             continue
         }
         let code = keys.code[h.area.to_u64()]
-        let place = place_on_street(keys, spots, h, code, alone)
+        let place = place_on_street(keys, spots, codes, h, code, alone)
         let known = false
         for k in 0..theirs.len() {
             let other = rows.houses[theirs[k] & 0xffff_ffff]
+            if alone && beyond(h.lat, other.lat, SAME_PLACE_METRES) { continue }
             if code != 0 && keys.code[other.area.to_u64()] != code { continue }
             let metres = capillary.geo.distance(h.lat, h.lon, other.lat, other.lon)
             let same_area = place is .Some(p) && p.0.area == other.area && p.1 == 0
@@ -436,7 +444,8 @@ priv fn settle_number(rows: capillary.dump.Rows, keys: Keys, spots: Vec<Spot>, o
         let known = false
         for k in 0..theirs.len() {
             let twin = theirs[k] & 0xffff_ffff
-            if claimed[k] || capillary.geo.distance(h.lat, h.lon, rows.houses[twin].lat, rows.houses[twin].lon) > WRONG_CODE_METRES { continue }
+            if claimed[k] || beyond(h.lat, rows.houses[twin].lat, WRONG_CODE_METRES) { continue }
+            if capillary.geo.distance(h.lat, h.lon, rows.houses[twin].lat, rows.houses[twin].lon) > WRONG_CODE_METRES { continue }
             claimed[k] = true
             known = true
             if x.1 is .Some(p) { out.push(Fate { house: twin.to_u32(), what: CORRECTS, area: p.0.area, code: p.1, street: 0 }) }
@@ -447,41 +456,76 @@ priv fn settle_number(rows: capillary.dump.Rows, keys: Keys, spots: Vec<Spot>, o
     }
 }
 
-/// The nearest place on the street with this postcode, or the nearest one of all and the postcode it lacks.
-priv fn place_on_street(keys: Keys, spots: Vec<Spot>, h: capillary.dump.House, code: u32, alone: bool) -> Option<(Spot, u32)> {
-    // First only what is near. On a long street that is most of the time enough.
-    for reach in [50_000i64, 140_000, 1_800_000_000] {
-        if alone && reach > 140_000 { break }
-        let near: Option<Spot> = .None
-        let near_metres: f64 = 1.0e18
-        let right: Option<Spot> = .None
-        let right_metres: f64 = 1.0e18
-        let at: u64 = 0
-        let hi = spots.len()
-        while at < hi {
-            let mid = (at + hi) / 2
-            if spots[mid].lat.to_i64() < h.lat.to_i64() - reach { at = mid + 1 } else { hi = mid }
-        }
-        while at < spots.len() && spots[at].lat.to_i64() <= h.lat.to_i64() + reach {
-            let s = spots[at]
-            at += 1
-            let metres = capillary.geo.distance(h.lat, h.lon, s.lat, s.lon)
-            if alone && metres > SAME_PLACE_METRES { continue }
-            if metres < near_metres {
-                near = .Some(s)
-                near_metres = metres
-            }
-            if metres < right_metres && keys.code[s.area.to_u64()] == code {
-                right = .Some(s)
-                right_metres = metres
+/// Which of the addresses with one number on one street the register has twice: with the same town and postcode as one before it, near it.
+priv fn find_twice(rows: capillary.dump.Rows, own: [u64]) -> Vec<bool> {
+    let twice: Vec<bool> = Vec.filled(own.len(), false)
+    if own.len() < 2 { return twice }
+    // A name that a whole country uses has thousands with one number, but few in one town.
+    let by_area: Vec<u64> = [(rows.houses[own[i] & 0xffff_ffff].area.to_u64() << 32) | i for i in 0..own.len()]
+    by_area.sort_u64()
+    let from: u64 = 0
+    for i in 1..by_area.len() {
+        if by_area[i] >> 32 != by_area[from] >> 32 { from = i }
+        let h = rows.houses[own[by_area[i] & 0xffff_ffff] & 0xffff_ffff]
+        for k in from..i {
+            let other = rows.houses[own[by_area[k] & 0xffff_ffff] & 0xffff_ffff]
+            if beyond(h.lat, other.lat, SAME_PLACE_METRES) { continue }
+            if capillary.geo.distance(h.lat, h.lon, other.lat, other.lon) <= SAME_PLACE_METRES {
+                twice[by_area[i] & 0xffff_ffff] = true
+                break
             }
         }
-        if code != 0 && right is .Some(s) { return .Some((s, 0)) }
-        if near is .Some(s) && (code == 0 || reach >= 1_800_000_000 || (alone && reach == 140_000)) { return .Some((s, code)) }
     }
-    .None
+    twice
 }
 
+/// A little less than a unit of latitude is long, so that nothing within reach is missed.
+priv const UNIT_METRES: f64 = 0.0111
+
+/// Already the latitudes are too far apart. That costs much less than the distance.
+priv fn beyond(a: i32, b: i32, metres: f64) -> bool {
+    let gap = a.to_i64() - b.to_i64()
+    (if gap < 0 { 0 - gap } else { gap }).to_f64() * UNIT_METRES > metres
+}
+
+/// The nearest place on the street with this postcode, or the nearest one of all and the postcode it lacks.
+priv fn place_on_street(keys: Keys, spots: Vec<Spot>, codes: Vec<u64>, h: capillary.dump.House, code: u32, alone: bool) -> Option<(Spot, u32)> {
+    let reach = if alone { SAME_PLACE_METRES } else { 1.0e18 }
+    if code != 0 && holds(codes, code) && nearest(0, spots.len(), h.lat, h.lon, reach, |i| spots[i], |s| keys.code[s.area.to_u64()] == code) is .Some(s) { return .Some((s, 0)) }
+    match nearest(0, spots.len(), h.lat, h.lon, reach, |i| spots[i], |_| true) { .Some(s) => .Some((s, code)), .None => .None }
+}
+
+/// The nearest of the spots `from..to` that `fits`. They are sorted by latitude: from the same latitude outwards, until even straight
+/// north or south would be farther than the best one.
+priv fn nearest(from: u64, to: u64, lat: i32, lon: i32, reach: f64, spot: |u64| -> Spot, fits: |Spot| -> bool) -> Option<Spot> {
+    let south = from
+    let high = to
+    while south < high {
+        let mid = (south + high) / 2
+        if spot(mid).lat < lat { south = mid + 1 } else { high = mid }
+    }
+    let north = south
+    let best: Option<Spot> = .None
+    let metres = reach
+    loop {
+        let down = if south > from { lat.to_i64() - spot(south - 1).lat.to_i64() } else { 1 << 40 }
+        let up = if north < to { spot(north).lat.to_i64() - lat.to_i64() } else { 1 << 40 }
+        let gap = std.num.min(down, up)
+        if gap == 1 << 40 || gap.to_f64() * UNIT_METRES > metres { break }
+        let s = if down <= up { spot(south - 1) } else { spot(north) }
+        if down <= up { south -= 1 } else { north += 1 }
+        if !fits(s) { continue }
+        let d = capillary.geo.distance(lat, lon, s.lat, s.lon)
+        // Of several at one point always the same, whichever side they are on.
+        if d < metres || (d == metres && (best is .Some(b) && s.area < b.area || best is .None)) {
+            best = .Some(s)
+            metres = d
+        }
+    }
+    best
+}
+
+/// Where `key` begins in a list sorted by the upper half of its numbers.
 priv fn lower(list: Vec<u64>, key: u64) -> u64 {
     let lo: u64 = 0
     let hi = list.len()
@@ -517,23 +561,58 @@ priv fn Grid.fill(mut g: Grid, rows: capillary.dump.Rows) {
     g.cells.sort_u64()
 }
 
+/// A house of the map, or after them all a street piece.
+priv fn place(rows: capillary.dump.Rows, houses: u64, i: u64) -> Spot {
+    if i < houses { Spot { lat: rows.houses[i].lat, lon: rows.houses[i].lon, area: rows.houses[i].area, street: 0 } }
+    else { Spot { lat: rows.pieces[i - houses].lat, lon: rows.pieces[i - houses].lon, area: rows.pieces[i - houses].area, street: 0 } }
+}
+
+/// The same places by postcode: those with `code` are `places[from[code]..from[code + 1]]`, sorted by latitude, which is in the upper
+/// half of each.
+priv struct ByCode { from: Vec<u64>, places: Vec<u64> }
+
+priv fn sort_by_code(rows: capillary.dump.Rows, keys: Keys, houses: u64) -> ByCode {
+    let n = houses + rows.pieces.len()
+    let from: Vec<u64> = Vec.filled(keys.written.len() + 2, 0u64)
+    for i in 0..n { from[keys.code[place(rows, houses, i).area.to_u64()].to_u64() + 2] += 1 }
+    // Nobody asks for places without a postcode.
+    from[2] = 0
+    for c in 2..from.len() { from[c] += from[c - 1] }
+    let places: Vec<u64> = Vec.filled(from[from.len() - 1], 0u64)
+    for i in 0..n {
+        let s = place(rows, houses, i)
+        let code = keys.code[s.area.to_u64()].to_u64()
+        if code == 0 { continue }
+        places[from[code + 1]] = ((s.lat.to_i64() + (1 << 31)).to_u64() << 32) | i
+        from[code + 1] += 1
+    }
+    for c in 1..keys.written.len() {
+        let part = places.slice_mut(from[c], from[c + 1])
+        part.sort_u64()
+    }
+    ByCode { from, places }
+}
+
 /// The area of the nearest house or street with the same postcode. If there is none close by, a street keeps its area and
 /// gets the postcode, and an address without a street gets the area of the nearest place of all.
-priv fn place_by_code(rows: capillary.dump.Rows, keys: Keys, grid: Grid, f: Fate) -> Fate {
+priv fn place_by_code(rows: capillary.dump.Rows, keys: Keys, grid: Grid, by_code: ByCode, f: Fate) -> Fate {
     let lost = f.what == LOST
     let (lat, lon) = if f.what == PIECE_CORRECTS { (rows.pieces[f.house.to_u64()].lat, rows.pieces[f.house.to_u64()].lon) }
         else { (rows.houses[f.house.to_u64()].lat, rows.houses[f.house.to_u64()].lon) }
     let code = if lost { keys.code[rows.houses[f.house.to_u64()].area.to_u64()] } else { f.code }
-    let (near, right) = nearest_places(rows, keys, grid, lat, lon, code)
-    if code != 0 && right != NONE { return Fate { area: right, code: 0, what: if lost { ADDED } else { f.what }, ..f } }
+    if code != 0 {
+        let right = nearest(by_code.from[code.to_u64()], by_code.from[code.to_u64() + 1], lat, lon, CODE_METRES, |i| place(rows, grid.houses, by_code.places[i] & 0xffff_ffff), |_| true)
+        if right is .Some(s) { return Fate { area: s.area, code: 0, what: if lost { ADDED } else { f.what }, ..f } }
+    }
     if !lost { return f }
-    Fate { house: f.house, what: ADDED, area: near, code: if near == NONE { 0 } else { code }, street: 0 }
+    let near = nearest_of_all(rows, grid, lat, lon)
+    Fate { house: f.house, what: ADDED, area: near, code: if near == NONE || keys.code[near.to_u64()] == code { 0 } else { code }, street: 0 }
 }
 
-/// The areas of the nearest place of the map, and of the nearest one with the postcode `code`.
-priv fn nearest_places(rows: capillary.dump.Rows, keys: Keys, grid: Grid, y: i32, x: i32, code: u32) -> (u32, u32) {
-    let (near, right): (u32, u32) = (NONE, NONE)
-    let (near_metres, right_metres): (f64, f64) = (1.0e18, 1.0e18)
+/// The area of the nearest place of the map.
+priv fn nearest_of_all(rows: capillary.dump.Rows, grid: Grid, y: i32, x: i32) -> u32 {
+    let near = NONE
+    let near_metres: f64 = 1.0e18
     for ring in 0i64..FAR + 1 {
         for down in -ring..ring + 1 {
             for side in -ring..ring + 1 {
@@ -542,26 +621,21 @@ priv fn nearest_places(rows: capillary.dump.Rows, keys: Keys, grid: Grid, y: i32
                 let c = cell(y, x, down, side)
                 let at = lower(grid.cells, c)
                 while at < grid.cells.len() && grid.cells[at] >> 32 == c {
-                    let i = grid.cells[at] & 0xffff_ffff
+                    let s = place(rows, grid.houses, grid.cells[at] & 0xffff_ffff)
                     at += 1
-                    let (lat, lon, area) = if i < grid.houses { (rows.houses[i].lat, rows.houses[i].lon, rows.houses[i].area) }
-                        else { (rows.pieces[i - grid.houses].lat, rows.pieces[i - grid.houses].lon, rows.pieces[i - grid.houses].area) }
-                    let metres = capillary.geo.distance(y, x, lat, lon)
-                    if metres < near_metres || (metres == near_metres && area < near) {
-                        near = area
+                    if beyond(y, s.lat, near_metres) { continue }
+                    let metres = capillary.geo.distance(y, x, s.lat, s.lon)
+                    if metres < near_metres || (metres == near_metres && s.area < near) {
+                        near = s.area
                         near_metres = metres
-                    }
-                    if keys.code[area.to_u64()] == code && (metres < right_metres || (metres == right_metres && area < right)) {
-                        right = area
-                        right_metres = metres
                     }
                 }
             }
         }
         // The next ring holds nothing nearer than half a cell, about 500 m to the north and less to the east.
-        if near != NONE && (code == 0 || right != NONE || ring >= 2) { break }
+        if near != NONE { break }
     }
-    (near, right)
+    near
 }
 
 /// Areas of the map with another postcode.
@@ -619,7 +693,7 @@ priv fn new_area(old: capillary.intern.Interner, mut areas: capillary.intern.Int
 test "house numbers and postcodes in different spellings" {
     let a = std.bytes.Bytes.new()
     let b = std.bytes.Bytes.new()
-    for x in [("12 A", "12a"), ("12/A", "12A"), ("5 bis", "5bis"), ("12 / 1", "12/1"), ("4.", "4")] {
+    for x in [("12 A", "12a"), ("12/A", "12A"), ("5 bis", "5bis"), ("12 / 1", "12/1"), ("4.", "4"), ("75號", "75")] {
         plain_number(std.bytes.of_str(x.0), mut a)
         plain_number(std.bytes.of_str(x.1), mut b)
         assert std.bytes.eq(a, b)
@@ -681,4 +755,42 @@ test "a register adds what the map lacks, corrects postcodes and repeats nothing
             assert refused is .None && !std.sys.Fs.exists("bad.geo")?
         }
     }
+}
+
+test "the nearest place on a street, and the nearest one with a postcode" {
+    let keys = Keys { number: [], name: [], code: [0, 1, 2, 3], written: [0, 0, 0, 0] }
+    // Points as if by chance, many at one latitude, some twice.
+    let x: u64 = 7
+    let spots: Vec<Spot> = []
+    for _i in 0..400 {
+        x = (x * 48271) % 2147483647
+        spots.push(Spot { lat: 500_000_000 + (x % 40).to_i32() * 40_000, lon: 80_000_000 + (x / 64 % 50).to_i32() * 50_000, area: (x / 4096 % 3).to_u32(), street: 0 })
+    }
+    spots.sort_unstable_by { (a: Spot, b: Spot) -> Ordering => if a.lat != b.lat { a.lat.cmp(b.lat) } else if a.lon != b.lon { a.lon.cmp(b.lon) } else { a.area.cmp(b.area) } }
+    let codes = codes_of(keys, spots)
+    assert codes.len() == 3 && holds(codes, 0) && holds(codes, 2) && !holds(codes, 3)
+    let far: u64 = 0
+    for i in 0..300u64 {
+        let (lat, lon) = (499_900_000 + (i * 79_193 % 1_900_000).to_i32(), 79_900_000 + (i * 1_047_293 % 2_700_000).to_i32())
+        // Among all, with a postcode that is there, and with one that is not.
+        for code in 0..4u32 {
+            let (metres, area): (f64, u32) = (1.0e18, NONE)
+            for s in spots {
+                let d = capillary.geo.distance(lat, lon, s.lat, s.lon)
+                if (code == 0 || code == 3 || s.area == code) && (d < metres || (d == metres && s.area < area)) {
+                    metres = d
+                    area = s.area
+                }
+            }
+            let h = capillary.dump.House { street: 0, area: 0, lat, lon, osm: 0, number: 0 }
+            let found = place_on_street(keys, spots, codes, h, code, false)
+            assert found is .Some(p) && p.0.area == area && p.1 == (if code == 3 { 3 } else { 0 })
+            let near = place_on_street(keys, spots, codes, h, code, true)
+            if metres > SAME_PLACE_METRES {
+                far += 1
+                assert !(near is .Some(p) && p.1 == 0)
+            } else { assert near is .Some(p) && p.0.area == area }
+        }
+    }
+    assert far > 0
 }

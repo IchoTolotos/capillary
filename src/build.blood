@@ -126,7 +126,7 @@ priv const P_BESIDE: u64 = 3
 priv const P_RANGES: u64 = 4
 /// 20 bytes per entry: standing, box of the entry with its houses, its own point.
 priv const P_GLANCES: u64 = 5
-/// `cell << 29 | number` of every named place, sorted.
+/// `cell << 30 | number` of every named place, sorted.
 priv const P_DOC_CELLS: u64 = 6
 
 priv const GLANCE_SIZE: u64 = 20
@@ -409,8 +409,8 @@ pub fn Prepared.book(mut p: Prepared, mut ledger: Ledger) {
     ledger.docs = p.part.doc + p.part.docs
     ledger.areas += p.part.areas
     ledger.houses += p.part.houses
-    // Lists of cells hold the number of a house or an entry in 29 bits.
-    assert ledger.docs < 1 << 29 && ledger.houses < 1 << 29 && ledger.areas < 0xffff_ffff && ledger.terms.len() <= capillary.index.TERM_MASK.to_u64()
+    // Lists of cells hold the number of a house or an entry in 30 bits.
+    assert ledger.docs < 1 << 30 && ledger.houses < 1 << 30 && ledger.areas < 0xffff_ffff && ledger.terms.len() <= capillary.index.TERM_MASK.to_u64()
 }
 
 /// Writes the entries and houses of a country to their place in the index.
@@ -993,7 +993,7 @@ priv fn write_sections(
         let d = c.drafts[c.sorted[number] & 0xffff_ffff]
         if d.kind == capillary.dump.KIND_STREET { continue }
         let key = capillary.index.cell_key(capillary.index.cell_row(d.lat), capillary.index.cell_column(d.lon))
-        pairs.push((key << 29) | number)
+        pairs.push((key << capillary.index.CELL_NUMBER_BITS) | number)
     }
     w.numbers(P_DOC_CELLS, mut pairs)?
 

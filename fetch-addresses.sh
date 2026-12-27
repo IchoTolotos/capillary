@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Gets the addresses of official registers for the countries in countries.txt, or those given, from Overture Maps, and those of
-# Bavaria, which Overture lacks, from basemap.de. Usage: ./fetch-addresses.sh <release, like 2026-12-16.0> [countries]
+# Bavaria, which Overture lacks, from basemap.de. Usage: ./fetch-addresses.sh <release, like 2026-12-16.0> [countries, or all]
 # Leaves one file per country in <data folder>/addresses: latitude, longitude, number, street, postcode, town, district; the last
 # line says how many there are. Every source and its licence: https://docs.overturemaps.org/attribution/
 # Needs `duckdb` (https://duckdb.org) and node.
 set -euo pipefail
 cd "$(dirname "$0")"
 release=$1; countries=${2:-$(cat countries.txt)}
+[[ $countries != all ]] || countries=at,au,be,br,ca,ch,cl,cn,co,cz,de,dk,ee,es,fi,fo,fr,gl,hr,is,it,jp,li,lt,lu,lv,mx,nl,no,nz,pl,pt,rs,sg,si,sk,tw,us,uy
 data=$(realpath "${CAPILLARY_DATA:-../capillary-data}"); out=$data/addresses; mkdir -p "$out"
 work=$(mktemp -d "$out/new.XXXXXX"); trap 'rm -rf "${work:?}"' EXIT
 overture=s3://overturemaps-us-west-2/release/$release
-list=$(tr a-z A-Z <<< "$countries" | sed "s/[^A-Z,]//g; s/,/','/g")
+# The map counts Hong Kong as China, New Caledonia and French Polynesia as France.
+members() { case $1 in cn) echo hk;; fr) echo fr nc pf;; *) echo "$1";; esac; }
+list=$(for land in ${countries//,/ }; do members "$land"; done | xargs | tr a-z A-Z | sed "s/[^A-Z ]//g; s/ /','/g")
 sql() { duckdb -no-agent -bail "$@"; }
 remote="LOAD httpfs; CREATE SECRET o (TYPE s3, PROVIDER config, REGION 'us-west-2');"
 
@@ -33,13 +36,19 @@ TO '$work/raw' (FORMAT parquet, COMPRESSION zstd, PARTITION_BY (country));
 EOF
 [[ -z $bavaria ]] || wait "$bavaria"
 
-for folder in "$work"/raw/country=*; do
-  land=$(tr A-Z a-z <<< "${folder##*=}"); echo "$land" >&2
-  more=; [[ $land == de ]] && more="UNION ALL SELECT * FROM read_csv('$work/by.tsv', delim = '\t', quote = '', escape = '', header = false, all_varchar = true,
+for land in ${countries//,/ }; do
+  echo "$land" >&2
+  parts=
+  for member in $(members "$land"); do
+    folder=$work/raw/country=${member^^}
+    [[ -d $folder ]] || { echo "Overture has no addresses of $member" >&2; exit 1; }
+    parts+="${parts:+ UNION ALL }SELECT * FROM addresses('$member', '$folder/*.parquet')"
+  done
+  [[ $land != de ]] || parts+=" UNION ALL SELECT * FROM read_csv('$work/by.tsv', delim = '\t', quote = '', escape = '', header = false, all_varchar = true,
     names = ['lat', 'lon', 'number', 'street', 'postcode', 'town', 'district'])"
   { cat tools/addresses.sql; cat <<EOF
-COPY (SELECT min(lat::DOUBLE)::DECIMAL(10, 7), arg_min(lon::DOUBLE, lat::DOUBLE)::DECIMAL(10, 7), number, street, postcode, town, district
-  FROM (SELECT * FROM addresses('$land', '$folder/*.parquet') $more)
+COPY (SELECT min(lat::DOUBLE)::DECIMAL(10, 7), arg_min(lon::DOUBLE, (lat::DOUBLE, lon::DOUBLE))::DECIMAL(10, 7), number, street, postcode, town, district
+  FROM ($parts)
   WHERE regexp_matches(number, '^[0-9]') AND street <> ''
   -- One house has one line, however many flats and doors it has.
   GROUP BY street, number, postcode, town, district, round(lat::DOUBLE, 2), round(lon::DOUBLE, 2) ORDER BY street, town, number, postcode, district, 1, 2)

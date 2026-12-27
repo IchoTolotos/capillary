@@ -241,7 +241,7 @@ priv fn join_terms(mut parts: Vec<Part>, maps: Vec<std.ReadMap>, move all: capil
     }
 }
 
-/// `cell << 29 | number` of every house, in sorted pieces. A house that is listed by two numbers counts once.
+/// `cell << 30 | number` of every house, in sorted pieces. A house that is listed by two numbers counts once.
 priv fn house_cells(fd: std.os.Fd, parts: Vec<Part>) -> Vec<Vec<u64>> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let size = capillary.index.HOUSE_SIZE
     let lists: Vec<Vec<u64>> = []
@@ -263,7 +263,7 @@ priv fn read_house_cells(fd: std.os.Fd, at: u64, first: u64, n: u64) -> std.Resu
     for i in 0..n {
         if std.bytes.load_u32_le(d, i * size + 12) & capillary.index.SECOND_NUMBER != 0 { continue }
         let row = capillary.index.cell_row(std.bytes.load_u32_le(d, i * size).to_i32())
-        out.push((capillary.index.cell_key(row, capillary.index.cell_column(std.bytes.load_u32_le(d, i * size + 4).to_i32())) << 29) | (first + i))
+        out.push((capillary.index.cell_key(row, capillary.index.cell_column(std.bytes.load_u32_le(d, i * size + 4).to_i32())) << capillary.index.CELL_NUMBER_BITS) | (first + i))
     }
     out.sort_u64()
     .Ok(move out)
@@ -280,7 +280,7 @@ priv fn put_cells(mut w: Writer, move lists: Vec<Vec<u64>>, guide_section: u64, 
         total += list.len()
         let i: u64 = 0
         while i < list.len() {
-            sample.push(list[i] >> 29)
+            sample.push(list[i] >> capillary.index.CELL_NUMBER_BITS)
             i += 1 << 13
         }
     }
@@ -294,7 +294,7 @@ priv fn put_cells(mut w: Writer, move lists: Vec<Vec<u64>>, guide_section: u64, 
     }
     let begin = std.tasks.par_map_dynamic(cuts, 1) { cut =>
         let row: Vec<u64> = []
-        for list in lists { row.push(first_where(list.len()) { i => list[i] >> 29 >= cut }) }
+        for list in lists { row.push(first_where(list.len()) { i => list[i] >> capillary.index.CELL_NUMBER_BITS >= cut }) }
         row
     }
     let last: Vec<u64> = [list.len() for list in lists]
@@ -322,11 +322,11 @@ priv fn put_cells(mut w: Writer, move lists: Vec<Vec<u64>>, guide_section: u64, 
             let cells = std.bytes.Bytes.new()
             let items = std.bytes.Bytes.with_capacity(all.len() * 4)
             for i in 0..all.len() {
-                if i == 0 || all[i] >> 29 != all[i - 1] >> 29 {
-                    cells.push_u64_le(all[i] >> 29)
+                if i == 0 || all[i] >> capillary.index.CELL_NUMBER_BITS != all[i - 1] >> capillary.index.CELL_NUMBER_BITS {
+                    cells.push_u64_le(all[i] >> capillary.index.CELL_NUMBER_BITS)
                     cells.push_u64_le(before[s] + i)
                 }
-                items.push_u32_le((all[i] & 0x1fff_ffff).to_u32())
+                items.push_u32_le((all[i] & ((1u64 << capillary.index.CELL_NUMBER_BITS) - 1)).to_u32())
             }
             let failed = put_at(fd, list_at + before[s] * 4, items)
             (move cells, move failed)

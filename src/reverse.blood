@@ -4,7 +4,7 @@ namespace capillary.reverse
 /// Photon's default search radius.
 priv const RADIUS_METRES: f64 = 1000.0
 /// The column of 180 degrees east, which is also 180 degrees west, column 0.
-priv const LAST_COLUMN: u64 = 180_000
+priv const LAST_COLUMN: u64 = capillary.index.LAST_COLUMN
 
 @derive(Copy)
 priv struct Near { metres: f64, doc: u32, house: u32 }

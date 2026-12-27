@@ -6,7 +6,7 @@
 namespace capillary.index
 
 pub const MAGIC: u64 = 0x3158_4449_4f45_4753 // "SGEOIDX1"
-pub const VERSION: u32 = 9
+pub const VERSION: u32 = 10
 pub const HEADER: u64 = 4096
 /// Where the date of the map data is in the header.
 pub const DATE_AT: u64 = 1024
@@ -609,9 +609,14 @@ pub fn cell_row(lat: i32) -> u64 { std.num.max((lat.to_i64() + 900_000_000) / CE
 @inline
 pub fn cell_column(lon: i32) -> u64 { std.num.max((lon.to_i64() + 1_800_000_000) / CELL_UNITS, 0).to_u64() }
 
-/// 17 bits of row, 18 bits of column.
+/// The easternmost column, 180 degrees.
+pub const LAST_COLUMN: u64 = 180_000
+/// A number of a house or an entry has so many bits beside its cell. A cell needs the other 34.
+pub const CELL_NUMBER_BITS: u32 = 30
+
+/// Row by row, from west to east.
 @inline
-pub fn cell_key(row: u64, column: u64) -> u64 { (row << 18) | column }
+pub fn cell_key(row: u64, column: u64) -> u64 { row * (LAST_COLUMN + 1) + column }
 
 /// The street as the address of this house has it, or 0 if that is the name on the map.
 pub fn Db.own_street(db: Db, house: u32) -> u32 {
