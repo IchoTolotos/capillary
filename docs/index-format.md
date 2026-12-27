@@ -105,7 +105,10 @@ When a country is complete and there is a file with the addresses of its registe
 3. After that, an address may correct the postcode of a house that is left, within 100 m. Not before: on a street through two towns both have a
    number 17. A street of which no house has its postcode gets that of its nearest house.
 4. All others are **added**. Their town, district and state come from the map: from their street, or, if it has not got their postcode, from the nearest
-   place that has. So no town is there twice in two spellings.
+   place that has, up to 2.5 km away. So no town is there twice in two spellings.
+
+Some names are on tens of thousands of houses all over a country ("Rua B" in Brazil). So places are sorted by latitude, those with a postcode also by
+postcode, and `nearest` goes outwards from the same latitude until nothing nearer can come.
 
 Houses of a register have no OpenStreetMap id (0), and answers leave it out.
 

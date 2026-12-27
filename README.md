@@ -4,11 +4,11 @@ A fast geocoder for the whole world that needs almost no memory: it turns typed 
 into addresses. Written in [Blood](https://github.com/anomalyco/blood) 0.0.23, built from OpenStreetMap data, and a drop-in replacement
 for [Photon](https://github.com/komoot/photon)'s `/api` and `/reverse`.
 
-- **Small:** the index of the planet is one file of 33 GB (Europe 13 GB) that stays on the disk. The server itself needs about 9 MB of
+- **Small:** the index of the planet is one file of 33 GB, or 42 GB with the addresses of official registers, that stays on the disk. The server itself needs about 9 MB of
   memory; the operating system keeps in memory what is used often.
 - **Fast:** half of all searches take less than half a millisecond, 95 % less than 15 ms.
 - **Forgiving:** typos, missing accents, short forms, any order of the parts, house numbers with letters and ranges, American addresses.
-- **Quick to build:** the planet in a quarter of an hour with 9 GB of memory, while the map data downloads.
+- **Quick to build:** the planet in a quarter of an hour, while the map data downloads, with 9 GB of memory (17 GB with official registers).
 
 [How good it is, compared with Photon](docs/results.md) · [What is in an index file and why a search is fast](docs/index-format.md)
 
@@ -87,9 +87,9 @@ the source. Builds use the Photon dumps that [GraphHopper](https://download1.gra
 
 ### Addresses of official registers
 
-OpenStreetMap lacks many house numbers, above all in Spain, Italy, France, Portugal, Finland and Croatia. `./fetch-addresses.sh <release>` gets those of
-official registers in 25 European countries, and the next build adds them: 62 million houses to the 100 million of the map, for 2.4 GB. A build without
-them has only the map.
+OpenStreetMap lacks many house numbers, above all in Brazil, the USA, Japan, Mexico, Colombia, Spain, Italy, France and Portugal.
+`./fetch-addresses.sh <release> all` gets those of official registers in 41 countries and territories (without `all`: the 24 of `countries.txt` that have
+one), and the next build adds them: 238 million houses to the 273 million of the map, for 9 GB. A build without them has only the map.
 
 They come from [Overture Maps](https://docs.overturemaps.org/guides/addresses/), those of Bavaria from [basemap.de](https://basemap.de). Whoever shows
 results has to name their sources as well: [all sources and licences](https://docs.overturemaps.org/attribution/), and "© GeoBasis-DE / BKG (year) CC BY

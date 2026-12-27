@@ -69,6 +69,22 @@ The register addresses are now from the same source as the index: that shows how
 own addresses 13 fewer are found, because the test asks with the postcode of the map where the register has another one. In all six cases we looked up, the
 register is the official source for it.
 
+The index of the planet with all 41 registers, against the one with only the map. 300 random addresses of each register outside Europe:
+
+| | Only the map | With registers |
+|---|---|---|
+| Houses | 273 million | 510 million |
+| Index | 33.0 GB | 42.0 GB |
+| Build while it downloads | 14 min, 9 GB of memory | 14 min, 17 GB of memory |
+| Register addresses found, of 4,800 | 1,424 | 4,520 |
+| The same without postcode, of 2,570 | 851 | 2,378 |
+| The same with a typo in the street, of 4,229 | 1,198 | 3,739 |
+| Addresses of the map found, 17 countries outside Europe, of 4,250 | 3,899 | 3,872 |
+| The same with a typo in the street, of 3,455 | 3,220 | 3,153 |
+
+Most found before and not now have a postcode that the register corrected, while the test still asks with the old one: 6 of 9 million such corrections outside
+Europe are in Canada.
+
 ## Speed and size
 
 1,000 different requests from all of Europe, only one of the two servers running, on a server with 12 threads that also did other work.
@@ -98,5 +114,5 @@ The index is the same byte by byte with two processor cores and with all.
 
 ## Checks
 
-90 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
+92 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
 everything, thousands of random searches without a difference; 1.7 million requests in 5 minutes with a limit of 2 GB, none wrong.

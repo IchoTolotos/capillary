@@ -41,9 +41,10 @@ for land in ${countries//,/ }; do
   parts=
   for member in $(members "$land"); do
     folder=$work/raw/country=${member^^}
-    [[ -d $folder ]] || { echo "Overture has no addresses of $member" >&2; exit 1; }
+    [[ -d $folder ]] || { echo "Overture has no addresses of $member" >&2; continue; }
     parts+="${parts:+ UNION ALL }SELECT * FROM addresses('$member', '$folder/*.parquet')"
   done
+  [[ -n $parts ]] || continue
   [[ $land != de ]] || parts+=" UNION ALL SELECT * FROM read_csv('$work/by.tsv', delim = '\t', quote = '', escape = '', header = false, all_varchar = true,
     names = ['lat', 'lon', 'number', 'street', 'postcode', 'town', 'district'])"
   { cat tools/addresses.sql; cat <<EOF

@@ -337,14 +337,15 @@ pub fn search(db: capillary.index.Db, asked: [u8], wish: Request, mut s: Searche
                 read_words(db, query, unfinished, mut s)
             }
         }
-        if poor(s) {
+        let with_typos = poor(s)
+        if with_typos {
             try_typos(db, query, request, mut s)
         } else if only_begun(s.hits) && s.tokens.len() == s.words.len() {
             // "Dresdne" is the beginning of Dresdner Heide. That must not hide Dresden.
             if add_typos(db, query, s.words.len() - 1, false, mut s) { collect(db, query, request, mut s) }
         }
         if s.hits.is_empty() || s.hits[0].missed || s.hits[0].loose { try_other_town(db, query, request, mut s) }
-        if s.hits.is_empty() { try_other_code(db, query, request, mut s) }
+        if s.hits.is_empty() || (with_typos && s.hits[0].missed) { try_other_code(db, query, request, mut s) }
         if s.hits.is_empty() { try_without_a_word(db, query, request, mut s) }
         if s.hits.is_empty() { try_without_words(db, query, request, mut s) }
         if s.hits.is_empty() { try_other_code_without_a_word(db, query, request, mut s) }
