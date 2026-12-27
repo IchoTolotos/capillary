@@ -4,6 +4,8 @@
 # A region is built while it downloads: the index is ready soon after the last byte, and the download is never stored.
 # The data comes from a mirror, because GraphHopper's own server is slow. The checksum comes from GraphHopper itself, so the
 # mirror cannot change anything. While the mirror still has an older version than GraphHopper, there is no build.
+# The addresses of official registers that ./fetch-addresses.sh has left in addresses/ go in as well. Each goes through a pipe, so
+# that nothing is stored unpacked.
 # The old index is replaced only after the whole dump was read without an error. One build per index at a time.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -20,13 +22,18 @@ fi
 read_dump() { if [[ $1 != *.zst ]]; then ./stream-dump.sh "$mirror/$file" "$want"; fi; }
 read_dump "$1" | CAPILLARY_DOCKER_ARGS="--memory=12g --memory-swap=12g" ./run.sh bash -euo pipefail -c '
   index=/data/index/$2.geo; new=$index.new
-  mkdir -p /data/index
+  mkdir -p /data/index; pipes=$(mktemp -d)
   exec 9> "$index.lock"
   flock -n 9 || { echo "another build of $2 is running" >&2; exit 1; }
-  trap '\''rm -rf "$new" "$new.part" "$new.parts" "$new.countries.tsv" "$new.joins.tsv"'\'' EXIT
+  trap '\''for j in $(jobs -p); do kill "$j" 2>/dev/null || true; done; rm -rf "$new" "$new.part" "$new.parts" "$new.countries.tsv" "$new.joins.tsv" "$pipes"'\'' EXIT
   # Bash waits for the build before it obeys, but then the old index stays.
   trap "exit 130" INT TERM
+  for file in /data/addresses/*.tsv.zst; do
+    [[ -e $file ]] || continue
+    pipe=$pipes/$(basename "$file" .zst); mkfifo "$pipe"
+    zstdcat "$file" > "$pipe" &
+  done
   # zstd compares the end of the dump with its checksum, so a damaged download fails here.
-  if [[ $1 != *.zst ]]; then zstdcat; else zstdcat "/data/dumps/$1"; fi | /data/bin/capillary-build "$new" "$3" "$new"
+  if [[ $1 != *.zst ]]; then zstdcat; else zstdcat "/data/dumps/$1"; fi | /data/bin/capillary-build "$new" "$3" "$new" "$pipes"
   for report in countries joins; do mv "$new.$report.tsv" "/data/index/$2.$report.tsv"; done
   mv "$new" "$index"' build "$1" "$2" "$countries"

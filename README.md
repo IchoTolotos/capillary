@@ -84,3 +84,13 @@ crash does (`<name>.record`, `refused`); it stays on the host.
 
 © OpenStreetMap contributors, [ODbL](https://opendatacommons.org/licenses/odbl/). An index is a database derived from it: whoever shows results must name
 the source. Builds use the Photon dumps that [GraphHopper](https://download1.graphhopper.com/public/) publishes.
+
+### Addresses of official registers
+
+OpenStreetMap lacks many house numbers, above all in Spain, Italy, France, Portugal, Finland and Croatia. `./fetch-addresses.sh <release>` gets those of
+official registers in 25 European countries, and the next build adds them: 62 million houses to the 100 million of the map, for 2.4 GB. A build without
+them has only the map.
+
+They come from [Overture Maps](https://docs.overturemaps.org/guides/addresses/), those of Bavaria from [basemap.de](https://basemap.de). Whoever shows
+results has to name their sources as well: [all sources and licences](https://docs.overturemaps.org/attribution/), and "© GeoBasis-DE / BKG (year) CC BY
+4.0". Every register writes in its own way; `tools/addresses.sql` knows how, and refuses a country nobody has looked at.

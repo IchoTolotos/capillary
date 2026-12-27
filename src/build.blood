@@ -204,6 +204,7 @@ pub struct Part {
     pub own: Vec<(u32, u32)>,
     /// Lines for the report about joined houses.
     pub sample: std.bytes.Bytes,
+    pub register: capillary.registers.Tally,
 }
 
 /// Everything about the entries of a country, for `make_groups`.
@@ -259,9 +260,15 @@ pub struct Prepared {
 /// So many groups of entries are made and written in one go.
 priv const BUNDLE: u64 = 256
 
-/// Writes the part of a country to `path`. `land`: the numbers of the names of the country.
-pub fn prepare(move rows: capillary.dump.Rows, land: [u32; 4], path: str, turn: u64) -> Prepared needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Writes the part of a country to `path`. `land`: the numbers of the names of the country. `register`: the file with the
+/// addresses of its official register, or "".
+pub fn prepare(move rows: capillary.dump.Rows, land: [u32; 4], path: str, turn: u64, register: str) -> Prepared
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, capillary.registers.BadRegister }
+{
+    let known = rows.houses.len()
+    if register != "" { capillary.dump.merge(mut rows, capillary.registers.read(register, name_of_land(rows.land))?) }
     let joined = capillary.streets.join(rows)
+    let register_tally = capillary.registers.settle(mut rows, mut joined, known)
     let sample = sample_joins(rows, joined)
     let in_village: u64 = 0
     for i in 0..rows.houses.len() { if joined.house_piece[i] == capillary.streets.NONE && joined.in_village[i] { in_village += 1 } }
@@ -371,6 +378,7 @@ pub fn prepare(move rows: capillary.dump.Rows, land: [u32; 4], path: str, turn: 
     let part = Part {
         land: c.rows.land, path: path.clone(), spans, docs: c.drafts.len(), areas, houses: c.house_order.len(), terms: [], own: [],
         streets: c.drafts.len() - named, counts: c.rows.counts, joined: houses_joined, in_village, doc: 0, house: 0, houses_at: 0, details_at: 0, sample,
+        register: register_tally,
     }
     Prepared { turn, c, terms, by_text, strings, sizes, begin: [], numbers: Numbers { terms: [], strings: [], area: 0, house: 0 }, part }
 }
@@ -1371,6 +1379,10 @@ priv fn sample_joins(rows: capillary.dump.Rows, joined: capillary.streets.Joined
 }
 
 priv fn put_osm(mut out: std.bytes.Bytes, osm: u64) {
+    if osm == 0 {
+        out.push_str("register\t")
+        return
+    }
     out.push_str(if osm >> 62 == 1 { "N" } else if osm >> 62 == 2 { "W" } else { "R" })
     out.push_u64(osm & 0x3fff_ffff_ffff_ffff)
     out.push_byte('\t')

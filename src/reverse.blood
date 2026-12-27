@@ -106,7 +106,8 @@ priv fn scan(
                 for f in found {
                     if f.house == capillary.search.NONE { continue }
                     let other = db.house(f.house)
-                    if other.osm == h.osm && other.number == h.number { twice = true }
+                    // Houses of a register have no number of the map.
+                    if h.osm != 0 && other.osm == h.osm && other.number == h.number { twice = true }
                 }
                 if twice { continue }
                 insert(mut found, limit, Near { metres, doc: capillary.search.NONE, house: id })

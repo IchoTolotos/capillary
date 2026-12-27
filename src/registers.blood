@@ -1,0 +1,684 @@
+/// Houses from official address registers. The map knows the streets, the register knows more of their houses, and it
+/// knows their postcodes better.
+///
+/// The addresses of a register join streets like the houses of the map do. Those the map has as well are left out. The others
+/// get the town, district and state of their street from the map, so that no place is there twice in two spellings.
+namespace capillary.registers
+
+/// The file of a register is cut off or has other columns.
+pub struct BadRegister { why: str }
+
+priv const CHUNK: u64 = 64 << 20
+priv const PIECE: u64 = 2 << 20
+
+/// The same number in the same street, this close together, is the same house.
+priv const SAME_HOUSE_METRES: f64 = 300.0
+/// So close even if the postcodes differ: then the one of the map is wrong.
+priv const WRONG_CODE_METRES: f64 = 100.0
+/// An address on no street of the map belongs to another one of that street name only if it is this close.
+priv const SAME_PLACE_METRES: f64 = 1500.0
+/// Grid to look for the nearest place of the map: 0.01 degrees, and so many cells in every direction.
+priv const GRID: i64 = 100_000
+priv const FAR: i64 = 6
+
+priv const NONE: u32 = capillary.streets.NONE
+
+/// Reads the addresses of a country: latitude, longitude, number, street, postcode, town, district. The last line says how
+/// many there are.
+pub fn read(path: str, land: str) -> capillary.dump.Rows needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadRegister } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let result = try read_all(fd, land)
+    std.sys.Fs.close(move fd)?
+    let (rows, end) = result?
+    // Also if a line had other columns: then `end` is missing.
+    if end != .Some(rows.houses.len()) { fail BadRegister { why: "$path is not complete, or one of its lines has other columns" } }
+    rows
+}
+
+priv fn read_all(fd: std.os.Fd, land: str) -> (capillary.dump.Rows, Option<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let rows = capillary.dump.Rows.new(1 << 16)
+    let end: Option<u64> = .None
+    let text = std.bytes.Bytes.with_capacity(CHUNK + (1 << 20))
+    let rest = std.bytes.Bytes.new()
+    let last = false
+    while !last {
+        text.clear()
+        text.push_bytes(rest)
+        rest.clear()
+        while !last && text.len() < CHUNK { last = std.sys.Fs.read_some(fd, mut text)? == 0 }
+        if !last {
+            let cut = text.len()
+            while cut > 0 && text.byte(cut - 1) != '\n' { cut -= 1 }
+            rest.push_bytes(text.view_range(cut, text.len()))
+            text.truncate(cut)
+        }
+        let parts = std.tasks.par_map_dynamic(split(text), 1) { x => read_lines(text.view_range(x.0, x.1), land) }
+        for part in parts {
+            if part.bad || end is .Some(_) { return (move rows, .None) }
+            capillary.dump.merge(mut rows, part.rows)
+            end = part.end
+        }
+    }
+    (move rows, end)
+}
+
+priv fn split(text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + PIECE, text.len())
+        while end < text.len() && text[end - 1] != '\n' { end += 1 }
+        out.push((at, end))
+        at = end
+    }
+    out
+}
+
+priv struct Lines { rows: capillary.dump.Rows, end: Option<u64>, bad: bool }
+
+priv fn read_lines(text: [u8], land: str) -> Lines {
+    let out = Lines { rows: capillary.dump.Rows.new(1 << 12), end: .None, bad: false }
+    out.rows.land = capillary.dump.land_of(std.bytes.of_str(land))
+    let cc = out.rows.strings.add(std.bytes.of_str(land))
+    let area = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let line = text[start..std.bytes.next_line(text, mut at)]
+        let cut: [u64; 8] = [0; 8]
+        let n: u64 = 0
+        while n < 7 && (n == 0 || cut[n] <= line.len()) {
+            n += 1
+            cut[n] = line.find_byte(cut[n - 1], line.len(), '\t') + 1
+        }
+        if out.end is .Some(_) { out.bad = true }
+        if n == 2 && std.bytes.eq(line[0..cut[1] - 1], b"end") {
+            let count: Option<u64> = try std.num.parse_u64(std.bytes.to_str(line[cut[1]..line.len()]) ?? "")
+            out.end = count
+            continue
+        }
+        if n != 7 {
+            out.bad = true
+            continue
+        }
+        let lat = std.num.parse_f64(std.bytes.to_str(line[0..cut[1] - 1]) ?? "") ?? 1000.0
+        let lon = std.num.parse_f64(std.bytes.to_str(line[cut[1]..cut[2] - 1]) ?? "") ?? 1000.0
+        if std.f64.max(lat, -lat) > 90.0 || std.f64.max(lon, -lon) > 180.0 {
+            out.bad = true
+            continue
+        }
+        let number = out.rows.strings.add(line[cut[2]..cut[3] - 1])
+        let street = out.rows.strings.add(line[cut[3]..cut[4] - 1])
+        let words: [u32; 22] = [0u32; 22]
+        words[capillary.dump.AREA_CC] = cc
+        words[capillary.dump.AREA_POSTCODE] = out.rows.strings.add(line[cut[4]..cut[5] - 1])
+        words[capillary.dump.AREA_NAMES + capillary.dump.CITY * capillary.dump.LANGS] = out.rows.strings.add(line[cut[5]..cut[6] - 1])
+        words[capillary.dump.AREA_NAMES + capillary.dump.DISTRICT * capillary.dump.LANGS] = out.rows.strings.add(line[cut[6]..cut[7] - 1])
+        area.clear()
+        for w in words { area.push_u32_le(w) }
+        if number == 0 || street == 0 {
+            out.bad = true
+            continue
+        }
+        out.rows.houses.push(capillary.dump.House { street, area: out.rows.areas.add(area), lat: capillary.dump.degrees(lat), lon: capillary.dump.degrees(lon), osm: 0, number })
+    }
+    out
+}
+
+/// What became of the addresses of a register.
+@derive(Copy)
+pub struct Tally {
+    pub read: u64 = 0,
+    /// The map has them.
+    pub known: u64 = 0,
+    /// Of these, the map had another postcode.
+    pub corrected: u64 = 0,
+    /// Twice in the register.
+    pub twice: u64 = 0,
+    /// The map has nothing at all near them.
+    pub nowhere: u64 = 0,
+    pub added: u64 = 0,
+}
+
+pub fn Tally.plus(a: Tally, b: Tally) -> Tally {
+    Tally { read: a.read + b.read, known: a.known + b.known, corrected: a.corrected + b.corrected, twice: a.twice + b.twice, nowhere: a.nowhere + b.nowhere, added: a.added + b.added }
+}
+
+/// How a house number is compared: "12 A", "12a" and "12/A" are one house.
+priv fn plain_number(s: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    for i in 0..s.len() {
+        let b = s[i]
+        if b == ' ' { continue }
+        // Only between two digits do they mean something: "12/1" and "12-14" are not "121" and "1214".
+        if b == '/' || b == '-' || b == '.' {
+            let next = i + 1
+            while next < s.len() && s[next] == ' ' { next += 1 }
+            let digits = !out.is_empty() && is_digit(out.byte(out.len() - 1)) && next < s.len() && is_digit(s[next])
+            if !digits { continue }
+        }
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// How a postcode is compared: "1016 DV" and "1016DV", "LT-90445" and "90445".
+priv fn plain_code(s: [u8], country: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    for b in s { if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { out.push_byte(std.text.ascii_lower(b)) } }
+    if out.len() > 4 && std.bytes.eq(out.view_range(0, 2), country) {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(out.view_range(2, out.len()))
+        out.clear()
+        out.push_bytes(rest)
+    }
+}
+
+/// What is compared, as numbers: 0 is "none".
+priv struct Keys {
+    /// By string: the house number, and the name of the street.
+    number: Vec<u32>,
+    name: Vec<u32>,
+    /// By area: the postcode. By postcode: how the map writes it.
+    code: Vec<u32>,
+    written: Vec<u32>,
+}
+
+priv fn make_keys(rows: capillary.dump.Rows) -> Keys {
+    let k = Keys { number: Vec.filled(rows.strings.len(), 0u32), name: Vec.filled(rows.strings.len(), 0u32), code: Vec.with_capacity(rows.areas.len()), written: [0] }
+    let text = std.bytes.Bytes.new()
+    let numbers = capillary.intern.Interner.new(1 << 12)
+    let names = capillary.intern.Interner.new(1 << 16)
+    let codes = capillary.intern.Interner.new(1 << 12)
+    let tokens = capillary.text.Tokens.new()
+    for h in rows.houses {
+        if k.number[h.number.to_u64()] == 0 {
+            plain_number(rows.strings.at(h.number), mut text)
+            k.number[h.number.to_u64()] = numbers.add(text)
+        }
+        if k.name[h.street.to_u64()] == 0 {
+            tokens.clear()
+            capillary.text.tokenize(rows.strings.at(h.street), mut tokens)
+            k.name[h.street.to_u64()] = names.add(tokens.bytes)
+        }
+    }
+    for a in 0..rows.areas.len() {
+        let src = rows.areas.at(a.to_u32())
+        if src.is_empty() {
+            k.code.push(0)
+            continue
+        }
+        let postcode = std.bytes.load_u32_le(src, capillary.dump.AREA_POSTCODE * 4)
+        plain_code(rows.strings.at(postcode), rows.strings.at(std.bytes.load_u32_le(src, 0)), mut text)
+        let code = codes.add(text)
+        if code.to_u64() == k.written.len() { k.written.push(postcode) }
+        k.code.push(code)
+    }
+    k
+}
+
+/// A place of the map: a house or the middle of a street piece.
+@derive(Copy)
+priv struct Spot { lat: i32, lon: i32, area: u32, street: u32 }
+
+/// What to do with an address of the register, or with a house of the map.
+@derive(Copy)
+priv struct Fate {
+    house: u32,
+    /// What it is. An address that is known corrects the postcode of its house on the map.
+    what: u8,
+    /// Its area on the map. If `code` is not 0, there with another postcode.
+    area: u32,
+    code: u32,
+    /// How the map writes its street, if no street of the map has it.
+    street: u32,
+}
+
+priv const ADDED: u8 = 0
+priv const KNOWN: u8 = 1
+priv const CORRECTS: u8 = 2
+priv const TWICE: u8 = 3
+/// Where it belongs has to be looked up in the grid.
+priv const LOST: u8 = 4
+/// A street piece with the postcode of the houses beside it.
+priv const PIECE_CORRECTS: u8 = 5
+
+/// Sorts the addresses of a register, `rows.houses` from `known` on, into those of the map.
+pub fn settle(mut rows: capillary.dump.Rows, mut joined: capillary.streets.Joined, known: u64) -> Tally needs { std.tasks.Tasks } {
+    let tally = Tally { read: rows.houses.len() - known }
+    if tally.read == 0 { return tally }
+    let keys = make_keys(rows)
+
+    // Houses and pieces by street. Those on no street of the map meet by its name.
+    let base = rows.pieces.len()
+    let members: Vec<u64> = Vec.with_capacity(rows.houses.len())
+    for i in 0..rows.houses.len() {
+        let p = joined.house_piece[i]
+        let street = if p != NONE { joined.piece_street[p.to_u64()].to_u64() } else { base + keys.name[rows.houses[i].street.to_u64()].to_u64() }
+        members.push((street << 32) | i)
+    }
+    members.sort_u64()
+    let pieces: Vec<u64> = [(joined.piece_street[i].to_u64() << 32) | i for i in 0..rows.pieces.len()]
+    pieces.sort_u64()
+    let found = std.tasks.par_map_dynamic(bundles(members, pieces), 1) { bundle =>
+        let out: Vec<Fate> = []
+        for s in bundle { settle_street(rows, keys, known, members.view_of()[s.from..s.to], pieces.view_of()[s.first..s.last], members[s.from] >> 32 >= base, mut out) }
+        out
+    }
+    let _ = move members
+    let _ = move pieces
+
+    // An address without a street, or with a postcode that its street does not have, may be in the next town.
+    let grid = Grid { cells: [], houses: known }
+    grid.fill(rows)
+    let fates: Vec<Fate> = Vec.with_capacity(tally.read)
+    for list in found { fates.append_copy(list) }
+    let placed = std.tasks.par_map_dynamic(stretches(fates.len(), 1 << 14), 1) { x => [if fates[i].what == LOST || fates[i].code != 0 { place_by_code(rows, keys, grid, fates[i]) } else { fates[i] } for i in x.0..x.1] }
+    fates.clear()
+    for list in placed { fates.append_copy(list) }
+
+    let places = Places { pairs: capillary.intern.Interner.new(1 << 12), areas: [0] }
+    let keep: Vec<bool> = Vec.filled(rows.houses.len(), true)
+    for f in fates {
+        let h = f.house.to_u64()
+        if f.what == TWICE {
+            tally.twice += 1
+            keep[h] = false
+        } else if f.what == KNOWN {
+            tally.known += 1
+            keep[h] = false
+        } else if f.what == CORRECTS {
+            // Here the house is the one of the map.
+            tally.corrected += 1
+            rows.houses[h].area = places.with_code(mut rows, f.area, if f.code == 0 { 0 } else { keys.written[f.code.to_u64()] })
+        } else if f.what == PIECE_CORRECTS {
+            rows.pieces[h].area = places.with_code(mut rows, f.area, if f.code == 0 { 0 } else { keys.written[f.code.to_u64()] })
+        } else if f.area == NONE {
+            tally.nowhere += 1
+            keep[h] = false
+        } else {
+            tally.added += 1
+            rows.houses[h].area = places.with_code(mut rows, f.area, if f.code == 0 { 0 } else { keys.written[f.code.to_u64()] })
+            if f.street != 0 { rows.houses[h].street = f.street }
+        }
+    }
+    drop_houses(mut rows, mut joined, keep)
+    drop_areas(mut rows)
+    tally
+}
+
+/// One street: `members[from..to]` and `pieces[first..last]`.
+@derive(Copy)
+priv struct Street { from: u64, to: u64, first: u64, last: u64 }
+
+/// All streets with houses, in bundles of about equal work.
+priv fn bundles(members: Vec<u64>, pieces: Vec<u64>) -> Vec<Vec<Street>> {
+    let out: Vec<Vec<Street>> = []
+    let bundle: Vec<Street> = []
+    let work: u64 = 0
+    let from: u64 = 0
+    let last: u64 = 0
+    while from < members.len() {
+        let street = members[from] >> 32
+        let to = from
+        while to < members.len() && members[to] >> 32 == street { to += 1 }
+        let first = last
+        while first < pieces.len() && pieces[first] >> 32 < street { first += 1 }
+        last = first
+        while last < pieces.len() && pieces[last] >> 32 == street { last += 1 }
+        bundle.push(Street { from, to, first, last })
+        work += to - from + last - first
+        if work > 20_000 {
+            out.push(std.mem.replace(mut bundle, []))
+            work = 0
+        }
+        from = to
+    }
+    out.push(move bundle)
+    out
+}
+
+/// `alone`: the houses are on no street of the map and share only its name, so they may be far apart.
+priv fn settle_street(rows: capillary.dump.Rows, keys: Keys, known: u64, members: [u64], pieces: [u64], alone: bool, mut out: Vec<Fate>) {
+    // Houses of the map come first.
+    let of_map: u64 = 0
+    while of_map < members.len() && members[of_map] & 0xffff_ffff < known { of_map += 1 }
+    if of_map == members.len() { return }
+    let spots: Vec<Spot> = []
+    // Number and house, sorted.
+    let numbers: Vec<u64> = []
+    for m in members[0..of_map] {
+        let h = rows.houses[m & 0xffff_ffff]
+        spots.push(Spot { lat: h.lat, lon: h.lon, area: h.area, street: if alone { h.street } else { 0 } })
+        numbers.push((keys.number[h.number.to_u64()].to_u64() << 32) | (m & 0xffff_ffff))
+    }
+    for x in pieces {
+        let p = rows.pieces[x & 0xffff_ffff]
+        spots.push(Spot { lat: p.lat, lon: p.lon, area: p.area, street: 0 })
+    }
+    numbers.sort_u64()
+    spots.sort_unstable_by { (a: Spot, b: Spot) -> Ordering => if a.lat != b.lat { a.lat.cmp(b.lat) } else if a.lon != b.lon { a.lon.cmp(b.lon) } else { a.area.cmp(b.area) } }
+
+    let own: Vec<u64> = []
+    for m in members[of_map..members.len()] { own.push((keys.number[rows.houses[m & 0xffff_ffff].number.to_u64()].to_u64() << 32) | (m & 0xffff_ffff)) }
+    own.sort_u64()
+    let from: u64 = 0
+    while from < own.len() {
+        let to = from
+        while to < own.len() && own[to] >> 32 == own[from] >> 32 { to += 1 }
+        let first = lower(numbers, own[from] >> 32)
+        let last = first
+        while last < numbers.len() && numbers[last] >> 32 == own[from] >> 32 { last += 1 }
+        settle_number(rows, keys, spots, own.view_of()[from..to], numbers.view_of()[first..last], alone, mut out)
+        from = to
+    }
+
+    // A street of which no house has its postcode has the wrong one.
+    for x in pieces {
+        let p = rows.pieces[x & 0xffff_ffff]
+        let code: u32 = 0
+        let metres: f64 = 1.0e18
+        for o in own {
+            let h = rows.houses[o & 0xffff_ffff]
+            let theirs = keys.code[h.area.to_u64()]
+            if theirs == keys.code[p.area.to_u64()] || theirs == 0 {
+                code = 0
+                break
+            }
+            let d = capillary.geo.distance(p.lat, p.lon, h.lat, h.lon)
+            if d < metres {
+                metres = d
+                code = theirs
+            }
+        }
+        if code != 0 { out.push(Fate { house: (x & 0xffff_ffff).to_u32(), what: PIECE_CORRECTS, area: p.area, code, street: 0 }) }
+    }
+}
+
+/// All addresses with one number on one street. `own` are those of the register, `theirs` the houses of the map: the number in
+/// the upper half, the house in the lower.
+priv fn settle_number(rows: capillary.dump.Rows, keys: Keys, spots: Vec<Spot>, own: [u64], theirs: [u64], alone: bool, mut out: Vec<Fate>) {
+    // Houses of the map that have found their address in the register.
+    let claimed: Vec<bool> = Vec.filled(theirs.len(), false)
+    let left: Vec<(u32, Option<(Spot, u32)>)> = []
+    for i in 0..own.len() {
+        let id = (own[i] & 0xffff_ffff).to_u32()
+        let h = rows.houses[id.to_u64()]
+        // The same house twice in the register has the same town and postcode.
+        let twice = false
+        for k in 0..i {
+            let other = rows.houses[own[k] & 0xffff_ffff]
+            if other.area == h.area && capillary.geo.distance(h.lat, h.lon, other.lat, other.lon) <= SAME_PLACE_METRES { twice = true }
+        }
+        if twice {
+            out.push(Fate { house: id, what: TWICE, area: 0, code: 0, street: 0 })
+            continue
+        }
+        let code = keys.code[h.area.to_u64()]
+        let place = place_on_street(keys, spots, h, code, alone)
+        let known = false
+        for k in 0..theirs.len() {
+            let other = rows.houses[theirs[k] & 0xffff_ffff]
+            if code != 0 && keys.code[other.area.to_u64()] != code { continue }
+            let metres = capillary.geo.distance(h.lat, h.lon, other.lat, other.lon)
+            let same_area = place is .Some(p) && p.0.area == other.area && p.1 == 0
+            if metres > SAME_HOUSE_METRES && (!same_area || (alone && metres > SAME_PLACE_METRES)) { continue }
+            claimed[k] = true
+            known = true
+        }
+        if known { out.push(Fate { house: id, what: KNOWN, area: 0, code: 0, street: 0 }) } else { left.push((id, place)) }
+    }
+    // On a street through two towns both have a number 17. So only now, among the houses that are left, one may have the wrong
+    // postcode.
+    for x in left {
+        let h = rows.houses[x.0.to_u64()]
+        let known = false
+        for k in 0..theirs.len() {
+            let twin = theirs[k] & 0xffff_ffff
+            if claimed[k] || capillary.geo.distance(h.lat, h.lon, rows.houses[twin].lat, rows.houses[twin].lon) > WRONG_CODE_METRES { continue }
+            claimed[k] = true
+            known = true
+            if x.1 is .Some(p) { out.push(Fate { house: twin.to_u32(), what: CORRECTS, area: p.0.area, code: p.1, street: 0 }) }
+        }
+        out.push(if known { Fate { house: x.0, what: KNOWN, area: 0, code: 0, street: 0 } }
+            else if x.1 is .Some(p) { Fate { house: x.0, what: ADDED, area: p.0.area, code: p.1, street: p.0.street } }
+            else { Fate { house: x.0, what: LOST, area: NONE, code: 0, street: 0 } })
+    }
+}
+
+/// The nearest place on the street with this postcode, or the nearest one of all and the postcode it lacks.
+priv fn place_on_street(keys: Keys, spots: Vec<Spot>, h: capillary.dump.House, code: u32, alone: bool) -> Option<(Spot, u32)> {
+    // First only what is near. On a long street that is most of the time enough.
+    for reach in [50_000i64, 140_000, 1_800_000_000] {
+        if alone && reach > 140_000 { break }
+        let near: Option<Spot> = .None
+        let near_metres: f64 = 1.0e18
+        let right: Option<Spot> = .None
+        let right_metres: f64 = 1.0e18
+        let at: u64 = 0
+        let hi = spots.len()
+        while at < hi {
+            let mid = (at + hi) / 2
+            if spots[mid].lat.to_i64() < h.lat.to_i64() - reach { at = mid + 1 } else { hi = mid }
+        }
+        while at < spots.len() && spots[at].lat.to_i64() <= h.lat.to_i64() + reach {
+            let s = spots[at]
+            at += 1
+            let metres = capillary.geo.distance(h.lat, h.lon, s.lat, s.lon)
+            if alone && metres > SAME_PLACE_METRES { continue }
+            if metres < near_metres {
+                near = .Some(s)
+                near_metres = metres
+            }
+            if metres < right_metres && keys.code[s.area.to_u64()] == code {
+                right = .Some(s)
+                right_metres = metres
+            }
+        }
+        if code != 0 && right is .Some(s) { return .Some((s, 0)) }
+        if near is .Some(s) && (code == 0 || reach >= 1_800_000_000 || (alone && reach == 140_000)) { return .Some((s, code)) }
+    }
+    .None
+}
+
+priv fn lower(list: Vec<u64>, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid] >> 32 < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn stretches(n: u64, size: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < n {
+        out.push((from, std.num.min(from + size, n)))
+        from += size
+    }
+    out
+}
+
+/// Houses of the map, then street pieces, by grid cell: `cell << 32 | number`, sorted.
+priv struct Grid { cells: Vec<u64>, houses: u64 }
+
+priv fn cell(lat: i32, lon: i32, down: i64, right: i64) -> u64 {
+    let row = (lat.to_i64() + 900_000_000) / GRID + down
+    let column = (lon.to_i64() + 1_800_000_000) / GRID + right
+    std.num.max(row, 0).to_u64() * 40_000 + std.num.max(column, 0).to_u64()
+}
+
+priv fn Grid.fill(mut g: Grid, rows: capillary.dump.Rows) {
+    for i in 0..g.houses { g.cells.push((cell(rows.houses[i].lat, rows.houses[i].lon, 0, 0) << 32) | i) }
+    for i in 0..rows.pieces.len() { g.cells.push((cell(rows.pieces[i].lat, rows.pieces[i].lon, 0, 0) << 32) | (g.houses + i)) }
+    g.cells.sort_u64()
+}
+
+/// The area of the nearest house or street with the same postcode. If there is none close by, a street keeps its area and
+/// gets the postcode, and an address without a street gets the area of the nearest place of all.
+priv fn place_by_code(rows: capillary.dump.Rows, keys: Keys, grid: Grid, f: Fate) -> Fate {
+    let lost = f.what == LOST
+    let (lat, lon) = if f.what == PIECE_CORRECTS { (rows.pieces[f.house.to_u64()].lat, rows.pieces[f.house.to_u64()].lon) }
+        else { (rows.houses[f.house.to_u64()].lat, rows.houses[f.house.to_u64()].lon) }
+    let code = if lost { keys.code[rows.houses[f.house.to_u64()].area.to_u64()] } else { f.code }
+    let (near, right) = nearest_places(rows, keys, grid, lat, lon, code)
+    if code != 0 && right != NONE { return Fate { area: right, code: 0, what: if lost { ADDED } else { f.what }, ..f } }
+    if !lost { return f }
+    Fate { house: f.house, what: ADDED, area: near, code: if near == NONE { 0 } else { code }, street: 0 }
+}
+
+/// The areas of the nearest place of the map, and of the nearest one with the postcode `code`.
+priv fn nearest_places(rows: capillary.dump.Rows, keys: Keys, grid: Grid, y: i32, x: i32, code: u32) -> (u32, u32) {
+    let (near, right): (u32, u32) = (NONE, NONE)
+    let (near_metres, right_metres): (f64, f64) = (1.0e18, 1.0e18)
+    for ring in 0i64..FAR + 1 {
+        for down in -ring..ring + 1 {
+            for side in -ring..ring + 1 {
+                // Only the edge of the square: what is inside was there before.
+                if down != ring && down != -ring && side != ring && side != -ring { continue }
+                let c = cell(y, x, down, side)
+                let at = lower(grid.cells, c)
+                while at < grid.cells.len() && grid.cells[at] >> 32 == c {
+                    let i = grid.cells[at] & 0xffff_ffff
+                    at += 1
+                    let (lat, lon, area) = if i < grid.houses { (rows.houses[i].lat, rows.houses[i].lon, rows.houses[i].area) }
+                        else { (rows.pieces[i - grid.houses].lat, rows.pieces[i - grid.houses].lon, rows.pieces[i - grid.houses].area) }
+                    let metres = capillary.geo.distance(y, x, lat, lon)
+                    if metres < near_metres || (metres == near_metres && area < near) {
+                        near = area
+                        near_metres = metres
+                    }
+                    if keys.code[area.to_u64()] == code && (metres < right_metres || (metres == right_metres && area < right)) {
+                        right = area
+                        right_metres = metres
+                    }
+                }
+            }
+        }
+        // The next ring holds nothing nearer than half a cell, about 500 m to the north and less to the east.
+        if near != NONE && (code == 0 || right != NONE || ring >= 2) { break }
+    }
+    (near, right)
+}
+
+/// Areas of the map with another postcode.
+priv struct Places { pairs: capillary.intern.Interner, areas: Vec<u32> }
+
+/// The same area with another postcode, given by its string. 0 leaves it as it is.
+priv fn Places.with_code(mut p: Places, mut rows: capillary.dump.Rows, area: u32, postcode: u32) -> u32 {
+    if postcode == 0 { return area }
+    let key = std.bytes.Bytes.new()
+    key.push_u32_le(area)
+    key.push_u32_le(postcode)
+    let pair = p.pairs.add(key).to_u64()
+    if pair == p.areas.len() {
+        key.clear()
+        key.push_bytes(rows.areas.at(area))
+        key.put_u32_le(capillary.dump.AREA_POSTCODE * 4, postcode)
+        p.areas.push(rows.areas.add(key))
+    }
+    p.areas[pair]
+}
+
+priv fn drop_houses(mut rows: capillary.dump.Rows, mut joined: capillary.streets.Joined, keep: Vec<bool>) {
+    let n: u64 = 0
+    joined.joined = 0
+    for i in 0..keep.len() {
+        if !keep[i] { continue }
+        rows.houses[n] = rows.houses[i]
+        joined.house_piece[n] = joined.house_piece[i]
+        joined.in_village[n] = joined.in_village[i]
+        if joined.house_piece[n] != NONE { joined.joined += 1 }
+        n += 1
+    }
+    rows.houses.truncate(n)
+    joined.house_piece.truncate(n)
+    joined.in_village.truncate(n)
+    rows.counts.houses = n
+}
+
+/// The areas as the register writes them are not needed any more, and nobody should find their words.
+priv fn drop_areas(mut rows: capillary.dump.Rows) {
+    let areas = capillary.intern.Interner.new(1 << 16)
+    let next: Vec<u32> = Vec.filled(rows.areas.len(), NONE)
+    for i in 0..rows.named.len() { rows.named[i].area = new_area(rows.areas, mut areas, mut next, rows.named[i].area) }
+    for i in 0..rows.pieces.len() { rows.pieces[i].area = new_area(rows.areas, mut areas, mut next, rows.pieces[i].area) }
+    for i in 0..rows.houses.len() { rows.houses[i].area = new_area(rows.areas, mut areas, mut next, rows.houses[i].area) }
+    rows.areas = move areas
+}
+
+priv fn new_area(old: capillary.intern.Interner, mut areas: capillary.intern.Interner, mut next: Vec<u32>, area: u32) -> u32 {
+    let i = area.to_u64()
+    if next[i] == NONE { next[i] = areas.add(old.at(area)) }
+    next[i]
+}
+
+test "house numbers and postcodes in different spellings" {
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    for x in [("12 A", "12a"), ("12/A", "12A"), ("5 bis", "5bis"), ("12 / 1", "12/1"), ("4.", "4")] {
+        plain_number(std.bytes.of_str(x.0), mut a)
+        plain_number(std.bytes.of_str(x.1), mut b)
+        assert std.bytes.eq(a, b)
+    }
+    for x in [("12/1", "121"), ("12-14", "1214"), ("12", "12a")] {
+        plain_number(std.bytes.of_str(x.0), mut a)
+        plain_number(std.bytes.of_str(x.1), mut b)
+        assert !std.bytes.eq(a, b)
+    }
+    for x in [("1016 DV", "1016dv", "nl"), ("LT-90445", "90445", "lt"), ("38-400", "38400", "pl")] {
+        plain_code(std.bytes.of_str(x.0), std.bytes.of_str(x.2), mut a)
+        plain_code(std.bytes.of_str(x.1), std.bytes.of_str(x.2), mut b)
+        assert std.bytes.eq(a, b)
+    }
+}
+
+/// Builds the fixture with a register of Germany and looks at every house of the index.
+test "a register adds what the map lacks, corrects postcodes and repeats nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let lines = "50.7785\t8.7748\t6\tKönigsberger Straße\t35043\tMarburg an der Lahn\t\n"
+        lines.push("50.7785\t8.7749\t6A\tKÖNIGSBERGER STR\t35043\tMarburg an der Lahn\t\n")
+        lines.push("50.7785\t8.7752\t8\tKönigsberger Straße\t35043\tMarburg an der Lahn\t\n")
+        lines.push("50.7786\t8.7752\t8\tKönigsberger Straße\t35043\tMarburg an der Lahn\t\n")
+        lines.push("50.7701\t8.5801\t6\tKönigsberger Straße\t35076\tGladenbach\t\n")
+        lines.push("50.7790\t8.7760\t4\tWeg ohne Karte\t35043\tMarburg an der Lahn\t\n")
+        // The same number a few steps on, but in the next town.
+        lines.push("50.7786\t8.7758\t12-14\tKönigsberger Straße\t35041\tCölbe\t\n")
+        lines.push("50.7785\t8.7760\t12-14\tKönigsberger Straße\t35043\tMarburg an der Lahn\t\n")
+        lines.push("40.0\t1.0\t1\tWeit weg\t99999\tNirgends\t\n")
+        std.sys.Fs.make_dir_all("addresses")?
+        std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t9\n"))?
+        let next_town = capillary.fixture.area("Cölbe", "", "Marburg-Biedenkopf", "35041").replace("@", "Lahnweg")
+        let map = capillary.fixture.dump()
+        map.push(capillary.fixture.place(40, "building", "yes", "house", "0.0", "\"housenumber\":\"1\",$next_town", "8.7790", "50.7810"))
+        let dump = std.bytes.of_str(map)
+        let before = capillary.build.build_from_text(dump, "before.geo")?
+        let report = capillary.build.build_with_addresses(dump, "test.geo", "addresses")?
+        assert report.houses == before.houses + 3
+        let d = std.sys.Fs.read("test.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let seen: Vec<str> = []
+        for h in 0..db.l.houses.to_u32() {
+            let doc = db.doc(db.doc_of_house(h))
+            seen.push("${std.text.from_utf8_lossy(capillary.reply.display_name(db, doc.names, 0))} ${std.text.from_utf8_lossy(db.string(db.house(h).number))}, ${std.text.from_utf8_lossy(db.text(db.area_postcode(doc.area)))} ${std.text.from_utf8_lossy(db.text(db.area_part(doc.area, capillary.dump.CITY, 0)))}, ${std.text.from_utf8_lossy(db.text(db.area_part(doc.area, capillary.dump.DISTRICT, 0)))}")
+        }
+        for x in [
+            "Königsberger Straße 6, 35043 Marburg, Cappel", "Königsberger Straße 6 a, 35043 Marburg, Cappel", "Königsberger Straße 8, 35043 Marburg, Cappel",
+            "Königsberger Straße 6, 35076 Gladenbach, ", "Königsberger Straße 12-14, 35043 Marburg, Cappel",
+            "Königsberger Straße 12-14, 35041 Cölbe, ", "Weg ohne Karte 4, 35043 Marburg, Cappel",
+        ] {
+            let n: u64 = 0
+            for s in seen { if s == x { n += 1 } }
+            assert n == 1
+        }
+        // Without its last line, or with a line of other columns, a file is refused.
+        for bad in [lines.clone(), "${lines}end\t6\n", "50.1\t8.1\t6\tWeg\nend\t1\n", "${lines}end\t9\n${lines}"] {
+            std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str(bad))?
+            let refused: Option<capillary.build.Report> = try capillary.build.build_with_addresses(dump, "bad.geo", "addresses")
+            assert refused is .None && !std.sys.Fs.exists("bad.geo")?
+        }
+    }
+}

@@ -2,13 +2,13 @@ namespace capillary.search
 
 /// Builds the small index and answers `query` as "kind name number, town" per result.
 priv fn ask(query: str, options: str) -> str needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.index.BadIndex, capillary.params.BadRequest }
+    fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.registers.BadRegister, capillary.index.BadIndex, capillary.params.BadRequest }
 {
     ask_in(capillary.fixture.dump(), query, options)?
 }
 
 priv fn ask_in(dump: str, query: str, options: str) -> str needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.index.BadIndex, capillary.params.BadRequest }
+    fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.registers.BadRegister, capillary.index.BadIndex, capillary.params.BadRequest }
 {
     let path = "test.geo"
     let _ = capillary.build.build_from_text(std.bytes.of_str(dump), path)?

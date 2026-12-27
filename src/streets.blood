@@ -73,9 +73,9 @@ priv fn key_of(mut keys: Keys, strings: capillary.intern.Interner, id: u32) -> u
 /// In Romania the street is "Strada Primăverii", but its houses often say only "Primăverii". Words for special
 /// streets, such as "Travessa", are not here: they tell two streets apart.
 priv fn is_street_word(t: [u8]) -> bool {
-    let words: [view str; 22] = [
+    let words: [view str; 23] = [
         "strasse", "strada", "ulica", "ul", "улица", "ул", "rua", "r", "ru", "calle", "c", "carrer", "via", "utca", "u",
-        "iela", "gatve", "g", "οδος", "вулиця", "вул", "rruga",
+        "iela", "gatve", "g", "οδος", "вулиця", "вул", "rruga", "tanav",
     ]
     for w in words { if std.bytes.eq(t, w) { return true } }
     false

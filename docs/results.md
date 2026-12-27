@@ -52,6 +52,23 @@ single addresses.
 
 Weak: streets that are only numbers (Costa Rica, Japan), Arabic without its small marks.
 
+## With the addresses of official registers
+
+The index of Europe with and without them (`fetch-addresses.sh`, Overture 2026-12-16.0 and Bavaria from basemap.de).
+
+| | Only the map | With registers |
+|---|---|---|
+| Houses | 100 million | 162 million |
+| Index | 13.0 GB | 15.4 GB |
+| Build from a stored dump | 5 min, 5 GB of memory | 5 min, 7 GB of memory |
+| Register addresses found, of 6,883 | 4,995 | 6,078 |
+| Addresses of the map found, of 5,001 | 4,973 | 4,960 |
+| One search at a time, p50 / p95 ms | 0.37 / 2.9 | 0.39 / 3.0 |
+
+The register addresses are now from the same source as the index: that shows how well they are joined, not how complete they are. Of the map's
+own addresses 13 fewer are found, because the test asks with the postcode of the map where the register has another one. In all six cases we looked up, the
+register is the official source for it.
+
 ## Speed and size
 
 1,000 different requests from all of Europe, only one of the two servers running, on a server with 12 threads that also did other work.
@@ -81,5 +98,5 @@ The index is the same byte by byte with two processor cores and with all.
 
 ## Checks
 
-85 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
+90 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
 everything, thousands of random searches without a difference; 1.7 million requests in 5 minutes with a limit of 2 GB, none wrong.
