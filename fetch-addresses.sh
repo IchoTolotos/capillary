@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 release=$1; countries=${2:-$(cat countries.txt)}
-[[ $countries != all ]] || countries=ar,at,au,be,bg,br,ca,ch,cl,cn,co,cz,de,dk,ee,es,fi,fo,fr,gl,gr,hr,il,is,it,jp,li,lt,lu,lv,mx,nl,no,nz,pe,pl,pt,rs,se,sg,si,sk,tw,ua,us,uy
+[[ $countries != all ]] || countries=ar,at,au,be,bg,br,ca,ch,cl,cn,co,cz,de,dk,ee,es,fi,fo,fr,gl,gr,hr,il,is,it,jp,li,lt,lu,lv,mx,nl,no,nz,pe,pl,pt,rs,se,sg,si,sk,tw,us,uy
 data=$(realpath "${CAPILLARY_DATA:-../capillary-data}"); out=$data/addresses; mkdir -p "$out"
 work=$(mktemp -d "$out/new.XXXXXX"); trap 'rm -rf "${work:?}"' EXIT
 overture=s3://overturemaps-us-west-2/release/$release

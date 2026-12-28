@@ -102,7 +102,7 @@ the source. Builds use the Photon dumps that [GraphHopper](https://download1.gra
 ### Addresses of official registers
 
 OpenStreetMap lacks many house numbers, above all in Brazil, the USA, Japan, Mexico, Colombia, Spain, Italy, France, Portugal, Canada and Greece.
-`./fetch-addresses.sh <release> all` gets those of official registers in 48 countries and territories (without `all`: those of `countries.txt` that have
+`./fetch-addresses.sh <release> all` gets those of official registers in 47 countries and territories (without `all`: those of `countries.txt` that have
 one), and the next build adds them: 239 million houses to the 273 million of the map. A build without them has only the map.
 
 Most come from [Overture Maps](https://docs.overturemaps.org/guides/addresses/). What it lacks comes from elsewhere:
@@ -121,7 +121,6 @@ Most come from [Overture Maps](https://docs.overturemaps.org/guides/addresses/).
 | Borås, Gävle, Göteborg, Malmö | the cities | CC0 |
 | Helsingborg | Helsingborgs stad | CC BY 4.0 |
 | Beer Sheva | [Be'er Sheva Municipality](https://data.gov.il/dataset/addresses-br7) | [terms of data.gov.il](https://data.gov.il/he/terms-of-use): free, with the source named |
-| Lviv | [Lviv City Council](https://map.city-adm.lviv.ua/opendata_page/8950274395397807) | open data under Ukrainian law, with the source named |
 
 All from Greece downwards come through [OpenAddresses](https://openaddresses.io), which asks for a free account: `OPENADDRESSES_TOKEN_FILE` names a file
 with its [token](https://batch.openaddresses.io/profile). `tools/openaddresses.tsv` lists them; only sources with a clear licence belong there.
