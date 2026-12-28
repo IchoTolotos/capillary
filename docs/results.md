@@ -93,7 +93,38 @@ grid of the test (geohash; about 2,500, 20 and 0.6 km wide), with twice the stan
 
 | | Any answer | 2,500 km | 20 km | 0.6 km |
 |---|---|---|---|---|
-| Capillary, `/api` | 100.0 | 99.7 ± 0.3 | 96.5 ± 1.2 | 80.8 ± 3.2 |
+| Capillary, `/geocode` | 100.0 | 99.7 ± 0.3 | 96.6 ± 1.2 | 80.5 ± 3.2 |
+| Capillary, `/api` | 100.0 | 99.7 ± 0.3 | 96.5 ± 1.2 | 80.7 ± 3.2 |
+| [OpenGeocode](https://github.com/open-geocode-rs/open-geocode), by its own account | 100.0 | 99.4 ± 0.5 | 95.3 ± 2.2 | 79.6 ± 2.9 |
+
+## The test addresses of OpenGeocode
+
+It publishes 4,000 addresses each from official registers, half of them written in full, half abbreviated and without postcode, and its own results for 19 of them.
+One half was used to find missing abbreviations; these are the results for the other half, 2,000 each. Percent of first answers in the right cell of 0.6 km:
+
+| | Capillary | OpenGeocode, all 4,000 |
+|---|---|---|
+| Norway | 100.0 | 99.8 |
+| Netherlands | 99.9 | 99.2 |
+| Denmark | 99.9 | 99.8 |
+| France | 99.7 | 97.5 |
+| Latvia | 99.7 | 98.7 |
+| Belgium | 99.5 | 98.9 |
+| Czechia | 99.1 | 96.9 |
+| Slovenia | 99.0 | 98.2 |
+| Switzerland | 98.8 | 98.3 |
+| Luxembourg | 98.5 | 98.1 |
+| Australia | 97.9 | 98.0 |
+| New Zealand | 97.6 | 94.5 |
+| Austria | 96.5 | 96.1 |
+| Estonia | 96.4 | 97.8 |
+| Finland | 92.5 | 93.9 |
+| USA | 90.6 | 90.8 |
+| Canada | 87.9 | 95.0 |
+| Brazil | 82.5 | 73.1 |
+| South Korea | 43.6 | 94.1 |
+
+Capillary has no register of South Korea. In Canada, Finland and Estonia it lacks houses that the test asks for.
 
 ## Confidence
 
@@ -185,5 +216,5 @@ The index is the same byte by byte with two processor cores and with all.
 
 ## Checks
 
-109 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
+110 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
 everything, thousands of random searches without a difference; 80,000 random and damaged requests, none breaking a connection; 1.7 million requests in 5 minutes with a limit of 2 GB, none wrong.
