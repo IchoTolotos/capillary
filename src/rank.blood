@@ -79,6 +79,9 @@ pub const NO_HOUSE_PENALTY: u64 = 150
 pub const TYPO_PENALTY: u64 = 150
 /// On top of that if the word as typed exists: "Ruhr" is hardly a typo for "Rohr".
 pub const KNOWN_WORD_PENALTY: u64 = 250
+/// Not in the points, but in what an answer has lost: the town as typed exists, the answer is in one that is spelled nearly like it, and no
+/// other town or postcode fits.
+pub const OTHER_TOWN_LOSS: i64 = 1500
 /// The town stands between two words of the name: "Via Udine 12, Bicinicco" is not "Via Bicinicco 12, Udine".
 pub const GAP_PENALTY: u64 = 100
 /// The words of a street were typed in another order or with a comma between them: "High Street, Oxford" is not the High Oxford Street

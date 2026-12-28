@@ -10,9 +10,15 @@ priv fn ask(query: str, options: str) -> str needs { capillary.paging.Ahead, std
 priv fn ask_in(dump: str, query: str, options: str) -> str needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.registers.BadRegister, capillary.index.BadIndex, capillary.params.BadRequest }
 {
-    let path = "test.geo"
-    let _ = capillary.build.build_from_text(std.bytes.of_str(dump), path)?
-    let d = std.sys.Fs.read(path)?
+    let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
+    ask_index(query, options)?
+}
+
+/// Asks the index that the test has built.
+priv fn ask_index(query: str, options: str) -> str needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, capillary.index.BadIndex, capillary.params.BadRequest }
+{
+    let d = std.sys.Fs.read("test.geo")?
     let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
     let p = capillary.params.read(std.bytes.of_str("q=$query$options"), capillary.params.Ask.Typing)?
     let s = Searcher.new()
@@ -991,5 +997,48 @@ test "the next branch of a chain comes before a famous one far away" {
         let s = Searcher.new()
         search(db, b"Kaufmarkt", Request { limit: 1, near: .Some(Point { lat: 508_000_000, lon: 87_600_000 }) }, mut s)
         assert s.hits[0].place.lat == 508_100_000
+    }
+}
+
+test "the register's name of a town finds its houses, and none of the next town" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let dump = capillary.fixture.dump()
+        let street = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("\"street\":\"@\",", "")
+        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"121 Street NW\"},$street", "8.79", "50.79"))
+        // Three of the 60 addresses here have a town that the map does not know, and one has a wrong one.
+        let lines = ""
+        for i in 0..60 { lines.push("50.7785\t8.77${10 + i}\t${100 + i}\tKönigsberger Straße\t35043\t${if i < 56 { "Marburg" } else if i < 59 { "Poststadt" } else { "Irrtum" }}\t\n") }
+        lines.push("50.7900\t8.7900\t7\t121 Street Northwest\t35043\tMarburg\t\n")
+        std.sys.Fs.make_dir_all("addresses")?
+        std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t61\n"))?
+        std.sys.Fs.write("addresses/counts", std.bytes.of_str("de\t61\n"))?
+        let _ = capillary.build.build_with_addresses(std.bytes.of_str(dump), "test.geo", "addresses")?
+        let only = "&layer=house&match=name&limit=1"
+        assert ask_index("K%C3%B6nigsberger+Stra%C3%9Fe+102+Poststadt", only)? == "Königsberger Straße 102, Marburg"
+        assert ask_index("K%C3%B6nigsberger+Stra%C3%9Fe+102+Marburg", only)? == "Königsberger Straße 102, Marburg"
+        assert ask_index("K%C3%B6nigsberger+Stra%C3%9Fe+102+Irrtum", only)? == ""
+        // The register writes "Northwest" and the map "NW". It is one street.
+        assert ask_index("121+Street+NW+7", only)? == "121 Street NW 7, Marburg"
+        assert ask_index("121+Street", "&layer=street")? == "121 Street NW, Marburg"
+    }
+}
+
+test "a town that is spelled nearly like the one that was typed is less sure" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let dump = capillary.fixture.dump()
+        dump.push(capillary.fixture.place(90, "place", "town", "city", "0.4", "\"name\":{\"name\":\"Warburg\"},\"country_code\":\"de\"", "9.15", "51.49"))
+        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
+        let d = std.sys.Fs.read("test.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let sure: Vec<u64> = []
+        // "Marburk" exists nowhere, "Warburg" does.
+        for town in ["Marburg", "Marburk", "Warburg"] {
+            let p = capillary.params.read(std.bytes.of_str("q=K%C3%B6nigsberger+Stra%C3%9Fe+6,+$town&layer=house"), capillary.params.Ask.Address)?
+            let s = Searcher.new()
+            search(db, p.query, p.request, mut s)
+            assert s.hits.len() > 0
+            sure.push(capillary.trust.percent(s.hits[0]))
+        }
+        assert sure[0] >= sure[1] && sure[1] > sure[2] && sure[2] < 70
     }
 }

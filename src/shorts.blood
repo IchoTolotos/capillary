@@ -11,7 +11,7 @@ pub struct Shorts {
 }
 
 pub fn Shorts.new() -> Shorts {
-    let list: [(view str, view str); 238] = [
+    let list: [(view str, view str); 247] = [
         ("av", "avenue"), ("av", "avenida"), ("av", "avinguda"), ("ave", "avenue"), ("avda", "avenida"),
         ("bd", "boulevard"), ("blvd", "boulevard"), ("boul", "boulevard"), ("bd", "bulevardul"), ("bul", "bulevar"),
         ("rd", "road"), ("ln", "lane"), ("sq", "square"), ("dr", "drive"), ("dr", "doktor"), ("dr", "doutor"), ("dr", "docteur"),
@@ -36,6 +36,7 @@ pub fn Shorts.new() -> Shorts {
         ("c", "cesta"), ("sp", "spodnji"), ("sp", "spodnja"), ("zg", "zgornji"), ("zg", "zgornja"), ("vel", "velika"),
         ("marsz", "marszałka"), ("kard", "kardynała"), ("ks", "księdza"), ("ks", "księcia"), ("mjr", "majora"), ("gen", "generała"), ("dr", "doktora"), ("św", "świętego"), ("św", "świętej"), ("płk", "pułkownika"), ("kpt", "kapitana"), ("bp", "biskupa"),
         ("crs", "cours"), ("imp", "impasse"), ("all", "allée"), ("mal", "maréchal"), ("pdt", "président"), ("cdt", "commandant"), ("col", "colonel"), ("lt", "lieutenant"), ("fg", "faubourg"), ("s", "san"), ("p", "piazza"), ("lgo", "largo"),
+        ("crt", "court"), ("ht", "heights"), ("rge", "range"), ("twp", "township"), ("conc", "concession"), ("gt", "gate"), ("grv", "grove"), ("lndg", "landing"), ("pvt", "private"),
         ("i", "primo"), ("ii", "secondo"), ("iv", "quattro"), ("xx", "venti"), ("xxv", "venticinque"), ("josef", "joseph"),
     ]
     let tokens = capillary.text.Tokens.new()
@@ -43,8 +44,8 @@ pub fn Shorts.new() -> Shorts {
     for p in list { pairs.push((simple(p.0, mut tokens), simple(p.1, mut tokens))) }
     // "Str. Mihai Eminescu" outside Germany. For "Damstr. 5" see `straat` in the search.
     for long in ["strada", "straat", "street"] { pairs.push(("strasse", simple(long, mut tokens))) }
-    let kinds: [view str; 174] = [
-        "street", "st", "road", "rd", "avenue", "ave", "av", "lane", "ln", "drive", "dr", "court", "ct", "place", "pl", "way", "boulevard", "blvd", "circle", "cir",
+    let kinds: [view str; 175] = [
+        "street", "st", "road", "rd", "avenue", "ave", "av", "lane", "ln", "drive", "dr", "court", "ct", "crt", "place", "pl", "way", "boulevard", "blvd", "circle", "cir",
         "terrace", "ter", "square", "sq", "highway", "hwy", "route", "rte", "parkway", "pkwy", "expressway", "expy", "expwy", "freeway", "fwy", "estate", "estates", "est", "ests", "trail", "trl", "plaza", "plz", "crescent", "cres", "close", "walk", "row",
         "loop", "north", "south", "east", "west", "n", "s", "e", "w", "ne", "nw", "se", "sw", "northeast", "northwest", "southeast", "southwest",
         "straße", "weg", "platz", "allee", "gasse", "ring", "straat", "laan", "plein",

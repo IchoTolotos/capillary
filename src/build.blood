@@ -878,14 +878,17 @@ priv fn add_name(mut list: std.bytes.Bytes, tag: u32, id: u32) {
     list.push_u32_le(id)
 }
 
-/// "Hauptstr." and "Hauptstraße" read the same.
+/// "Hauptstr." and "Hauptstraße" read the same, and so do "121 Street NW" and "121 Street Northwest".
 priv fn reads_same(strings: capillary.intern.Interner, a: u32, b: u32, mut tokens: capillary.text.Tokens) -> bool {
     tokens.clear()
     capillary.text.tokenize(strings.at(a), mut tokens)
     let n = tokens.len()
     capillary.text.tokenize(strings.at(b), mut tokens)
     if tokens.len() != n * 2 { return false }
-    for i in 0..n { if !std.bytes.eq(tokens.token(i), tokens.token(n + i)) { return false } }
+    for i in 0..n {
+        let (one, other) = (tokens.token(i), tokens.token(n + i))
+        if !(if i > 1 && i + 1 == n { std.bytes.eq(capillary.streets.side(one), capillary.streets.side(other)) } else { std.bytes.eq(one, other) }) { return false }
+    }
     true
 }
 
@@ -998,9 +1001,11 @@ priv fn terms_of_area(
     for pass in 0..3 {
         let from = out.len()
         tokens.clear()
+        let of_register = false
         for k in 0..src.len() / 4 {
             let id = std.bytes.load_u32_le(src, k * 4)
-            let list = if k == capillary.dump.AREA_POSTCODE { 0 }
+            if k >= capillary.dump.AREA_OTHER && id == 0 { of_register = true }
+            let list = if k == capillary.dump.AREA_POSTCODE { 0 } else if of_register { 1 }
                 else if k >= capillary.dump.AREA_NAMES && k < capillary.dump.AREA_NAMES + capillary.dump.COUNTY * capillary.dump.LANGS { 1 } else { 2 }
             if id == 0 || list != pass { continue }
             capillary.text.tokenize(rows.strings.at(id), mut tokens)

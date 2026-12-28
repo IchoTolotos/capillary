@@ -21,7 +21,7 @@ pub const STATE: u64 = 4
 pub const PARTS: u64 = 5
 
 /// An area is a list of string numbers: country code, postcode, `PARTS` x `LANGS` names, then
-/// other place names that only help to find something.
+/// other place names that only help to find something. After a 0 among these come towns that only a register has.
 pub const AREA_CC: u64 = 0
 pub const AREA_POSTCODE: u64 = 1
 pub const AREA_NAMES: u64 = 2

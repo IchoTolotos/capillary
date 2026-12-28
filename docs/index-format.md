@@ -127,6 +127,10 @@ When a country is complete and there is a file with the addresses of its registe
    number 17. A street of which no house has its postcode gets that of its nearest house.
 4. All others are **added**. Their town, district and state come from the map: from their street, or, if it has not got their postcode, from the nearest
    place that has, up to 2.5 km away. So no town is there twice in two spellings.
+5. Often the register has another name for the town: in Finland the map puts a house into its village, and the register into the town that its post goes to.
+   If at least one in 50 addresses of an area has such a name, it helps to find everything in that area, but no answer shows it.
+
+"121 Street NW" and "121 Street Northwest" are one street.
 
 Some names are on tens of thousands of houses all over a country ("Rua B" in Brazil). So places are sorted by latitude, those with a postcode also by
 postcode, and `nearest` goes outwards from the same latitude until nothing nearer can come.

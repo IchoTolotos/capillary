@@ -2,7 +2,8 @@
 /// knows their postcodes better.
 ///
 /// The addresses of a register join streets like the houses of the map do. Those the map has as well are left out. The others
-/// get the town, district and state of their street from the map, so that no place is there twice in two spellings.
+/// get the town, district and state of their street from the map, so that no place is there twice in two spellings. The register's
+/// own name of the town only helps to find them.
 namespace capillary.registers
 
 /// The file of a register is cut off or has other columns.
@@ -22,6 +23,9 @@ priv const CODE_METRES: f64 = 2500.0
 /// Grid to look for the nearest place of the map: 0.01 degrees, and so many cells in every direction.
 priv const GRID: i64 = 100_000
 priv const FAR: i64 = 6
+/// So many towns of the register at most help to find an area, each of them for at least one in so many of its addresses.
+priv const TOWNS: u64 = 4
+priv const RARE_TOWN: u64 = 50
 
 priv const NONE: u32 = capillary.streets.NONE
 
@@ -308,13 +312,18 @@ pub fn settle(mut rows: capillary.dump.Rows, mut joined: capillary.streets.Joine
     let by_code = sort_by_code(rows, keys, known)
     let found = std.tasks.par_map_dynamic(bundles(members, pieces), 1) { bundle =>
         let out = Fates { words: [] }
+        let met: Vec<u64> = []
         let own: Vec<Fate> = []
         for s in bundle {
             own.clear()
-            settle_street(rows, keys, known, members.items.view_of()[s.from..s.to], pieces.items.view_of()[s.first..s.last], s.street >= base, mut own)
-            for f in own { out.push(if f.what == LOST || f.code != 0 { place_by_code(rows, keys, grid, by_code, f) } else { f }) }
+            settle_street(rows, keys, known, members.items.view_of()[s.from..s.to], pieces.items.view_of()[s.first..s.last], s.street >= base, mut own, mut met)
+            for f in own {
+                let settled = if f.what == LOST || f.code != 0 { place_by_code(rows, keys, grid, by_code, f) } else { f }
+                if settled.what == ADDED && settled.code == 0 { met.push(meeting(settled.area, rows.houses[settled.house.to_u64()].area)) }
+                out.push(settled)
+            }
         }
-        out
+        (out, in_numbers(mut met))
     }
     let _ = move members
     let _ = move pieces
@@ -323,8 +332,13 @@ pub fn settle(mut rows: capillary.dump.Rows, mut joined: capillary.streets.Joine
 
     let places = Places { pairs: capillary.intern.Interner.new(1 << 12), areas: [0] }
     let keep: Vec<bool> = Vec.filled(rows.houses.len(), true)
-    for list in move found {
+    let meetings: Vec<(u64, u64)> = []
+    let late: Vec<u64> = []
+    for (list, met) in move found {
+        meetings.append_move(move met)
         let at: u64 = 0
+        // The area that a house of the map has just been corrected to. The address that did it comes right after.
+        let corrected = NONE
         while at < list.words.len() {
             let f = list.next(mut at)
             let h = f.house.to_u64()
@@ -334,10 +348,13 @@ pub fn settle(mut rows: capillary.dump.Rows, mut joined: capillary.streets.Joine
             } else if f.what == KNOWN {
                 tally.known += 1
                 keep[h] = false
+                if corrected != NONE { late.push(meeting(corrected, rows.houses[h].area)) }
+                corrected = NONE
             } else if f.what == CORRECTS {
                 // Here the house is the one of the map.
                 tally.corrected += 1
-                rows.houses[h].area = places.with_code(mut rows, f.area, if f.code == 0 { 0 } else { keys.written[f.code.to_u64()] })
+                corrected = places.with_code(mut rows, f.area, if f.code == 0 { 0 } else { keys.written[f.code.to_u64()] })
+                rows.houses[h].area = corrected
             } else if f.what == PIECE_CORRECTS {
                 rows.pieces[h].area = places.with_code(mut rows, f.area, if f.code == 0 { 0 } else { keys.written[f.code.to_u64()] })
             } else if f.what == NOWHERE {
@@ -345,14 +362,89 @@ pub fn settle(mut rows: capillary.dump.Rows, mut joined: capillary.streets.Joine
                 keep[h] = false
             } else {
                 tally.added += 1
-                rows.houses[h].area = places.with_code(mut rows, f.area, if f.code == 0 { 0 } else { keys.written[f.code.to_u64()] })
+                let area = places.with_code(mut rows, f.area, if f.code == 0 { 0 } else { keys.written[f.code.to_u64()] })
+                if f.code != 0 { late.push(meeting(area, rows.houses[h].area)) }
+                rows.houses[h].area = area
                 if f.street != 0 { rows.houses[h].street = f.street }
             }
         }
     }
     drop_houses(mut rows, mut joined, keep)
-    drop_areas(mut rows)
+    meetings.append_move(in_numbers(mut late))
+    let towns = other_towns(rows, mut meetings)
+    drop_areas(mut rows, towns)
     tally
+}
+
+/// An address of the register has this area on the map and that one in the register.
+priv fn meeting(here: u32, there: u32) -> u64 { (here.to_u64() << 32) | there.to_u64() }
+
+/// Every item once, sorted, and how often it was there.
+priv fn in_numbers(mut list: Vec<u64>) -> Vec<(u64, u64)> {
+    list.sort_u64()
+    let out: Vec<(u64, u64)> = []
+    for x in list {
+        let last = out.len()
+        if last > 0 && out[last - 1].0 == x { out[last - 1].1 += 1 } else { out.push((x, 1)) }
+    }
+    out
+}
+
+/// Towns and districts that the register has for an area and the map has not, as `area << 32 | name`, sorted. In Finland the map puts a
+/// house into its village, and the register into the town that its post goes to.
+priv fn other_towns(rows: capillary.dump.Rows, mut meetings: Vec<(u64, u64)>) -> Vec<u64> {
+    meetings.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) }
+    let out: Vec<u64> = []
+    let known = capillary.text.Tokens.new()
+    let name = capillary.text.Tokens.new()
+    let from: u64 = 0
+    while from < meetings.len() {
+        let area = meetings[from].0 >> 32
+        let to = from
+        let all: u64 = 0
+        // How often and the name.
+        let names: Vec<(u64, u32)> = []
+        while to < meetings.len() && meetings[to].0 >> 32 == area {
+            all += meetings[to].1
+            for part in [capillary.dump.CITY, capillary.dump.DISTRICT] {
+                let id = std.bytes.load_u32_le(rows.areas.at((meetings[to].0 & 0xffff_ffff).to_u32()), (capillary.dump.AREA_NAMES + part * capillary.dump.LANGS) * 4)
+                if id == 0 { continue }
+                let there = false
+                for i in 0..names.len() {
+                    if names[i].1 != id { continue }
+                    names[i].0 += meetings[to].1
+                    there = true
+                }
+                if !there { names.push((meetings[to].1, id)) }
+            }
+            to += 1
+        }
+        from = to
+        names.sort_unstable_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+        known.clear()
+        let src = rows.areas.at(area.to_u32())
+        for k in 0..src.len() / 4 { if k != capillary.dump.AREA_POSTCODE { capillary.text.tokenize(rows.strings.at(std.bytes.load_u32_le(src, k * 4)), mut known) } }
+        let added: u64 = 0
+        for n in names {
+            if added == TOWNS || n.0 * RARE_TOWN < all { break }
+            name.clear()
+            capillary.text.tokenize(rows.strings.at(n.1), mut name)
+            if has_all(known, name) { continue }
+            capillary.text.tokenize(rows.strings.at(n.1), mut known)
+            out.push((area << 32) | n.1.to_u64())
+            added += 1
+        }
+    }
+    out
+}
+
+priv fn has_all(known: capillary.text.Tokens, name: capillary.text.Tokens) -> bool {
+    for i in 0..name.len() {
+        let found = false
+        for k in 0..known.len() { if std.bytes.eq(known.token(k), name.token(i)) { found = true } }
+        if !found { return false }
+    }
+    true
 }
 
 /// One street: `members.items[from..to]` and `pieces.items[first..last]`.
@@ -381,7 +473,7 @@ priv fn bundles(members: capillary.streets.Groups, pieces: capillary.streets.Gro
 }
 
 /// `alone`: the houses are on no street of the map and share only its name, so they may be far apart.
-priv fn settle_street(rows: capillary.dump.Rows, keys: Keys, known: u64, members: [u32], pieces: [u32], alone: bool, mut out: Vec<Fate>) {
+priv fn settle_street(rows: capillary.dump.Rows, keys: Keys, known: u64, members: [u32], pieces: [u32], alone: bool, mut out: Vec<Fate>, mut met: Vec<u64>) {
     // Houses of the map come first.
     let of_map: u64 = 0
     while of_map < members.len() && members[of_map].to_u64() < known { of_map += 1 }
@@ -412,16 +504,21 @@ priv fn settle_street(rows: capillary.dump.Rows, keys: Keys, known: u64, members
         let first = lower(numbers, own[from] >> 32)
         let last = first
         while last < numbers.len() && numbers[last] >> 32 == own[from] >> 32 { last += 1 }
-        settle_number(rows, keys, spots, codes, own.view_of()[from..to], numbers.view_of()[first..last], alone, mut out)
+        settle_number(rows, keys, spots, codes, own.view_of()[from..to], numbers.view_of()[first..last], alone, mut out, mut met)
         from = to
     }
 
     // A street of which no house has its postcode has the wrong one.
     if pieces.len() == 0 { return }
-    let given: Vec<Spot> = [Spot { lat: rows.houses[o & 0xffff_ffff].lat, lon: rows.houses[o & 0xffff_ffff].lon, area: rows.houses[o & 0xffff_ffff].area, street: 0 } for o in own]
+    // Addresses without a postcode say nothing about it.
+    let given: Vec<Spot> = []
+    for o in own {
+        let h = rows.houses[o & 0xffff_ffff]
+        if keys.code[h.area.to_u64()] != 0 { given.push(Spot { lat: h.lat, lon: h.lon, area: h.area, street: 0 }) }
+    }
+    if given.is_empty() { return }
     given.sort_unstable_by { (a: Spot, b: Spot) -> Ordering => if a.lat != b.lat { a.lat.cmp(b.lat) } else if a.lon != b.lon { a.lon.cmp(b.lon) } else { a.area.cmp(b.area) } }
     let theirs = codes_of(keys, given)
-    if holds(theirs, 0) { return }
     for x in pieces {
         let p = rows.pieces[x.to_u64()]
         if holds(theirs, keys.code[p.area.to_u64()]) { continue }
@@ -446,7 +543,7 @@ priv fn holds(codes: Vec<u64>, code: u32) -> bool {
 
 /// All addresses with one number on one street. `own` are those of the register, `theirs` the houses of the map: the number in
 /// the upper half, the house in the lower.
-priv fn settle_number(rows: capillary.dump.Rows, keys: Keys, spots: Vec<Spot>, codes: Vec<u64>, own: [u64], theirs: [u64], alone: bool, mut out: Vec<Fate>) {
+priv fn settle_number(rows: capillary.dump.Rows, keys: Keys, spots: Vec<Spot>, codes: Vec<u64>, own: [u64], theirs: [u64], alone: bool, mut out: Vec<Fate>, mut met: Vec<u64>) {
     let twice = find_twice(rows, own)
     // Houses of the map that have found their address in the register.
     let claimed: Vec<bool> = Vec.filled(theirs.len(), false)
@@ -469,6 +566,7 @@ priv fn settle_number(rows: capillary.dump.Rows, keys: Keys, spots: Vec<Spot>, c
             let same_area = place is .Some(p) && p.0.area == other.area && p.1 == 0
             if metres > SAME_HOUSE_METRES && (!same_area || (alone && metres > SAME_PLACE_METRES)) { continue }
             claimed[k] = true
+            if !known { met.push(meeting(other.area, h.area)) }
             known = true
         }
         if known { out.push(Fate { house: id, what: KNOWN }) } else { left.push((id, place)) }
@@ -711,19 +809,33 @@ priv fn drop_houses(mut rows: capillary.dump.Rows, mut joined: capillary.streets
     rows.counts.houses = n
 }
 
-/// The areas as the register writes them are not needed any more, and nobody should find their words.
-priv fn drop_areas(mut rows: capillary.dump.Rows) {
+/// The areas as the register writes them are not needed any more, and nobody should find their words. Those of the map get `towns`.
+priv fn drop_areas(mut rows: capillary.dump.Rows, towns: Vec<u64>) {
     let areas = capillary.intern.Interner.new(1 << 16)
     let next: Vec<u32> = Vec.filled(rows.areas.len(), NONE)
-    for i in 0..rows.named.len() { rows.named[i].area = new_area(rows.areas, mut areas, mut next, rows.named[i].area) }
-    for i in 0..rows.pieces.len() { rows.pieces[i].area = new_area(rows.areas, mut areas, mut next, rows.pieces[i].area) }
-    for i in 0..rows.houses.len() { rows.houses[i].area = new_area(rows.areas, mut areas, mut next, rows.houses[i].area) }
+    for i in 0..rows.named.len() { rows.named[i].area = new_area(rows.areas, towns, mut areas, mut next, rows.named[i].area) }
+    for i in 0..rows.pieces.len() { rows.pieces[i].area = new_area(rows.areas, towns, mut areas, mut next, rows.pieces[i].area) }
+    for i in 0..rows.houses.len() { rows.houses[i].area = new_area(rows.areas, towns, mut areas, mut next, rows.houses[i].area) }
     rows.areas = move areas
 }
 
-priv fn new_area(old: capillary.intern.Interner, mut areas: capillary.intern.Interner, mut next: Vec<u32>, area: u32) -> u32 {
+priv fn new_area(old: capillary.intern.Interner, towns: Vec<u64>, mut areas: capillary.intern.Interner, mut next: Vec<u32>, area: u32) -> u32 {
     let i = area.to_u64()
-    if next[i] == NONE { next[i] = areas.add(old.at(area)) }
+    if next[i] == NONE {
+        let at = lower(towns, i)
+        if at == towns.len() || towns[at] >> 32 != i {
+            next[i] = areas.add(old.at(area))
+        } else {
+            let more = std.bytes.Bytes.new()
+            more.push_bytes(old.at(area))
+            more.push_u32_le(0)
+            while at < towns.len() && towns[at] >> 32 == i {
+                more.push_u32_le((towns[at] & 0xffff_ffff).to_u32())
+                at += 1
+            }
+            next[i] = areas.add(more)
+        }
+    }
     next[i]
 }
 

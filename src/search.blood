@@ -190,6 +190,8 @@ pub struct Searcher {
     priv area_fits: u32,
     /// The words of these that are exactly the town, district or postcode.
     priv area_near: u32,
+    /// Those that fit it only as a typo.
+    priv area_typos: u32,
     priv penalty: i64,
     /// For a name spelled exactly as typed.
     priv spelling: u64,
@@ -301,7 +303,7 @@ pub fn Searcher.tidy(mut s: Searcher) {
 pub fn Searcher.new() -> Searcher {
     Searcher {
         tokens: capillary.text.Tokens.new(), words: [], shorts: capillary.shorts.Shorts.new(), forms: [], also: [], numbers: [], ranges: [], lands: [], parts: [], noted: [], sorting: [],
-        spare: std.bytes.Bytes.new(), begun: std.bytes.Bytes.new(), hits: [], hidden: [], moving: [], area: NONE, area_fits: 0, area_near: 0,
+        spare: std.bytes.Bytes.new(), begun: std.bytes.Bytes.new(), hits: [], hidden: [], moving: [], area: NONE, area_fits: 0, area_near: 0, area_typos: 0,
         penalty: 0, spelling: 0, accents: false, last_in_name: false, needs_town: false, sure_code: false, left_out: false, lost_street: false, places: EVERYWHERE, codes: 0, wrong_code: false, five_digits: false, close_to: Option.None, room: 0, looked_at: 0, cut_short: false, work: 0, started: 0,
         block: [0u32; 64], marks: [], around: [], limits: [], block_at: std.u64.MAX, group_standings: capillary.index.Standings.none(), group_at: std.u64.MAX, waiting: [], rough: [], ready: [], turned: [], common: [], blocks: [], sieve: [0u16; 1024], open_ended: 0, unsure: 0, exactly: [], home: [], allowed: MOST_WORK, only_loading: false, fetcher: capillary.paging.Fetcher.new(),
     }
@@ -2110,6 +2112,7 @@ priv fn area_fits(db: capillary.index.Db, area: u64, mut s: Searcher) -> u32 {
     if s.area == id { return s.area_fits }
     let fits: u32 = 0
     let near: u32 = 0
+    let spelled: u32 = 0
     for k in 0..3 {
         let list = db.area_terms(area, k)
         for i in 1..db.word(list).to_u64() + 1 {
@@ -2122,6 +2125,7 @@ priv fn area_fits(db: capillary.index.Db, area: u64, mut s: Searcher) -> u32 {
                 let quality = fit(s, s.words[w], term)
                 if quality == 0 { continue }
                 fits |= 1u32 << w.to_u32()
+                if quality != 1 { spelled |= 1u32 << w.to_u32() }
                 if quality == 3 && word & capillary.index.NEAR_TERM != 0 { near |= 1u32 << w.to_u32() }
             }
         }
@@ -2135,6 +2139,7 @@ priv fn area_fits(db: capillary.index.Db, area: u64, mut s: Searcher) -> u32 {
     s.area = id
     s.area_fits = fits
     s.area_near = near
+    s.area_typos = fits & ~spelled
     fits
 }
 
@@ -2515,7 +2520,12 @@ priv fn judge(db: capillary.index.Db, query: [u8], request: Request, id: u32, mo
             best_begun = begun
             best_missed = house == NONE && house_points < 0
             best_loose = house != NONE && house_points <= capillary.rank.HOUSE_CLOSE_POINTS.to_i64()
+            // "Marienplatz 1, Hamburg" is hardly the one in Camburg.
+            let other_town = false
+            let no_town = s.area_near & ~hit == 0
+            for w in 0..s.words.len() { if no_town && s.area_typos & ~hit & (1u32 << w.to_u32()) != 0 && s.words[w].exact != NONE { other_town = true } }
             best_lost = code_price + (typos * capillary.rank.TYPO_PENALTY).to_i64() + (std.num.min(besides, capillary.rank.MOST_BESIDE) * capillary.rank.BESIDE_PENALTY).to_i64()
+                + (if other_town { capillary.rank.OTHER_TOWN_LOSS } else { 0 })
             best_whole = exact == wanted && hit == all && (tag != capillary.dump.FOREIGN || request.finished)
             best_hit = hit
         }

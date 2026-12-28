@@ -101,10 +101,30 @@ the source. Builds use the Photon dumps that [GraphHopper](https://download1.gra
 
 ### Addresses of official registers
 
-OpenStreetMap lacks many house numbers, above all in Brazil, the USA, Japan, Mexico, Colombia, Spain, Italy, France and Portugal.
-`./fetch-addresses.sh <release> all` gets those of official registers in 41 countries and territories (without `all`: the 24 of `countries.txt` that have
-one), and the next build adds them: 238 million houses to the 273 million of the map. A build without them has only the map.
+OpenStreetMap lacks many house numbers, above all in Brazil, the USA, Japan, Mexico, Colombia, Spain, Italy, France, Portugal, Canada and Greece.
+`./fetch-addresses.sh <release> all` gets those of official registers in 48 countries and territories (without `all`: those of `countries.txt` that have
+one), and the next build adds them: HOUSES million houses to the 273 million of the map. A build without them has only the map.
 
-They come from [Overture Maps](https://docs.overturemaps.org/guides/addresses/), those of Bavaria from [basemap.de](https://basemap.de). Whoever shows
-results has to name their sources as well: [all sources and licences](https://docs.overturemaps.org/attribution/), and "© GeoBasis-DE / BKG (year) CC BY
-4.0". Every register writes in its own way; `tools/addresses.sql` knows how, and refuses a country nobody has looked at.
+Most come from [Overture Maps](https://docs.overturemaps.org/guides/addresses/). What it lacks comes from elsewhere:
+
+| | From | Licence |
+|---|---|---|
+| Bavaria | [basemap.de](https://basemap.de), © GeoBasis-DE / BKG (year) | CC BY 4.0 |
+| Finland | [Syke Ryhti](https://ryhti.syke.fi/en/front-page/services/), the building register | CC BY 4.0 |
+| Estonia | [Maa- ja Ruumiamet](https://aks.geoportaal.ee/aks), the Land and Spatial Development Board | CC BY 4.0 |
+| Canada, besides the national register | [Open Database of Addresses](https://www.statcan.gc.ca/en/lode/databases/oda), Statistics Canada, from cities and provinces | Open Government Licence – Canada |
+| Greece | [Hellenic Cadastre](https://data.gov.gr/dataset/16068541-970c-4d1a-8047-b95fd4d261ba) | CC BY 4.0 |
+| Buenos Aires | [Buenos Aires Ciudad](https://data.buenosaires.gob.ar/dataset/relevamiento-usos-suelo) | CC BY 2.5 AR |
+| Mendoza | [Dirección de Catastro, Municipalidad de la Ciudad de Mendoza](https://geoportalciudadano.ciudaddemendoza.gob.ar/) | CC BY 4.0 |
+| Sofia | [GIS Sofia, Sofia Municipality](https://urbandata.sofia.bg/dataset/address_sofia-zip) | CC BY 4.0 |
+| Miraflores (Lima) | [Municipalidad Distrital de Miraflores](https://www.miraflores.gob.pe/) | CC BY 4.0 |
+| Borås, Gävle, Göteborg, Malmö | the cities | CC0 |
+| Helsingborg | Helsingborgs stad | CC BY 4.0 |
+| Beer Sheva | [Be'er Sheva Municipality](https://data.gov.il/dataset/addresses-br7) | [terms of data.gov.il](https://data.gov.il/he/terms-of-use): free, with the source named |
+| Lviv | [Lviv City Council](https://map.city-adm.lviv.ua/opendata_page/8950274395397807) | open data under Ukrainian law, with the source named |
+
+All from Greece downwards come through [OpenAddresses](https://openaddresses.io), which asks for a free account: `OPENADDRESSES_TOKEN_FILE` names a file
+with its [token](https://batch.openaddresses.io/profile). `tools/openaddresses.tsv` lists them; only sources with a clear licence belong there.
+
+Whoever shows results has to name these sources, and [those of Overture](https://docs.overturemaps.org/attribution/). Every register writes in its own way;
+`tools/addresses.sql` knows how, and refuses a country nobody has looked at.

@@ -63,11 +63,25 @@ priv fn key_of(mut keys: Keys, strings: capillary.intern.Interner, id: u32) -> u
     for i in 0..n {
         if first && i == 0 { continue }
         if keys.way > 0 && n > 1 && !first && i + 1 == n && says_street(keys.tokens.token(i)) { continue }
-        keys.text.push_bytes(keys.tokens.token(i))
+        keys.text.push_bytes(if i > 1 && i + 1 == n { side(keys.tokens.token(i)) } else { keys.tokens.token(i) })
     }
     let key = keys.interner.add(keys.text) + 1
     keys.seen[id.to_u64()] = key
     key
+}
+
+/// "121 Street NW" is "121 Street Northwest", and "Main Street E" is "Main Street East". But the "E" of "Avenue E" is its name.
+pub fn side(t: [u8]) -> [u8] {
+    if t.len() > 2 { return t }
+    if std.bytes.eq(t, b"nw") { return b"northwest" }
+    if std.bytes.eq(t, b"ne") { return b"northeast" }
+    if std.bytes.eq(t, b"sw") { return b"southwest" }
+    if std.bytes.eq(t, b"se") { return b"southeast" }
+    if std.bytes.eq(t, b"n") { return b"north" }
+    if std.bytes.eq(t, b"s") { return b"south" }
+    if std.bytes.eq(t, b"e") { return b"east" }
+    if std.bytes.eq(t, b"w") { return b"west" }
+    t
 }
 
 /// In Romania the street is "Strada Primăverii", but its houses often say only "Primăverii". Words for special
