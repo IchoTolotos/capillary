@@ -38,7 +38,9 @@ Replies are GeoJSON in the shape of Photon. Differences from Photon:
 
 - `/reverse` finds houses and named places, not streets; `layer=street` there is an error.
 - Unknown parameters are an error.
-- A street without the typed house number is shown at its house with the closest number, named in `closest_housenumber`.
+- A street without the typed house number is shown at its house with the closest number, named in `closest_housenumber`. If the number lies between two
+  known ones on the same side, at most 10 numbers and 250 m apart, the point is between them instead, and `"estimated": true` says so. It stays a
+  street: an estimate is never a found house. There is none beyond the ends of a street, for numbers with letters, or in Japan.
 - `houses=1` puts two houses in place of a street that was typed without a number, for forms where only a house can be chosen.
 - `match=name` finds whole names only, for places named in a text. It never completes a beginning and allows no typos.
 - `"incomplete": true` in a reply means the search stopped early: the query was too broad, took longer than two seconds (only on a very slow

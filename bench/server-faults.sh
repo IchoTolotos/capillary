@@ -20,13 +20,13 @@ check "after that the request is tried again" "$(code '/api?q=boom')" 000
 check "and refused again" "$(settle '/api?q=boom')" 503
 header=$(docker exec capillary-faults head -1 $state/refused); n=$(ends); docker exec capillary-faults sh -c ": > $state/refused"; sleep 1.2
 check "emptying the list ends nobody" "$(ends)" "$n"
-docker exec capillary-faults pkill -TERM capillary-server; sleep 1; address
+docker exec capillary-faults pkill -TERM -f capillary-server; sleep 1; address
 check "a start with an empty list works" "$(code /status)" 200
 docker exec capillary-faults sh -c "echo '$header' > /tmp/r; for i in \$(seq 512); do echo /api?q=old\$i; done >> /tmp/r; cat /tmp/r > $state/refused"; sleep 1.2
 check "a full list still refuses its own" "$(code '/api?q=old7')" 503
 check "a full list learns a new one" "$(settle '/api?q=boom')" 503
 # Within the 0.2 s before serve.sh starts them again.
-docker exec capillary-faults sh -c "pkill -KILL capillary-server; head -c 12288 /dev/urandom > $state/a.record; head -c 12288 /dev/urandom > $state/b.record"; sleep 1; address
+docker exec capillary-faults sh -c "pkill -KILL -f capillary-server; head -c 12288 /dev/urandom > $state/a.record; head -c 12288 /dev/urandom > $state/b.record"; sleep 1; address
 check "damaged records do not stop a start" "$(code /status)" 200
 check "stopping takes less than 2 s" "$(s=$(date +%s%N); docker stop -t 30 capillary-faults >/dev/null; [[ $(( ($(date +%s%N) - s) / 1000000 )) -lt 2000 ]] && echo yes)" yes
 

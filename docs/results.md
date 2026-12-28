@@ -104,6 +104,34 @@ Milliseconds, p50 / p95. Photon had a heap of 14 GB; with 8 GB it refused reques
 With a limit of 512 MB for everything, 8 at once, no search repeated: 3.5 / 24 ms. With the index of the planet instead of Europe, searches take a little
 longer: 0.4 / 14 instead of 0.3 / 8 ms.
 
+### Hard searches
+
+Streets that do not exist in the town, common street names in big cities, towns typed by half, typos together with a wrong town: 28 December, made
+at random from the map, index of the planet, one at a time, milliseconds p50 / p95 / p99.
+
+| | Before | Now |
+|---|---|---|
+| Hard searches, 15 kinds | 2.0 / 222 / 325 | 1.1 / 24 / 71 |
+| American addresses, 8 ways to write them | 0.8 / 98 / 221 | 0.4 / 8 / 67 |
+| Addresses in 49 countries, 5 ways | 0.2 / 9 / 128 | 0.2 / 5 / 33 |
+| Hard searches that ended early, of 1,200 | 72 | 11 |
+
+Slowest are a common street with a number and the first letter of a town ("High Street 56 P"): 0.16 s. Of 4,774 searches five got another answer
+that was not incomplete before: four are ties, one found more.
+
+### Estimated house numbers
+
+2.78 million known houses all over the world were hidden and guessed. For 63 % there is an estimate; of these
+
+| Within | The closest house | Estimate |
+|---|---|---|
+| 25 m | 58 % | 90 % |
+| 50 m | 78 % | 96 % |
+| 100 m | 90 % | 99 % |
+
+Of 819,000 houses that only registers know, guessed from those of the map, 19 % got one: 66 % of these within 25 m, 29 % with the closest house. Of
+invented numbers inside a street 12 % got one, beyond its ends none.
+
 ## Builds
 
 | | Time | Memory | Index |
@@ -127,5 +155,5 @@ The index is the same byte by byte with two processor cores and with all.
 
 ## Checks
 
-97 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
+99 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
 everything, thousands of random searches without a difference; 1.7 million requests in 5 minutes with a limit of 2 GB, none wrong.

@@ -836,3 +836,88 @@ test "a missing house number points to the closest one, and a postcode has a mid
         assert capillary.postcode.find(db, b"35043", 0x646b, mut s.fetcher) is .None
     }
 }
+
+test "a missing number between two known ones is estimated, and nothing else" {
+    let dump = capillary.fixture.header()
+    let id: u64 = 100
+    // A street from west to east in three towns: one that is mapped well, one with a gap, one with two houses of one number far apart.
+    for x in [
+        ("Marburg", "35043", "2", "8.7700"), ("Marburg", "35043", "3", "8.7701"), ("Marburg", "35043", "6 a", "8.7750"), ("Marburg", "35043", "8", "8.7706"),
+        ("Marburg", "35043", "9", "8.7707"), ("Kassel", "34117", "2", "9.4900"), ("Kassel", "34117", "14", "9.4910"), ("Fulda", "36037", "2", "9.6700"),
+        ("Fulda", "36037", "2", "9.6730"), ("Fulda", "36037", "6", "9.6710"),
+    ] {
+        id += 1
+        let area = capillary.fixture.area(x.0, "", x.0, x.1).replace("@", "Am Hang")
+        dump.push(capillary.fixture.place(id, "building", "yes", "house", "0.0", "\"housenumber\":\"${x.2}\",$area", x.3, "50.8"))
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "e.geo")?
+        let d = std.sys.Fs.read("e.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        // Between 2 and 8, a third of the way; 5 and 7 lie between 3 and 9.
+        for x in [("4", 87_702_000i32), ("5", 87_703_000), ("7", 87_705_000)] {
+            search(db, std.bytes.of_str("Am Hang ${x.0}, Marburg"), Request { limit: 1 }, mut s)
+            assert s.hits[0].house == NONE && s.hits[0].closest != NONE
+            assert s.hits[0].estimate is .Some(_)
+            let .Some(p) = s.hits[0].estimate else { return }
+            assert p.lat == 508_000_000 && p.lon - x.1 < 20 && x.1 - p.lon < 20
+        }
+        let out = std.bytes.Bytes.new()
+        capillary.reply.features(db, s.hits, 0, false, mut s.fetcher, mut out)
+        let text = out.to_str() ?? ""
+        assert text.contains("\"closest_housenumber\":\"6 a\",\"estimated\":true") && !text.contains("\"housenumber\"")
+        // Before the first, after the last, with a letter, 12 numbers apart, and next to a number that is in two places.
+        for x in ["1, Marburg", "10, Marburg", "40, Marburg", "4 b, Marburg", "8, Kassel", "4, Fulda"] {
+            search(db, std.bytes.of_str("Am Hang $x"), Request { limit: 1 }, mut s)
+            assert s.hits[0].house == NONE && s.hits[0].estimate is .None
+        }
+        search(db, b"Am Hang 8, Marburg", Request { limit: 1 }, mut s)
+        assert s.hits[0].house != NONE && s.hits[0].estimate is .None
+    }
+}
+
+test "every way to go through the index finds the same" {
+    let dump = capillary.fixture.dump()
+    let id: u64 = 1000
+    let towns = [("Marburg", "35043", "de"), ("Neustadt", "35279", "de"), ("Ulmen", "56766", "de"), ("Neu Ulm", "54321", "cz"), ("Ulm", "12345", "cz")]
+    let streets = ["Neue Straße", "Ulmer Straße", "Am Markt", "Marburger Weg", "Neustadt", "Alte Ulmer Straße"]
+    // Enough for lists of several blocks.
+    for t in 0..5 {
+        for i in 0..60 {
+            let area = capillary.fixture.area(towns[t].0, "Ort $i", "Kreis ${i % 7}", towns[t].1).replace("\"de\"", "\"${towns[t].2}\"").replace("@", streets[(i + t) % 6])
+            id += 1
+            dump.push(capillary.fixture.place(id, "building", "yes", "house", "0.0", "\"housenumber\":\"${1 + i % 9}\",$area", "${8 + t}.${100 + i}", "50.${100 + i}"))
+            id += 1
+            dump.push(capillary.fixture.place(id, "shop", "yes", "house", "0.0", "\"name\":{\"name\":\"${streets[i % 6]} $t\"},$area", "${8 + t}.${200 + i}", "50.${200 + i}"))
+        }
+    }
+    // The last entry of all, so it is in the last block of every list.
+    let end = capillary.fixture.area("Zz", "", "Zz", "99999").replace("\"de\"", "\"cz\"").replace("Hessen", "Zz").replace("\"street\":\"@\",", "")
+    dump.push(capillary.fixture.place(9000, "highway", "residential", "street", "0.5", "\"name\":{\"name\":\"Zuletzt Straße\"},$end", "17.5", "50.5"))
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "w.geo")?
+        let d = std.sys.Fs.read("w.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        let full = Searcher.new()
+        let cz: u32 = 0x637a
+        search(db, b"Zuletzt Strasse", Request { limit: 1 }, mut s)
+        assert s.hits.len() == 1
+        let last = s.hits[0].doc
+        assert last.to_u64() + 1 == db.l.docs
+        search(db, b"Strasse ", Request { limit: 1, countries: [cz] }, mut s)
+        assert s.hits[0].doc == last
+        for q in [
+            "Neue Straße 3 Ulm", "Neue Straße Neustadt", "Ulmer Straße 4, 12345 Ulm", "Ulmer Straße 4, 54321 Ulm", "Am Markt 5, 12345 Neu Ulm", "Marburger Weg 2 N", "Marburger Weg 2 Ulm",
+            "Alte Straße U", "Neustadt Ulm", "Neue Strase 3 Ulmen", "Am Markt 77 Marburg", "Neustadt 3, 99999 Ulm", "Ulm Neue", "Straße 3",
+        ] {
+            search(db, std.bytes.of_str(q), Request { limit: 5, full_scan: true }, mut full)
+            for first_try in [0u64, 5, 2_000] {
+                search(db, std.bytes.of_str(q), Request { limit: 5, first_try }, mut s)
+                assert s.hits.len() == full.hits.len() && !s.cut_short
+                for i in 0..s.hits.len() { assert s.hits[i].score == full.hits[i].score }
+            }
+        }
+    }
+}

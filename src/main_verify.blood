@@ -69,6 +69,7 @@ priv fn random_request(db: capillary.index.Db, mut seed: u64) -> capillary.searc
     if next(mut seed) % 6 == 0 { r.countries.push(db.area_country(around.area)) }
     if next(mut seed) % 12 == 0 { r.whole_name = true }
     if next(mut seed) % 12 == 0 { r.houses = true }
+    if next(mut seed) % 2 == 0 { r.first_try = next(mut seed) % 40 }
     r
 }
 
@@ -112,8 +113,19 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
         }
         // Or a whole address with the postcode of another place in the country, which may be nearly right.
         let address = !whole && next(mut seed) % 5 == 0
+        // Where a postcode may be wrong.
+        let land: u32 = 0
         if address {
             let one = db.entry(some_entry(db, mut seed))
+            if next(mut seed) % 2 == 0 {
+                for _try in 0..200 {
+                    let other = db.entry(some_entry(db, mut seed))
+                    if capillary.search.code_shape(db.area_country(other.area)) == 0 { continue }
+                    one = other
+                    land = db.area_country(one.area)
+                    break
+                }
+            }
             let area = one.area
             for _try in 0..40 {
                 let other = db.doc(some_entry(db, mut seed)).area
@@ -138,6 +150,7 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
         }
         if next(mut seed) % 4 == 0 { query.push_byte(' ') }
         let request = random_request(db, mut seed)
+        if land != 0 { request.countries = [land] }
         let start = std.perf.now_ns()
         capillary.search.search(db, query, request, mut fast)
         let micros = (std.perf.now_ns() - start) / 1000

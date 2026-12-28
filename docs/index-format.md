@@ -143,10 +143,14 @@ Never read something in a loop that also uses it. That turns one round into hund
 ## Why a search is fast
 
 1. The lists alone say which entries have all words in their name, their street or their area (`look_at_common`).
-   Only if the words are too common for that, the word that narrows the query down most leads.
+   Of a long list only those blocks are read that reach into what the words before have left. If the words are too
+   common for that, the word that narrows the query down most leads. When that finds nothing good soon, the lists are
+   tried after all, with much higher limits.
 2. For each block of 64 postings the index knows the best any of its entries can reach. Blocks that cannot beat
    the hits already found are skipped; the most promising ones come first.
 3. For the rest, the standing beside each posting rules out most entries without reading anything else.
-4. The bound is exact, not an estimate. `capillary-verify` proves it: for random queries with random filters it
+4. A postcode decides like any other word, wherever it is right. Only in countries where a wrong one is forgiven
+   there is a second look, at entries without it, and by then the bound counts the points that costs.
+5. The bound is exact, not an estimate. `capillary-verify` proves it: for random queries with random filters it
    compares the scores with those of a search that skips nothing.
-5. A request may look at 250,000 entries at most. After that the reply says `"incomplete": true`.
+6. A request may look at 250,000 entries at most. After that the reply says `"incomplete": true`.

@@ -33,6 +33,8 @@ pub struct Request {
     pub houses: bool = false,
     /// Look at every entry that has the words, without any shortcut. Only for checking the shortcuts.
     pub full_scan: bool = false,
+    /// So much work until a search that finds nothing good tries another way. Only checks set it.
+    pub first_try: u64 = 2_000,
     /// After this time the reply holds what was found so far and says that it may be incomplete. Only reached if
     /// the index is not in memory and the disk is slow: then even an allowed amount of work can take many seconds.
     pub patience_ns: u64 = 2_000_000_000,
@@ -159,6 +161,7 @@ pub struct Searcher {
     priv ranges: Vec<Range>,
     priv lands: Vec<Range>,
     priv parts: Vec<Part>,
+    priv noted: Vec<Part>,
     priv sorting: Vec<u64>,
     priv spare: std.bytes.Bytes,
     /// The unfinished last word as a beginning of a term.
@@ -183,6 +186,8 @@ pub struct Searcher {
     priv needs_town: bool,
     /// A word is left out already, so the typed postcode must be right.
     priv sure_code: bool,
+    /// All entries with the typed postcode have been looked at, so it is wrong for all others.
+    priv wrong_code: bool,
     /// Five digits may be a house, as in America, and not only a postcode.
     priv five_digits: bool,
     /// Only houses near this point: the next piece of a street.
@@ -211,6 +216,19 @@ pub struct Searcher {
     priv waiting: Vec<Waiting>,
     priv ready: Vec<Waiting>,
     priv common: Vec<Range>,
+    /// For the last bits of a term: which words may be that term or have it as another spelling. Most terms are none of them.
+    priv sieve: [u16; 1024],
+    /// The words that stand for all terms that begin with them.
+    priv open_ended: u32,
+    /// The unfinished word, if there is one, as a bit. It says exactly a town or district only for the entries in `s.exactly`.
+    priv unsure: u32,
+    priv exactly: Vec<Range>,
+    /// Entries in Germany, Austria and Switzerland, see `at_home`.
+    priv home: Vec<Range>,
+    /// How much work this attempt may do.
+    priv allowed: u64,
+    /// Blocks of a long list that have to be read.
+    priv blocks: Vec<u32>,
     /// The entries are only gone through to load the houses they need.
     priv only_loading: bool,
     pub fetcher: capillary.paging.Fetcher,
@@ -242,18 +260,20 @@ priv const MOST_KEPT: u64 = 32_768
 pub fn Searcher.tidy(mut s: Searcher) {
     if s.sorting.cap() > MOST_KEPT { s.sorting = [] }
     if s.parts.cap() > MOST_KEPT { s.parts = [] }
+    if s.noted.cap() > MOST_KEPT { s.noted = [] }
     if s.waiting.cap() > MOST_KEPT { s.waiting = [] }
     if s.ready.cap() > MOST_KEPT { s.ready = [] }
     if s.common.cap() > MOST_KEPT { s.common = [] }
+    if s.blocks.cap() > MOST_KEPT { s.blocks = [] }
     if s.ranges.cap() > MOST_KEPT { s.ranges = [] }
 }
 
 pub fn Searcher.new() -> Searcher {
     Searcher {
-        tokens: capillary.text.Tokens.new(), words: [], shorts: capillary.shorts.Shorts.new(), forms: [], also: [], numbers: [], ranges: [], lands: [], parts: [], sorting: [],
+        tokens: capillary.text.Tokens.new(), words: [], shorts: capillary.shorts.Shorts.new(), forms: [], also: [], numbers: [], ranges: [], lands: [], parts: [], noted: [], sorting: [],
         spare: std.bytes.Bytes.new(), begun: std.bytes.Bytes.new(), hits: [], hidden: [], moving: [], area: NONE, area_fits: 0, area_near: 0,
-        penalty: 0, spelling: 0, accents: false, last_in_name: false, needs_town: false, sure_code: false, five_digits: false, close_to: Option.None, room: 0, looked_at: 0, cut_short: false, work: 0, started: 0,
-        block: [0u32; 64], block_standings: capillary.index.Standings.none(), marks: [], limits: [], block_at: std.u64.MAX, group_standings: capillary.index.Standings.none(), group_at: std.u64.MAX, waiting: [], ready: [], common: [], only_loading: false, fetcher: capillary.paging.Fetcher.new(),
+        penalty: 0, spelling: 0, accents: false, last_in_name: false, needs_town: false, sure_code: false, wrong_code: false, five_digits: false, close_to: Option.None, room: 0, looked_at: 0, cut_short: false, work: 0, started: 0,
+        block: [0u32; 64], block_standings: capillary.index.Standings.none(), marks: [], limits: [], block_at: std.u64.MAX, group_standings: capillary.index.Standings.none(), group_at: std.u64.MAX, waiting: [], ready: [], common: [], blocks: [], sieve: [0u16; 1024], open_ended: 0, unsure: 0, exactly: [], home: [], allowed: MOST_WORK, only_loading: false, fetcher: capillary.paging.Fetcher.new(),
     }
 }
 
@@ -284,7 +304,8 @@ pub fn search(db: capillary.index.Db, asked: [u8], wish: Request, mut s: Searche
     for b in query { if b >= 0x80 { s.accents = true } }
     capillary.text.tokenize(query, mut s.tokens)
     if s.tokens.len() == 0 || db.l.docs == 0 { return }
-    find_lands(db, request, mut s.lands)
+    find_lands(db, request.countries, mut s.lands)
+    if s.home.is_empty() { find_lands(db, [0x6465u32, 0x6174, 0x6368], mut s.home) }
     if !request.countries.is_empty() && s.lands.is_empty() { return }
     // All countries of the index are the same as no wish at all, and that is less work.
     if s.lands.len() == 1 && s.lands[0].from == 0 && s.lands[0].to.to_u64() == db.l.docs { s.lands.clear() }
@@ -593,12 +614,12 @@ priv fn lead_blank(typed: [u8]) -> u64 {
 
 priv fn poor(s: Searcher) -> bool { s.hits.is_empty() || s.hits[0].score < capillary.rank.WEAK_ANSWER }
 
-priv fn find_lands(db: capillary.index.Db, request: Request, mut lands: Vec<Range>) {
+priv fn find_lands(db: capillary.index.Db, countries: Vec<u32>, mut lands: Vec<Range>) {
     lands.clear()
-    if request.countries.is_empty() { return }
+    if countries.is_empty() { return }
     for i in 0..db.l.spans[capillary.index.COUNTRIES].len / (capillary.index.COUNTRY_WORDS * 4) {
         let row = i * capillary.index.COUNTRY_WORDS
-        if !request.countries.contains(db.u32_at(capillary.index.COUNTRIES, row)) { continue }
+        if !countries.contains(db.u32_at(capillary.index.COUNTRIES, row)) { continue }
         let (from, to) = (db.u32_at(capillary.index.COUNTRIES, row + 1), db.u32_at(capillary.index.COUNTRIES, row + 2))
         let n = lands.len()
         if n > 0 && lands[n - 1].to == from { lands[n - 1].to = to } else { lands.push(Range { from, to }) }
@@ -828,7 +849,7 @@ priv const CA_CODE: u8 = 32
 priv const LETTER_CODES: u8 = GB_CODE | NL_CODE | MT_CODE | CA_CODE
 
 /// Which postcodes a country has, if they can be mistaken for house numbers: "HD8 8JG", "664 61", "78-640".
-priv fn code_shape(country: u32) -> u8 {
+pub fn code_shape(country: u32) -> u8 {
     let at = [(0x6762u32, GB_CODE), (0x637a, FIVE_CODE), (0x736b, FIVE_CODE), (0x7365, FIVE_CODE), (0x6772, FIVE_CODE),
         (0x706c, FIVE_CODE), (0x7074, PT_CODE), (0x6e6c, NL_CODE), (0x6d74, MT_CODE), (0x6361, CA_CODE)]
     for x in at { if x.0 == country { return x.1 } }
@@ -1066,6 +1087,55 @@ priv fn area_count(db: capillary.index.Db, s: Searcher, w: Word) -> u64 {
 
 /// Looks at every entry that can satisfy all words and may still be among the best.
 priv fn collect(db: capillary.index.Db, query: [u8], request: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
+    fill_sieve(mut s)
+    let codes = if s.sure_code || request.full_scan { 0u8 } else { loose_codes(s) }
+    if codes == 0 {
+        collect_quickly(db, query, request, mut s)
+        return
+    }
+    // First the entries that have the postcode. These are few, wherever they are.
+    s.sure_code = true
+    collect_quickly(db, query, request, mut s)
+    s.sure_code = false
+    if s.cut_short { return }
+    // Then those that do not. Only some countries have such postcodes, and it costs points.
+    let lands: Vec<Range> = []
+    for i in 0..db.l.spans[capillary.index.COUNTRIES].len / (capillary.index.COUNTRY_WORDS * 4) {
+        let row = i * capillary.index.COUNTRY_WORDS
+        if code_shape(db.u32_at(capillary.index.COUNTRIES, row)) & codes == 0 { continue }
+        let land = Range { from: db.u32_at(capillary.index.COUNTRIES, row + 1), to: db.u32_at(capillary.index.COUNTRIES, row + 2) }
+        if s.lands.is_empty() || in_ranges(s.lands, land.from) { lands.push(land) }
+    }
+    if lands.is_empty() { return }
+    lands.sort_unstable_by { (a: Range, b: Range) -> Ordering => a.from.cmp(b.from) }
+    let wanted = s.lands.clone()
+    s.lands = move lands
+    s.wrong_code = true
+    collect_quickly(db, query, request, mut s)
+    s.wrong_code = false
+    s.lands = move wanted
+}
+
+/// The shapes of the postcodes that decide only where an entry must have them, see `must_fit`.
+priv fn loose_codes(s: Searcher) -> u8 {
+    let codes: u8 = 0
+    for i in 0..s.words.len() { if s.words[i].code != 0 && fits_or_is_wrong(s, i) { codes |= s.words[i].code } }
+    codes
+}
+
+/// Going through the best blocks is quick if good answers come soon, because these rule out the rest. If they do not come, it would look at
+/// every entry with one of the words. Then it is less work to find out first which entries have them all.
+priv fn collect_quickly(db: capillary.index.Db, query: [u8], request: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
+    let first = s.words.len() > 1 && !request.full_scan && s.work + request.first_try < MOST_WORK
+    if first { s.allowed = s.work + request.first_try }
+    collect_within(db, query, request, false, mut s)
+    s.allowed = MOST_WORK
+    if !first || !s.cut_short || s.work > MOST_WORK { return }
+    s.cut_short = false
+    collect_within(db, query, request, true, mut s)
+}
+
+priv fn collect_within(db: capillary.index.Db, query: [u8], request: Request, again: bool, mut s: Searcher) needs { capillary.paging.Ahead } {
     s.area = NONE
     s.waiting.clear()
     s.limits.clear()
@@ -1090,6 +1160,7 @@ priv fn collect(db: capillary.index.Db, query: [u8], request: Request, mut s: Se
     }
     // One word leads: every fitting entry has it in its name, its street or its area. The best leader
     // is the rarest. "Deutschland" is rare in names, but it narrows nothing down.
+    find_exact_towns(db, mut s)
     let lead: u64 = 0
     let lead_cost = std.u64.MAX
     for i in 0..s.words.len() {
@@ -1122,7 +1193,7 @@ priv fn collect(db: capillary.index.Db, query: [u8], request: Request, mut s: Se
         }
         return
     }
-    if s.words.len() > 1 && look_at_common(db, query, request, mut s) { return }
+    if s.words.len() > 1 && look_at_common(db, query, request, again, mut s) { return }
 
     // First the entries with the leading word in their name.
     s.ranges.clear()
@@ -1180,14 +1251,20 @@ priv fn collect(db: capillary.index.Db, query: [u8], request: Request, mut s: Se
 priv const WHOLE_LIST: u64 = 32_768
 /// Lists up to this length are read before it is known whether they are needed.
 priv const SHORT_LIST: u64 = 4_096
+/// Of a longer list in order, at most so many blocks are read: those that reach into what the words before have left.
+priv const MOST_BLOCKS: u64 = 8_192
+/// The same if the list is not in order, so that all of it must be read.
+priv const MOST_UNORDERED: u64 = 131_072
 /// So many ranges of areas are read for one word.
 priv const MOST_RANGES: u64 = 20_000
+/// More than that for a single term, whose ranges are in order: about a megabyte.
+priv const MOST_ORDERED_RANGES: u64 = 131_072
 /// If more entries than this have all words, the usual way through the best blocks is better.
 priv const MOST_COMMON: u64 = 20_000
 
 /// Finds out from the lists alone which entries have all words in their name, their street or their area, and looks
 /// only at those. Returns false, with nothing done, if the words are too common for that.
-priv fn look_at_common(db: capillary.index.Db, query: [u8], request: Request, mut s: Searcher) -> bool needs { capillary.paging.Ahead } {
+priv fn look_at_common(db: capillary.index.Db, query: [u8], request: Request, again: bool, mut s: Searcher) -> bool needs { capillary.paging.Ahead } {
     let order: Vec<(u64, u64)> = []
     for i in 0..s.words.len() {
         if !must_fit(s, i) { continue }
@@ -1196,7 +1273,7 @@ priv fn look_at_common(db: capillary.index.Db, query: [u8], request: Request, mu
     }
     if order.len() < 2 { return false }
     order.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
-    if order[0].0 > WHOLE_LIST * 2 { return false }
+    if order[0].0 > if again { MOST_BLOCKS * capillary.index.BLOCK } else { WHOLE_LIST * 2 } { return false }
     s.ranges.clear()
     for r in s.lands { s.ranges.push(r) }
     if s.ranges.is_empty() { s.ranges.push(Range { from: 0, to: db.l.docs.to_u32() }) }
@@ -1207,7 +1284,9 @@ priv fn look_at_common(db: capillary.index.Db, query: [u8], request: Request, mu
     }
     let n: u64 = 0
     for r in s.ranges { n += (r.to - r.from).to_u64() }
-    if n > MOST_COMMON { return false }
+    if n > if again { MOST_COMMON * 5 } else { MOST_COMMON } { return false }
+    // There is no better way than this.
+    s.allowed = MOST_WORK
     s.work += n / 16
     for i in 0..s.ranges.len() {
         if i % 256 == 0 { load_standings(db, i, mut s) }
@@ -1247,8 +1326,13 @@ priv fn load_standings(db: capillary.index.Db, from: u64, mut s: Searcher) needs
 /// Whether an entry without the word can be no answer. A number may be the house, a code may be wrong, and the word
 /// before a number may belong to it, see `names_house`.
 priv fn must_fit(s: Searcher, i: u64) -> bool {
+    (s.words[i].code == 0 || s.sure_code) && fits_or_is_wrong(s, i)
+}
+
+/// The same, but an entry without the word may still be an answer if it is a wrong postcode.
+priv fn fits_or_is_wrong(s: Searcher, i: u64) -> bool {
     let w = s.words[i]
-    if w.filler || w.twin != 0 || (w.code != 0 && !s.sure_code) { return false }
+    if w.filler || w.twin != 0 { return false }
     for n in s.numbers { if (i >= n.first && i < n.first + n.words) || (i + 1 == n.first && names_house(s.tokens.token(w.at.to_u64()))) { return false } }
     true
 }
@@ -1272,7 +1356,7 @@ priv fn narrow(db: capillary.index.Db, request: Request, w: Word, mut s: Searche
         let (from, to) = terms_of(s, w, k)
         if from == to { continue }
         for l in [if k == 0 { own_postings(db, request, w) } else { db.sums(capillary.index.AT_POSTINGS, from, to) }, db.sums(capillary.index.AT_BESIDE, from, to)] {
-            if l.1 - l.0 <= WHOLE_LIST && !by_jumps(s, l.0, l.1, to == from + 1) { load_postings(db, l.0, l.1, mut s) }
+            if read_whole(s, l.0, l.1, to == from + 1) { load_postings(db, l.0, l.1, mut s) }
         }
     }
     for k in 0..w.also.to_u64() + 1 {
@@ -1284,9 +1368,9 @@ priv fn narrow(db: capillary.index.Db, request: Request, w: Word, mut s: Searche
         let (first, last) = db.sums(capillary.index.AT_BESIDE, from, to)
         if !add_docs(db, first, last, one_term, mut s) { return false }
         let (a, b) = db.sums(capillary.index.AT_RANGES, from, to)
-        if b - a > MOST_RANGES { return false }
+        if b - a > if one_term { MOST_ORDERED_RANGES } else { MOST_RANGES } { return false }
         load(db, capillary.index.AREA_RANGES, 8, a, b - a, mut s)
-        add_ranges(db, from, to, mut s.sorting)
+        if one_term && b - a > SHORT_LIST { add_ranges_inside(db, a, b, mut s) } else { add_ranges(db, from, to, mut s.sorting) }
     }
     s.work += s.sorting.len() / 32
     s.sorting.sort_u64()
@@ -1323,28 +1407,107 @@ priv fn narrow(db: capillary.index.Db, request: Request, w: Word, mut s: Searche
     true
 }
 
-/// Adds the entries of the postings `lo..hi` that lie in `s.ranges`: all of a short list, of a long one only what is
-/// inside the ranges, if they are few.
+/// Adds the entries of the postings `lo..hi` that lie in `s.ranges`, and of a short list also the others. Returns false if there are too many.
 priv fn add_docs(db: capillary.index.Db, lo: u64, hi: u64, ordered: bool, mut s: Searcher) -> bool needs { capillary.paging.Ahead } {
-    if !by_jumps(s, lo, hi, ordered) {
-        if hi - lo > WHOLE_LIST { return false }
+    if !read_whole(s, lo, hi, ordered) {
+        if ordered { return add_blocks_inside(db, lo, hi, mut s) }
+        if hi - lo > MOST_UNORDERED { return false }
+        // Those of an unfinished word: a short list for each of many terms.
+        s.work += (hi - lo) / 256
         load_postings(db, lo, hi, mut s)
-        push_docs(db, lo, hi, mut s)
+        for i in lo..hi {
+            let doc = posting(db, i, mut s)
+            if in_ranges(s.ranges, doc) { s.sorting.push((doc.to_u64() << 32) | SINGLE | i) }
+        }
         return true
     }
-    load_places(db, lo, hi, 0, mut s)
-    let at = lo
-    let found: u64 = 0
-    for r in 0..s.ranges.len() {
-        let range = s.ranges[r]
-        let from = lower_posting(db, at, hi, range.from, mut s)
-        at = lower_posting(db, from, hi, range.to, mut s)
-        found += at - from
-        if found > WHOLE_LIST { return false }
-        if at - from > 64 { load_postings(db, from, at, mut s) }
-        push_docs(db, from, at, mut s)
+    load_postings(db, lo, hi, mut s)
+    push_docs(db, lo, hi, mut s)
+    true
+}
+
+/// Adds the entries of the ordered list `lo..hi` that lie in `s.ranges`, and reads only the blocks that reach into one of them.
+/// Returns false, with nothing added, if these are too many.
+priv fn add_blocks_inside(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searcher) -> bool needs { capillary.paging.Ahead } {
+    let size = capillary.index.BLOCK
+    let block = lo / size
+    let r: u64 = 0
+    s.blocks.clear()
+    while next_block(db, s.ranges, lo, hi, mut block, mut r) {
+        if s.blocks.len() == MOST_BLOCKS { return false }
+        s.blocks.push(block.to_u32())
+        block += 1
+    }
+    s.work += s.blocks.len() / 8
+    let at: u64 = 0
+    while at < s.blocks.len() {
+        // Blocks side by side are one read.
+        let end = at + 1
+        while end < s.blocks.len() && s.blocks[end] == s.blocks[end - 1] + 1 { end += 1 }
+        load_postings(db, s.blocks[at].to_u64() * size, (s.blocks[end - 1].to_u64() + 1) * size, mut s)
+        at = end
+    }
+    let range: u64 = 0
+    for k in 0..s.blocks.len() {
+        let from = s.blocks[k].to_u64() * size
+        for i in std.num.max(from, lo)..std.num.min(from + size, hi) {
+            let doc = posting(db, i, mut s)
+            while range < s.ranges.len() && s.ranges[range].to <= doc { range += 1 }
+            if range == s.ranges.len() { return true }
+            if s.ranges[range].from <= doc { s.sorting.push((doc.to_u64() << 32) | SINGLE | i) }
+        }
     }
     true
+}
+
+/// Goes on from `block` to the next block of the ordered postings `lo..hi` that reaches into one of the ranges, of which those before `r` are
+/// done. Returns false if there is none.
+priv fn next_block(db: capillary.index.Db, ranges: Vec<Range>, lo: u64, hi: u64, mut block: u64, mut r: u64) -> bool {
+    let last = (hi - 1) / capillary.index.BLOCK
+    while block <= last && r < ranges.len() {
+        // The first block may begin with another list.
+        let first = if block * capillary.index.BLOCK < lo { 0u32 } else { db.block_first(block) }
+        if ranges[r].to <= first {
+            r = first_true(r + 1, ranges.len()) { i => ranges[i].to > first }
+            continue
+        }
+        let from = ranges[r].from
+        if block == last || db.block_first(block + 1) > from { return true }
+        block = first_true(block + 1, last) { i => db.block_first(i + 1) > from }
+    }
+    false
+}
+
+/// The first number of `from..to` for which `yes` holds, or `to`. It holds for all that follow. Quick if it is near.
+@inline
+priv fn first_true(from: u64, to: u64, yes: u64 -> bool) -> u64 {
+    let lo = from
+    let hi = to
+    let step: u64 = 1
+    let passed = false
+    while lo < hi {
+        let i = if passed { (lo + hi) / 2 } else { std.num.min(lo + step, hi) - 1 }
+        if yes(i) {
+            hi = i
+            passed = true
+        } else {
+            lo = i + 1
+            step *= 2
+        }
+    }
+    lo
+}
+
+/// The ranges `lo..hi` of one term, as far as they touch `s.ranges`.
+priv fn add_ranges_inside(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searcher) {
+    let r: u64 = 0
+    for i in lo..hi {
+        let from = db.u32_at(capillary.index.AREA_RANGES, i * 2)
+        let to = db.u32_at(capillary.index.AREA_RANGES, i * 2 + 1)
+        if r < s.ranges.len() && s.ranges[r].to <= from { r = first_true(r + 1, s.ranges.len()) { k => s.ranges[k].to > from } }
+        if r == s.ranges.len() { return }
+        if s.ranges[r].from < to { s.sorting.push((from.to_u64() << 32) | to.to_u64()) }
+    }
 }
 
 priv fn push_docs(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searcher) {
@@ -1354,10 +1517,8 @@ priv fn push_docs(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searcher) {
     }
 }
 
-/// Whether to go from range to range in the postings `lo..hi` instead of through all of them.
-priv fn by_jumps(s: Searcher, lo: u64, hi: u64, ordered: bool) -> bool {
-    ordered && s.ranges.len() <= 256 && s.ranges.len() * 128 < hi - lo
-}
+/// Whether to read all of the postings `lo..hi` instead of only the blocks that reach into the ranges.
+priv fn read_whole(s: Searcher, lo: u64, hi: u64, ordered: bool) -> bool { hi - lo <= WHOLE_LIST && !(ordered && s.ranges.len() * 128 < hi - lo) }
 
 /// The terms of a word: first the word itself or everything that begins with it, then its other spellings.
 priv fn terms_of(s: Searcher, w: Word, k: u64) -> (u32, u32) {
@@ -1382,11 +1543,12 @@ priv const SPLIT_WORDS: u64 = 5
 
 /// The most every word can give. Each is either part of the name, or the town around it, or the house
 /// number; those in `done` are known not to be in the name. This must be exact wherever possible:
-/// thousands of streets share one name, and one point too much would mean looking at all of them.
+/// thousands of streets share one name, and one point too much would mean looking at all of them. What an entry gets for its
+/// country and for an unfinished word that is a town already comes on top, see `place_points`.
 priv fn limit(db: capillary.index.Db, s: Searcher, done: u32) -> Limit {
     // With a single number word it is clear which word would be the house number.
     let one_number = s.numbers.len() == 1 && s.numbers[0].words == 1
-    let rest = capillary.rank.HOME_POINTS.to_i64() - s.penalty
+    let rest = -s.penalty - if s.wrong_code { capillary.rank.WRONG_CODE_PENALTY.to_i64() } else { 0 }
         + if s.numbers.len() > 0 && !one_number { capillary.rank.HOUSE_POINTS.to_i64() } else { 0 }
     let length: u64 = 0
     let real: u64 = 0
@@ -1400,6 +1562,7 @@ priv fn limit(db: capillary.index.Db, s: Searcher, done: u32) -> Limit {
         for k in 0..w.also.to_u64() { letters = std.num.max(letters, s.also[w.also_at.to_u64() + k].len.to_u64()) }
         let alone: i64 = if w.filler { -w.price }
             else if one_number && s.numbers[0].first == i { capillary.rank.HOUSE_POINTS.to_i64() }
+            else if s.unsure >> i.to_u32() & 1 == 1 { 0 }
             else { capillary.rank.TOWN_POINTS.to_i64() }
         // A little too much if both a number and the word after it are in the name.
         let first: i64 = if i == 0 || (i == 1 && s.words[0].numeric) { capillary.rank.FIRST_POINTS.to_i64() } else { 0 }
@@ -1441,6 +1604,35 @@ priv fn limit(db: capillary.index.Db, s: Searcher, done: u32) -> Limit {
 @inline
 priv fn bar(s: Searcher) -> i64 { if s.hits.len() < s.room { std.i64.MIN } else { s.hits[s.room - 1].score } }
 
+/// Finds the entries whose town or district may be exactly the unfinished word. While somebody types "High Street 104 T" these are few, and
+/// all others can get no points for the "T".
+priv fn find_exact_towns(db: capillary.index.Db, mut s: Searcher) needs { capillary.paging.Ahead } {
+    s.unsure = 0
+    s.exactly.clear()
+    for i in 0..s.words.len() {
+        let w = s.words[i]
+        if w.to <= w.from || s.unsure != 0 { continue }
+        s.sorting.clear()
+        let many = false
+        for k in 0..w.also.to_u64() + 1 {
+            let term = if k == 0 { w.exact } else { s.also[w.also_at.to_u64() + k - 1].term }
+            if term == NONE || (k > 0 && s.also[w.also_at.to_u64() + k - 1].typo) { continue }
+            let (lo, hi) = db.sums(capillary.index.AT_RANGES, term, term + 1)
+            if hi - lo > SHORT_LIST { many = true; break }
+            load(db, capillary.index.AREA_RANGES, 8, lo, hi - lo, mut s)
+            add_ranges(db, term, term + 1, mut s.sorting)
+        }
+        if many { continue }
+        s.sorting.sort_u64()
+        for pair in s.sorting {
+            let (from, to) = ((pair >> 32).to_u32(), (pair & 0xffff_ffff).to_u32())
+            let n = s.exactly.len()
+            if n > 0 && from <= s.exactly[n - 1].to { s.exactly[n - 1].to = std.num.max(s.exactly[n - 1].to, to) } else { s.exactly.push(Range { from, to }) }
+        }
+        s.unsure = 1u32 << i.to_u32()
+    }
+}
+
 /// Looks at the entries that have word `i` in their name; `inside`: only those in `s.ranges`.
 priv fn look_at_names(db: capillary.index.Db, query: [u8], request: Request, i: u64, inside: bool, done: u32, mut s: Searcher) needs { capillary.paging.Ahead } {
     let w = s.words[i]
@@ -1453,32 +1645,22 @@ priv fn look_at_names(db: capillary.index.Db, query: [u8], request: Request, i: 
         let (from, to) = db.sums(capillary.index.AT_POSTINGS, t, t + 1)
         add_postings(db, request, from, to, true, inside, most, done, mut s)
     }
-    look_at_parts(db, query, request, done, mut s)
+    look_at_parts(db, query, request, done, inside, mut s)
 }
 
-/// Looks at the named places that have word `i` in their street.
+/// Looks at the named places that have word `i` in their street. `s.ranges` must hold the wanted countries.
 priv fn look_beside(db: capillary.index.Db, query: [u8], request: Request, i: u64, done: u32, mut s: Searcher) needs { capillary.paging.Ahead } {
     let w = s.words[i]
-    if w.to > w.from { look_beside_term(db, request, w.from, w.to, done, mut s) }
-    else if w.exact != NONE { look_beside_term(db, request, w.exact, w.exact + 1, done, mut s) }
-    for k in 0..w.also.to_u64() {
-        let t = s.also[w.also_at.to_u64() + k].term
-        look_beside_term(db, request, t, t + 1, done, mut s)
+    let most = limit(db, s, done)
+    let inside = !s.lands.is_empty()
+    s.parts.clear()
+    for k in 0..w.also.to_u64() + 1 {
+        let (from, to) = terms_of(s, w, k)
+        if from == to { continue }
+        let (lo, hi) = db.sums(capillary.index.AT_BESIDE, from, to)
+        if hi > lo { add_postings(db, request, lo, hi, to == from + 1, inside, most, done, mut s) }
     }
-    judge_waiting(db, query, request, std.i64.MIN, mut s)
-}
-
-priv fn look_beside_term(db: capillary.index.Db, request: Request, from: u32, to: u32, done: u32, mut s: Searcher) needs { capillary.paging.Ahead } {
-    let (lo, hi) = db.sums(capillary.index.AT_BESIDE, from, to)
-    s.work += (hi - lo) / 8
-    load_postings(db, lo, hi, mut s)
-    for i in lo..hi {
-        let doc = posting(db, i, mut s)
-        if !s.lands.is_empty() && !in_ranges(s.lands, doc) { continue }
-        let standing = block_standing(db, i, mut s)
-        look(db, request, doc, standing, done, near_limit(request), mut s)
-        if s.cut_short { return }
-    }
+    look_at_parts(db, query, request, done, inside, mut s)
 }
 
 priv fn add_postings(
@@ -1486,19 +1668,21 @@ priv fn add_postings(
     mut s: Searcher,
 ) needs { capillary.paging.Ahead } {
     if !inside {
-        add_blocks(db, request, lo, hi, most, mut s)
+        add_blocks(db, request, lo, hi, ordered, most, mut s)
         return
     }
-    if ordered && s.ranges.len() * 24 < hi - lo {
-        let at = lo
-        for r in 0..s.ranges.len() {
-            if r % 256 == 0 { load_places(db, at, hi, r, mut s) }
-            let range = s.ranges[r]
-            let from = lower_posting(db, at, hi, range.from, mut s)
-            at = lower_posting(db, from, hi, range.to, mut s)
-            s.work += 1
-            if at > from { add_blocks(db, request, from, at, most, mut s) }
+    if ordered {
+        // Only the blocks that reach into one of the ranges.
+        let size = capillary.index.BLOCK
+        let block = lo / size
+        let r: u64 = 0
+        let n: u64 = 0
+        while next_block(db, s.ranges, lo, hi, mut block, mut r) {
+            add_blocks(db, request, std.num.max(block * size, lo), std.num.min((block + 1) * size, hi), true, most, mut s)
+            block += 1
+            n += 1
         }
+        s.work += n / 8
         return
     }
     s.work += (hi - lo) / 8
@@ -1513,36 +1697,6 @@ priv fn add_postings(
 }
 
 priv fn near_limit(request: Request) -> i64 { if request.near is .Some(_) { capillary.rank.NEAR_POINTS.to_i64() } else { 0 } }
-
-/// The block that holds the place of `doc` in the ascending postings `from..to`.
-priv fn block_of(db: capillary.index.Db, from: u64, to: u64, doc: u32) -> u64 {
-    // Of the blocks that start inside the list: the first that does not start below `doc`.
-    let lo = from / capillary.index.BLOCK + 1
-    let hi = std.num.max((to + capillary.index.BLOCK - 1) / capillary.index.BLOCK, lo)
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if db.block_first(mid) < doc { lo = mid + 1 } else { hi = mid }
-    }
-    lo - 1
-}
-
-/// First position in the ascending postings `from..to` that is not below `doc`.
-priv fn lower_posting(db: capillary.index.Db, from: u64, to: u64, doc: u32, mut s: Searcher) -> u64 {
-    if from >= to { return from }
-    let size = capillary.index.BLOCK
-    let block = block_of(db, from, to, doc)
-    let end = std.num.min((block + 1) * size, to)
-    for i in std.num.max(block * size, from)..end { if posting(db, i, mut s) >= doc { return i } }
-    end
-}
-
-/// Loads what `lower_posting` will need for the ends of the next 256 ranges.
-priv fn load_places(db: capillary.index.Db, lo: u64, hi: u64, from: u64, mut s: Searcher) needs { capillary.paging.Ahead } {
-    if lo >= hi { return }
-    for r in from..std.num.min(from + 256, s.ranges.len()) {
-        for doc in [s.ranges[r].from, s.ranges[r].to] { s.fetcher.fetch(db.d, db.block_data(block_of(db, lo, hi, doc)), capillary.index.MOST_BLOCK) }
-    }
-}
 
 /// Loads the postings `lo..hi`, up to about a megabyte.
 priv fn load_postings(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searcher) needs { capillary.paging.Ahead } {
@@ -1572,18 +1726,21 @@ priv fn posting(db: capillary.index.Db, i: u64, mut s: Searcher) -> u32 {
     s.block[i % capillary.index.BLOCK]
 }
 
-priv fn in_ranges(ranges: Vec<Range>, doc: u32) -> bool {
+priv fn in_ranges(ranges: Vec<Range>, doc: u32) -> bool { touches(ranges, doc, doc + 1) }
+
+/// Whether one of the ranges, which are in order, holds any of the entries `from..to`.
+priv fn touches(ranges: Vec<Range>, from: u32, to: u32) -> bool {
     let lo: u64 = 0
     let hi = ranges.len()
     while lo < hi {
         let mid = (lo + hi) / 2
-        if ranges[mid].to <= doc { lo = mid + 1 } else { hi = mid }
+        if ranges[mid].to <= from { lo = mid + 1 } else { hi = mid }
     }
-    lo < ranges.len() && ranges[lo].from <= doc
+    lo < ranges.len() && ranges[lo].from < to
 }
 
 /// Notes every block of the postings `lo..hi` that may hold something good enough.
-priv fn add_blocks(db: capillary.index.Db, request: Request, lo: u64, hi: u64, most: Limit, mut s: Searcher) needs { capillary.paging.Ahead } {
+priv fn add_blocks(db: capillary.index.Db, request: Request, lo: u64, hi: u64, ordered: bool, most: Limit, mut s: Searcher) needs { capillary.paging.Ahead } {
     let size = capillary.index.BLOCK
     let bar = bar(s)
     let kinds = block_kinds(request, s)
@@ -1600,7 +1757,9 @@ priv fn add_blocks(db: capillary.index.Db, request: Request, lo: u64, hi: u64, m
         let from = at
         at = end
         if kinds & b.kinds.to_u32() == 0 { continue }
-        let points = b.standing.to_i64() + most.points[std.num.min(b.letters.to_u64(), 63)]
+        let points = b.standing.to_i64() + most.points[std.num.min(b.letters.to_u64(), 63)] + if ordered {
+            place_points(s, if from % size == 0 { db.block_first(from / size) } else { 0 }, if end < hi { db.block_first(end / size) } else { NONE })
+        } else { place_points(s, 0, NONE) }
         if points + near_limit(request) <= bar { continue }
         if request.box is .Some(want) {
             if b.east < capillary.index.box_x(want.west) || b.west > capillary.index.box_x(want.east)
@@ -1639,39 +1798,32 @@ priv fn near_block(p: Point, b: capillary.index.Block) -> i64 {
 priv const WIDEST: i64 = 160
 priv const MOST_PARTS: u64 = 128
 
-/// Looks at the noted blocks and the entries that wait, the most promising first.
-priv fn look_at_parts(db: capillary.index.Db, query: [u8], request: Request, done: u32, mut s: Searcher) needs { capillary.paging.Ahead } {
-    while (!s.parts.is_empty() || !s.waiting.is_empty()) && !s.cut_short {
-        let top = std.i64.MIN
-        for p in s.parts { top = std.num.max(top, p.most) }
+/// Looks at the noted blocks and the entries that wait, the most promising first; `inside`: only at entries in `s.ranges`.
+priv fn look_at_parts(db: capillary.index.Db, query: [u8], request: Request, done: u32, inside: bool, mut s: Searcher) needs { capillary.paging.Ahead } {
+    best_parts_first(mut s)
+    let next: u64 = 0
+    while (next < s.parts.len() || !s.waiting.is_empty()) && !s.cut_short {
+        let top = if next < s.parts.len() { s.parts[next].most } else { std.i64.MIN }
         for x in s.waiting { top = std.num.max(top, x.most + x.near) }
         if !request.full_scan && top <= bar(s) { break }
         // Every round waits for the disk twice, so a round should be large, but no block may be read in vain.
         let floor = if top == std.i64.MAX { std.i64.MIN } else { top - WIDEST }
-        while top != std.i64.MAX && top - floor > 40 {
-            let n: u64 = 0
-            for p in s.parts { if p.most >= floor { n += 1 } }
-            if n <= MOST_PARTS { break }
-            floor = top - (top - floor) / 2
+        while top != std.i64.MAX && top - floor > 40 && next + MOST_PARTS < s.parts.len() && s.parts[next + MOST_PARTS].most >= floor { floor = top - (top - floor) / 2 }
+        let end = next
+        while end < s.parts.len() && s.parts[end].most >= floor && (s.parts[end].most > bar(s) || request.full_scan) {
+            s.fetcher.fetch(db.d, db.block_data(s.parts[end].at.to_u64() / capillary.index.BLOCK), capillary.index.MOST_BLOCK)
+            end += 1
         }
-        let kept: u64 = 0
-        s.work += s.parts.len() / 64
-        for p in s.parts {
-            if p.most >= floor && p.most > bar(s) { s.fetcher.fetch(db.d, db.block_data(p.at.to_u64() / capillary.index.BLOCK), capillary.index.MOST_BLOCK) }
-        }
-        for i in 0..s.parts.len() {
-            let p = s.parts[i]
+        while next < end {
+            let p = s.parts[next]
+            next += 1
             if p.most <= bar(s) { continue }
-            if p.most < floor {
-                s.parts[kept] = p
-                kept += 1
-                continue
-            }
             s.work += 4
             // The place of a house is only known after a look at the street.
             let box: Option<capillary.index.Block> = if request.near is .Some(_) && s.numbers.is_empty() { Option.Some(db.block(p.at.to_u64() / capillary.index.BLOCK)) } else { .None }
             for k in p.at.to_u64()..p.end.to_u64() {
                 let doc = posting(db, k, mut s)
+                if inside && !in_ranges(s.ranges, doc) { continue }
                 let standing = block_standing(db, k, mut s)
                 let near = p.near
                 if box is .Some(b) && request.near is .Some(point) { near = near_block(point, db.place(p.at.to_u64() / capillary.index.BLOCK, k % capillary.index.BLOCK, b)) }
@@ -1679,10 +1831,27 @@ priv fn look_at_parts(db: capillary.index.Db, query: [u8], request: Request, don
             }
             if s.cut_short { return }
         }
-        s.parts.truncate(kept)
+        // No block that follows can be good enough any more.
+        if next < s.parts.len() && s.parts[next].most <= bar(s) { next = s.parts.len() }
         judge_waiting(db, query, request, floor, mut s)
     }
     s.waiting.clear()
+}
+
+/// Sorts the noted blocks by the most they can hold.
+priv fn best_parts_first(mut s: Searcher) {
+    if s.parts.len() < 2 { return }
+    s.work += s.parts.len() / 16
+    s.sorting.clear()
+    s.noted.clear()
+    for i in 0..s.parts.len() {
+        let p = s.parts[i]
+        s.noted.push(p)
+        let rank = if p.most == std.i64.MAX { 0 } else { std.num.clamp(1_000_000 - p.most, 1, 2_000_000) }
+        s.sorting.push((rank.to_u64() << 32) | i)
+    }
+    s.sorting.sort_u64()
+    for i in 0..s.sorting.len() { s.parts[i] = s.noted[s.sorting[i] & 0xffff_ffff] }
 }
 
 /// Entry ranges of all areas that hold the word, in order, without overlap, in the wanted countries.
@@ -1753,6 +1922,23 @@ priv fn fit(s: Searcher, w: Word, term: u32) -> u8 {
     if term >= w.from && term < w.to { 2 } else { 0 }
 }
 
+/// Notes in `s.sieve` which terms can fit at all.
+priv fn fill_sieve(mut s: Searcher) {
+    s.sieve = [0u16; 1024]
+    s.open_ended = 0
+    for i in 0..s.words.len() {
+        let w = s.words[i]
+        let bit = 1u16 << i.to_u16()
+        if w.to > w.from { s.open_ended |= bit.to_u32() }
+        if w.exact != NONE { s.sieve[w.exact.to_u64() % 1024] |= bit }
+        for k in 0..w.also.to_u64() { s.sieve[s.also[w.also_at.to_u64() + k].term.to_u64() % 1024] |= bit }
+    }
+}
+
+/// The words that `term` may fit; the others it does not.
+@inline
+priv fn may_fit(s: Searcher, term: u32) -> u32 { s.sieve[term.to_u64() % 1024].to_u32() | s.open_ended }
+
 /// Words that fit an area, as a bit set.
 priv fn area_fits(db: capillary.index.Db, area: u64, mut s: Searcher) -> u32 {
     let id = db.area_id(area)
@@ -1764,7 +1950,10 @@ priv fn area_fits(db: capillary.index.Db, area: u64, mut s: Searcher) -> u32 {
         for i in 1..db.word(list).to_u64() + 1 {
             let word = db.word(list + i * 4)
             let term = db.rank(word)
-            for w in 0..s.words.len() {
+            let left = may_fit(s, term)
+            while left != 0 {
+                let w = left.trailing_zeros().to_u64()
+                left &= left - 1
                 let quality = fit(s, s.words[w], term)
                 if quality == 0 { continue }
                 fits |= 1u32 << w.to_u32()
@@ -1804,6 +1993,7 @@ priv fn look(db: capillary.index.Db, request: Request, id: u32, word: u64, done:
     let points = (word & 0x7ff).to_i64()
     let letters = (word >> 15) & 63
     let bar = bar(s)
+    points += place_points(s, id, id + 1)
     if !request.full_scan && points + most_without(db, done, letters, mut s) + near <= bar { return }
     if kind != capillary.dump.KIND_STREET.to_u32() && request.kinds != 0 && request.kinds & (1u32 << kind) == 0 { return }
     if request.full_scan {
@@ -1915,7 +2105,7 @@ priv fn judge(db: capillary.index.Db, query: [u8], request: Request, id: u32, mo
         s.work += 1
     }
     if s.looked_at & 63 == 1 && std.perf.now_ns() - s.started > request.patience_ns { s.work += MOST_WORK }
-    if s.work > MOST_WORK && !request.full_scan {
+    if s.work > s.allowed && !request.full_scan {
         s.cut_short = true
         return
     }
@@ -1978,8 +2168,10 @@ priv fn judge(db: capillary.index.Db, query: [u8], request: Request, id: u32, mo
             let minor = (word >> 31) == 1
             let quality: u8 = 0
             let fitting = NONE.to_u64()
-            for w in 0..s.words.len() {
-                if taken & (1u32 << w.to_u32()) != 0 { continue }
+            let left = may_fit(s, term) & ~taken
+            while left != 0 {
+                let w = left.trailing_zeros().to_u64()
+                left &= left - 1
                 quality = fit(s, s.words[w], term)
                 if quality == 0 { continue }
                 taken |= 1u32 << w.to_u32()
@@ -2334,6 +2526,15 @@ priv fn kind_wanted(request: Request, kind: u8) -> bool {
     request.kinds == 0 || request.kinds & (1u32 << kind.to_u32()) != 0
 }
 
+/// The most any of the entries `from..to` can get for its country, and for a town or district that is exactly the unfinished word.
+@inline
+priv fn place_points(s: Searcher, from: u32, to: u32) -> i64 {
+    let points: i64 = 0
+    for r in s.home { if r.from < to && from < r.to { points = capillary.rank.HOME_POINTS.to_i64() } }
+    if s.unsure != 0 && touches(s.exactly, from, to) { points += capillary.rank.TOWN_POINTS.to_i64() }
+    points
+}
+
 priv fn at_home(db: capillary.index.Db, area: u64) -> bool {
     let cc = db.area_country(area)
     cc == 0x6465 || cc == 0x6174 || cc == 0x6368
@@ -2345,7 +2546,12 @@ priv fn street_fits(db: capillary.index.Db, s: Searcher, at: u64) -> u32 {
     let fits: u32 = 0
     for t in 0..count {
         let term = db.rank(db.word(at + 12 + t * 4))
-        for w in 0..s.words.len() { if fit(s, s.words[w], term) != 0 { fits |= 1u32 << w.to_u32() } }
+        let left = may_fit(s, term)
+        while left != 0 {
+            let w = left.trailing_zeros()
+            left &= left - 1
+            if fit(s, s.words[w.to_u64()], term) != 0 { fits |= 1u32 << w }
+        }
     }
     fits
 }
@@ -2463,7 +2669,11 @@ priv fn closest_house(db: capillary.index.Db, query: [u8], doc: capillary.index.
         if at == end { return (end - 1, .None) }
         if at == doc.first_house { return (at, .None) }
         let closest = if n.value - db.house(at - 1).value <= db.house(at).value - n.value { at - 1 } else { at }
-        return (closest, if capillary.index.is_plain(query[n.from.to_u64()..n.to.to_u64()], n.value) { between(db, doc, at, n.value) } else { .None })
+        // For "4 b" the place of a 4 would say too much.
+        let land = db.area_country(doc.area)
+        let more = false
+        for other in s.numbers { if other.first == n.first && other.words > 1 && !(other.direction && (land == 0x7573 || land == 0x6361)) { more = true } }
+        return (closest, if !more && capillary.index.is_plain(query[n.from.to_u64()..n.to.to_u64()], n.value) { between(db, doc, at, n.value) } else { .None })
     }
     (NONE, .None)
 }
