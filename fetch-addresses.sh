@@ -56,7 +56,10 @@ COPY (SELECT min(lat::DOUBLE)::DECIMAL(10, 7), arg_min(lon::DOUBLE, (lat::DOUBLE
 TO '$work/$land.tsv.zst' (FORMAT csv, DELIMITER '\t', QUOTE '', ESCAPE '', HEADER false, COMPRESSION zstd);
 EOF
   } | sql -cmd "SET memory_limit = '8GB'" -cmd "SET temp_directory = '$work/tmp'"
-  printf 'end\t%s\n' "$(zstdcat "$work/$land.tsv.zst" | wc -l)" | zstd -q >> "$work/$land.tsv.zst"
-  mv "$work/$land.tsv.zst" "$out/$land.tsv.zst"
+  count=$(zstdcat "$work/$land.tsv.zst" | wc -l)
+  printf 'end\t%s\n' "$count" | zstd -q >> "$work/$land.tsv.zst"
+  # The builder has to know how many there are before it reads them.
+  touch "$out/counts"; { grep -v "^$land"$'\t' "$out/counts" || true; printf '%s\t%s\n' "$land" "$count"; } | sort > "$work/counts"
+  mv "$work/$land.tsv.zst" "$out/$land.tsv.zst"; mv "$work/counts" "$out/counts"
 done
 echo "$release" > "$out/release"

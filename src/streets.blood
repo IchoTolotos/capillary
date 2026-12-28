@@ -145,14 +145,18 @@ pub fn join(rows: capillary.dump.Rows) -> Joined needs { std.tasks.Tasks } {
             text: std.bytes.Bytes.new(),
         }
         let refs = piece_refs(rows, mut keys)
-        let houses: Vec<u64> = []
+        // The key of a house is that of its street. 0 for all that do not look for one any more.
+        let key_of_street: Vec<u32> = Vec.filled(rows.strings.len(), 0u32)
         for i in 0..rows.houses.len() {
-            // "Berg 7" is a house of the village, not one of the "Bergstraße".
-            if house_piece[i] != NONE || (way > 0 && in_village[i]) { continue }
-            if way > 1 && capillary.dump.halves(rows.strings.at(rows.houses[i].street)) is .None { continue }
-            houses.push((key_of(mut keys, rows.strings, rows.houses[i].street).to_u64() << 32) | i)
+            let street = rows.houses[i].street
+            if house_piece[i] != NONE || key_of_street[street.to_u64()] != 0 { continue }
+            if way > 1 && capillary.dump.halves(rows.strings.at(street)) is .None { continue }
+            key_of_street[street.to_u64()] = key_of(mut keys, rows.strings, street)
         }
-        houses.sort_u64()
+        let houses = in_groups(rows.houses.len(), keys.interner.len() + 1) { i =>
+            // "Berg 7" is a house of the village, not one of the "Bergstraße".
+            if house_piece[i] != NONE || (way > 0 && in_village[i]) { 0 } else { key_of_street[rows.houses[i].street.to_u64()].to_u64() }
+        }
         join_by_key(rows, refs, houses, way == 0, mut parent, mut house_piece, mut reach)
         // By the whole name: the "Bergstraße" of Berg is a street.
         if way == 0 { in_village = find_villages(rows, mut keys, houses, house_piece) }
@@ -165,25 +169,39 @@ pub fn join(rows: capillary.dump.Rows) -> Joined needs { std.tasks.Tasks } {
     Joined { piece_street, house_piece, joined, in_village, reach }
 }
 
-/// Pieces and houses that share a key: `refs[from..to]` and `houses[first..last]`.
+/// Numbers by group: those of group `g` are `items[from[g]..from[g + 1]]`, in ascending order.
+pub struct Groups { pub from: Vec<u32>, pub items: Vec<u32> }
+
+/// Puts the numbers below `n` into groups. `group_of` is asked twice for each. A sort would need four times the memory.
+pub fn in_groups(n: u64, groups: u64, group_of: |u64| -> u64) -> Groups {
+    let from: Vec<u32> = Vec.filled(groups + 2, 0u32)
+    for i in 0..n { from[group_of(i) + 2] += 1 }
+    for g in 2..from.len() { from[g] += from[g - 1] }
+    let items: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n {
+        let g = group_of(i) + 1
+        items[from[g].to_u64()] = i.to_u32()
+        from[g] += 1
+    }
+    Groups { from, items }
+}
+
+/// Pieces and houses that share a key: `refs[from..to]` and `houses.items[first..last]`.
 @derive(Copy)
 priv struct Meeting { from: u64, to: u64, first: u64, last: u64 }
 
 /// All meetings, in bundles of about equal work. Without `alone`, only those with houses.
-priv fn meetings(refs: Vec<u64>, houses: Vec<u64>, alone: bool) -> Vec<Vec<Meeting>> {
+priv fn meetings(refs: Vec<u64>, houses: Groups, alone: bool) -> Vec<Vec<Meeting>> {
     let out: Vec<Vec<Meeting>> = []
     let bundle: Vec<Meeting> = []
     let work: u64 = 0
     let from: u64 = 0
-    let last: u64 = 0
     while from < refs.len() {
         let key = refs[from] >> 32
         let to = from
         while to < refs.len() && refs[to] >> 32 == key { to += 1 }
-        let first = last
-        while first < houses.len() && houses[first] >> 32 < key { first += 1 }
-        last = first
-        while last < houses.len() && houses[last] >> 32 == key { last += 1 }
+        let first = houses.from[key].to_u64()
+        let last = houses.from[key + 1].to_u64()
         if alone || last > first {
             bundle.push(Meeting { from, to, first, last })
             work += to - from + last - first
@@ -201,41 +219,48 @@ priv fn meetings(refs: Vec<u64>, houses: Vec<u64>, alone: bool) -> Vec<Vec<Meeti
 /// What the houses and pieces of one bundle have found: pieces of one street, two and two; house and piece.
 priv struct Found { same: Vec<(u32, u32)>, houses: Vec<(u32, u32)>, reach: [u64; 6] }
 
-/// Goes through pieces and houses with the same key. `refs` and `houses` hold `key << 32 | number`, sorted.
+/// Goes through pieces and houses with the same key. `refs` hold `key << 32 | number`, sorted.
 priv fn join_by_key(
-    rows: capillary.dump.Rows, refs: Vec<u64>, houses: Vec<u64>, merge: bool, mut parent: Vec<u32>, mut house_piece: Vec<u32>,
+    rows: capillary.dump.Rows, refs: Vec<u64>, houses: Groups, merge: bool, mut parent: Vec<u32>, mut house_piece: Vec<u32>,
     mut reach: [u64; 6],
 ) needs { std.tasks.Tasks } {
-    let found = std.tasks.par_map_dynamic(meetings(refs, houses, merge), 1) { bundle =>
-        let out = Found { same: [], houses: [], reach: [0, 0, 0, 0, 0, 0] }
-        let cells: Vec<u64> = []
-        for m in bundle {
-            cells.clear()
-            for r in m.from..m.to { enter_cells(rows, refs[r] & 0xffff_ffff, mut cells) }
-            cells.sort_u64()
-            cells.dedup()
-            if merge { merge_pieces(rows, refs.view_of()[m.from..m.to], cells, mut out.same) }
-            for i in m.first..m.last {
-                let h = houses[i] & 0xffff_ffff
-                let (piece, metres) = nearest(rows, cells, rows.houses[h].lat, rows.houses[h].lon)
-                if piece == NONE || metres > JOIN_METRES { continue }
-                out.houses.push((h.to_u32(), piece))
-                let step: u64 = if metres <= 50.0 { 0 } else if metres <= 100.0 { 1 } else if metres <= 200.0 { 2 }
-                    else if metres <= 500.0 { 3 } else if metres <= 1000.0 { 4 } else { 5 }
-                out.reach[step] += 1
+    let all = meetings(refs, houses, merge)
+    // In turns, so that what the threads return stays small.
+    let begin: u64 = 0
+    while begin < all.len() {
+        let end = std.num.min(begin + 1024, all.len())
+        let found = std.tasks.par_map_dynamic(all.view_of()[begin..end], 1) { bundle =>
+            let out = Found { same: [], houses: [], reach: [0, 0, 0, 0, 0, 0] }
+            let cells: Vec<u64> = []
+            for m in bundle {
+                cells.clear()
+                for r in m.from..m.to { enter_cells(rows, refs[r] & 0xffff_ffff, mut cells) }
+                cells.sort_u64()
+                cells.dedup()
+                if merge { merge_pieces(rows, refs.view_of()[m.from..m.to], cells, mut out.same) }
+                for i in m.first..m.last {
+                    let h = houses.items[i].to_u64()
+                    let (piece, metres) = nearest(rows, cells, rows.houses[h].lat, rows.houses[h].lon)
+                    if piece == NONE || metres > JOIN_METRES { continue }
+                    out.houses.push((h.to_u32(), piece))
+                    let step: u64 = if metres <= 50.0 { 0 } else if metres <= 100.0 { 1 } else if metres <= 200.0 { 2 }
+                        else if metres <= 500.0 { 3 } else if metres <= 1000.0 { 4 } else { 5 }
+                    out.reach[step] += 1
+                }
             }
+            out
         }
-        out
-    }
-    for f in found {
-        for x in f.same { let _ = unite(x.0, x.1, mut parent) }
-        for x in f.houses { house_piece[x.0.to_u64()] = x.1 }
-        for i in 0..6 { reach[i] += f.reach[i] }
+        for f in found {
+            for x in f.same { let _ = unite(x.0, x.1, mut parent) }
+            for x in f.houses { house_piece[x.0.to_u64()] = x.1 }
+            for i in 0..6 { reach[i] += f.reach[i] }
+        }
+        begin = end
     }
 }
 
-/// `houses` holds `key << 32 | number`, sorted.
-priv fn find_villages(rows: capillary.dump.Rows, mut keys: Keys, houses: Vec<u64>, house_piece: Vec<u32>) -> Vec<bool> {
+/// `houses`: by key.
+priv fn find_villages(rows: capillary.dump.Rows, mut keys: Keys, houses: Groups, house_piece: Vec<u32>) -> Vec<bool> {
     let villages: Vec<u64> = []
     for i in 0..rows.named.len() {
         let kind = rows.named[i].kind
@@ -249,27 +274,27 @@ priv fn find_villages(rows: capillary.dump.Rows, mut keys: Keys, houses: Vec<u64
     let out: Vec<bool> = Vec.filled(rows.houses.len(), false)
     // The "street" is the town or village of the address itself. Some of them are long.
     let areas = rows.areas
-    for h in houses {
-        let i = h & 0xffff_ffff
+    for key in 1..houses.from.len() - 2 { for h in houses.items.view_of()[houses.from[key].to_u64()..houses.from[key + 1].to_u64()] {
+        let i = h.to_u64()
         if house_piece[i] != NONE { continue }
         let area = areas.at(rows.houses[i].area)
         for part in capillary.dump.CITY..capillary.dump.LOCALITY + 1 {
             let name = std.bytes.load_u32_le(area, (capillary.dump.AREA_NAMES + part * capillary.dump.LANGS) * 4)
-            if name != 0 && key_of(mut keys, rows.strings, name).to_u64() == h >> 32 { out[i] = true }
+            if name != 0 && key_of(mut keys, rows.strings, name).to_u64() == key { out[i] = true }
         }
-    }
+    } }
     let from: u64 = 0
-    for h in houses {
-        let i = h & 0xffff_ffff
+    for key in 1..houses.from.len() - 2 { for h in houses.items.view_of()[houses.from[key].to_u64()..houses.from[key + 1].to_u64()] {
+        let i = h.to_u64()
         if house_piece[i] != NONE || out[i] { continue }
-        while from < villages.len() && villages[from] >> 32 < h >> 32 { from += 1 }
+        while from < villages.len() && villages[from] >> 32 < key { from += 1 }
         let at = from
-        while at < villages.len() && villages[at] >> 32 == h >> 32 && !out[i] {
+        while at < villages.len() && villages[at] >> 32 == key && !out[i] {
             let v = rows.named[villages[at] & 0xffff_ffff]
             out[i] = capillary.geo.distance(rows.houses[i].lat, rows.houses[i].lon, v.lat, v.lon) <= VILLAGE_METRES
             at += 1
         }
-    }
+    } }
     out
 }
 
@@ -282,7 +307,7 @@ priv fn join_alike(rows: capillary.dump.Rows, in_village: Vec<bool>, mut house_p
     let words = capillary.intern.Interner.new(1 << 16)
     let mine = capillary.text.Tokens.new()
     let other = capillary.text.Tokens.new()
-    let houses: Vec<u64> = []
+    let word_of: Vec<u32> = Vec.filled(rows.houses.len(), 0u32)
     for i in 0..rows.houses.len() {
         if house_piece[i] != NONE || in_village[i] { continue }
         mine.clear()
@@ -292,9 +317,9 @@ priv fn join_alike(rows: capillary.dump.Rows, in_village: Vec<bool>, mut house_p
             if mine.token(k).len() < 4 || is_street_word(mine.token(k)) { continue }
             if longest == NONE.to_u64() || mine.token(k).len() > mine.token(longest).len() { longest = k }
         }
-        if longest != NONE.to_u64() { houses.push((words.add(mine.token(longest)).to_u64() << 32) | i) }
+        if longest != NONE.to_u64() { word_of[i] = words.add(mine.token(longest)) }
     }
-    houses.sort_u64()
+    let houses = in_groups(rows.houses.len(), words.len()) { i => word_of[i].to_u64() }
     // Which words a list of names has is worked out once per list.
     let lists: Vec<Vec<u32>> = []
     for n in 0..rows.names.len() { lists.push([]) }
@@ -328,7 +353,7 @@ priv fn join_alike(rows: capillary.dump.Rows, in_village: Vec<bool>, mut house_p
             cells.sort_u64()
             cells.dedup()
             for k in m.first..m.last {
-                let i = houses[k] & 0xffff_ffff
+                let i = houses.items[k].to_u64()
                 mine.clear()
                 capillary.text.tokenize(rows.strings.at(rows.houses[i].street), mut mine)
                 let (piece, metres) = nearest_alike(rows, cells, rows.houses[i].lat, rows.houses[i].lon, mine, mut other)

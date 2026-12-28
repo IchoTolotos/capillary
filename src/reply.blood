@@ -97,10 +97,13 @@ pub fn features(db: capillary.index.Db, hits: Vec<capillary.search.Hit>, lang: u
     // Load all that the hits need at once: first the entries and houses, then the texts they name.
     let strings = db.l.spans[capillary.index.STRINGS].at
     for hit in hits {
-        let (at, len) = db.group(hit.doc)
+        let (at, len) = db.whole_group(hit.doc)
         fetcher.fetch(db.d, at, len)
-        fetcher.fetch(db.d, db.details_at(hit.doc), capillary.index.DETAIL_SIZE)
-        for house in [hit.house, hit.closest] { if house != capillary.search.NONE { fetcher.fetch(db.d, db.house_at(house), capillary.index.HOUSE_SIZE) } }
+        for house in [hit.house, hit.closest] {
+            if house == capillary.search.NONE { continue }
+            let (start, bytes) = db.houses_span(house, 1)
+            fetcher.fetch(db.d, start, bytes)
+        }
     }
     for hit in hits {
         let doc = db.doc(hit.doc)

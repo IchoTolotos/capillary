@@ -36,13 +36,9 @@ pub fn nearest(db: capillary.index.Db, at: capillary.search.Point, limit: u64, k
 }
 
 priv fn load_group(db: capillary.index.Db, doc: u32, mut fetcher: capillary.paging.Fetcher) needs { capillary.paging.Ahead } {
-    let (at, len) = db.group(doc)
+    let (at, len) = db.whole_group(doc)
     fetcher.fetch(db.d, at, len)
 }
-
-/// Entries of the cells of one row, as places in `CELL_HOUSES` or `CELL_DOCS`.
-@derive(Copy)
-priv struct Row { from: u64, to: u64, houses: bool }
 
 priv fn scan(
     db: capillary.index.Db, at: capillary.search.Point, rows: u64, columns: u64, limit: u64, kinds: u32, mut fetcher: capillary.paging.Fetcher,
@@ -54,8 +50,10 @@ priv fn scan(
     // On both sides of the date line.
     if column < columns { sides.push((LAST_COLUMN + column - columns, LAST_COLUMN)) }
     if column + columns > LAST_COLUMN { sides.push((0, column + columns - LAST_COLUMN)) }
-    let wanted: Vec<Row> = []
-    // Every step first says what it will read: the cells, then the lists of what is in them, then the places themselves.
+    // Houses and entries of all cells.
+    let wanted: Vec<(u32, bool)> = []
+    let items: Vec<u64> = []
+    // Every step first says what it will read: the cells, then the places in them.
     for pass in 0..2 {
         for r in row.saturating_sub(rows)..row + rows + 1 { for (left, right) in sides {
             let lo = capillary.index.cell_key(r, left)
@@ -63,99 +61,64 @@ priv fn scan(
             for houses in [true, false] {
                 if houses && kinds != 0 && kinds & 1 == 0 { continue }
                 let (section, guide) = if houses { (capillary.index.CELLS, capillary.index.CELL_GUIDE) } else { (capillary.index.DOC_CELLS, capillary.index.DOC_CELL_GUIDE) }
-                let cells = if houses { db.l.cells } else { db.l.doc_cells }
+                let (from, to) = db.bundles(guide, lo, hi)
                 if pass == 0 {
-                    for key in [lo, hi] {
-                        let (from, to) = cells_near(db, guide, cells, key)
-                        // One more, because the end of a cell is the start of the next.
-                        fetcher.fetch(db.d, db.l.spans[section].at + from * 16, (std.num.min(to + 1, cells) - from) * 16)
-                    }
+                    let (start, len) = db.bundles_span(guide, section, from, to)
+                    fetcher.fetch(db.d, start, len)
                     continue
                 }
-                let all = if houses { db.l.houses } else { db.l.spans[capillary.index.CELL_DOCS].len / 4 }
-                let start = first_cell(db, section, guide, cells, lo)
-                let end = first_cell(db, section, guide, cells, hi)
-                let from = if start < cells { db.u64_at(section, start * 2 + 1) } else { all }
-                let to = if end < cells { db.u64_at(section, end * 2 + 1) } else { all }
-                if from == to { continue }
-                wanted.push(Row { from, to, houses })
-                fetcher.fetch(db.d, db.l.spans[if houses { capillary.index.CELL_HOUSES } else { capillary.index.CELL_DOCS }].at + from * 4, (to - from) * 4)
+                items.clear()
+                for b in from..to { capillary.index.unpack_cells(db.d, db.l.spans[section].at, db.u64_at(guide, b), lo, hi, mut items) }
+                for x in items { wanted.push(((x & ((1u64 << capillary.index.CELL_NUMBER_BITS) - 1)).to_u32(), houses)) }
             }
         } }
     }
-    for w in wanted {
-        for i in w.from..w.to {
-            if w.houses {
-                let house = db.u32_at(capillary.index.CELL_HOUSES, i)
-                fetcher.fetch(db.d, db.house_at(house), capillary.index.HOUSE_SIZE)
+    for (id, is_house) in wanted {
+        if is_house {
+            let (start, len) = db.houses_span(id, 1)
+            fetcher.fetch(db.d, start, len)
+        } else {
+            load_group(db, id, mut fetcher)
+        }
+    }
+    for (id, is_house) in wanted {
+        if is_house {
+            let h = db.house(id)
+            let metres = capillary.geo.distance(at.lat, at.lon, h.lat, h.lon)
+            // An object with two tags is in the map data twice. One with several numbers ("121;123") is several houses.
+            let twice = false
+            for f in found {
+                // Houses of a register have no id of the map.
+                if h.osm == 0 || f.house == capillary.search.NONE { continue }
+                let other = db.house(f.house)
+                if other.osm == h.osm && other.number == h.number { twice = true }
+            }
+            if twice { continue }
+            insert(mut found, limit, Near { metres, doc: capillary.search.NONE, house: id })
+            continue
+        }
+        let e = db.entry(id)
+        if kinds != 0 && kinds & (1u32 << e.kind.to_u32()) == 0 { continue }
+        let metres = capillary.geo.distance(at.lat, at.lon, e.lat, e.lon)
+        let own = db.doc(id)
+        // A café with its own number is stored as a house and as a café. The café says more.
+        let twin = false
+        for f in 0..found.len() {
+            let house = found[f].house
+            if house == capillary.search.NONE {
+                let other = db.doc(found[f].doc)
+                if other.osm != own.osm || other.number != own.number { continue }
             } else {
-                let doc = db.u32_at(capillary.index.CELL_DOCS, i)
-                load_group(db, doc, mut fetcher)
-                fetcher.fetch(db.d, db.details_at(doc), capillary.index.DETAIL_SIZE)
+                let other = db.house(house)
+                if other.osm != own.osm || other.number != own.number { continue }
             }
+            if house != capillary.search.NONE { found[f] = Near { metres: found[f].metres, doc: id, house: capillary.search.NONE } }
+            twin = true
+            break
         }
+        if twin { continue }
+        insert(mut found, limit, Near { metres, doc: id, house: capillary.search.NONE })
     }
-    for w in wanted {
-        for i in w.from..w.to {
-            if w.houses {
-                let id = db.u32_at(capillary.index.CELL_HOUSES, i)
-                let h = db.house(id)
-                let metres = capillary.geo.distance(at.lat, at.lon, h.lat, h.lon)
-                // An object with two tags is in the map data twice. One with several numbers ("121;123") is several houses.
-                let twice = false
-                for f in found {
-                    if f.house == capillary.search.NONE { continue }
-                    let other = db.house(f.house)
-                    // Houses of a register have no number of the map.
-                    if h.osm != 0 && other.osm == h.osm && other.number == h.number { twice = true }
-                }
-                if twice { continue }
-                insert(mut found, limit, Near { metres, doc: capillary.search.NONE, house: id })
-                continue
-            }
-            let id = db.u32_at(capillary.index.CELL_DOCS, i)
-            let e = db.entry(id)
-            if kinds != 0 && kinds & (1u32 << e.kind.to_u32()) == 0 { continue }
-            let metres = capillary.geo.distance(at.lat, at.lon, e.lat, e.lon)
-            let osm = db.doc(id).osm
-            // A café with its own number is stored as a house and as a café. The café says more.
-            let twin = false
-            for f in 0..found.len() {
-                let house = found[f].house
-                if house == capillary.search.NONE {
-                    if db.doc(found[f].doc).osm != osm || db.doc(found[f].doc).number != db.doc(id).number { continue }
-                } else {
-                    let other = db.house(house)
-                    if other.osm != osm || other.number != db.doc(id).number { continue }
-                }
-                if house != capillary.search.NONE { found[f] = Near { metres: found[f].metres, doc: id, house: capillary.search.NONE } }
-                twin = true
-                break
-            }
-            if twin { continue }
-            insert(mut found, limit, Near { metres, doc: id, house: capillary.search.NONE })
-        }
-    }
-}
-
-/// The cells among which the first one from `key` on is, by the guide alone.
-priv fn cells_near(db: capillary.index.Db, guide: u64, cells: u64, key: u64) -> (u64, u64) {
-    let lo: u64 = 0
-    let hi = db.l.spans[guide].len / 8
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if db.u64_at(guide, mid) < key { lo = mid + 1 } else { hi = mid }
-    }
-    (lo.saturating_sub(1) * capillary.index.CELL_STEP, std.num.min(lo * capillary.index.CELL_STEP, cells))
-}
-
-priv fn first_cell(db: capillary.index.Db, section: u64, guide: u64, cells: u64, key: u64) -> u64 {
-    let (lo, hi) = cells_near(db, guide, cells, key)
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if db.u64_at(section, mid * 2) < key { lo = mid + 1 } else { hi = mid }
-    }
-    lo
 }
 
 priv fn insert(mut found: Vec<Near>, limit: u64, n: Near) {

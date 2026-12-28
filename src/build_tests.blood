@@ -15,16 +15,17 @@ priv fn packed(docs: Vec<u32>) -> Vec<u32> {
     file.push_bytes(blocks.bytes)
     file.push_bytes(blocks.data)
     let d = file.view_of()
-    let db = capillary.index.Db { d, l: capillary.index.Layout { spans, docs: 0, terms: 0, houses: 0, cells: 0, doc_cells: 0, term_bits: 0, beginnings: 0 } }
+    let db = capillary.index.Db { d, l: capillary.index.Layout { spans, docs: 0, terms: 0, houses: 0, term_bits: 0, beginnings: 0 } }
     let out: Vec<u32> = []
     let block: [u32; 64] = [0u32; 64]
-    let standings: [u64; 64] = [0u64; 64]
+    let standings = capillary.index.Standings.none()
     for i in 0..docs.len() {
         if i % 64 == 0 {
-            db.unpack(i / 64, mut block, mut standings)
+            db.unpack(i / 64, mut block)
+            standings.open(d, db.block_data(i / 64))
             assert db.block_first(i / 64) == docs[i]
         }
-        assert standings[i % 64] == docs[i].to_u64() * 0x101 & 0xff_ffff_ffff
+        assert standings.get(d, i % 64) == docs[i].to_u64() * 0x101 & 0xff_ffff_ffff
         let b = db.block(i / 64)
         let place = db.place(i / 64, i % 64, b)
         assert place.west <= x_of(docs[i]) && place.east >= x_of(docs[i]) && place.east - place.west < 256 && place.south == 7
@@ -97,8 +98,8 @@ test "every entry finds its area and its houses" {
         assert places == 300 && entries == report.docs && entries < db.l.docs && houses == report.houses && houses == db.l.houses
         // Denmark begins with a new group, and nothing is left behind.
         assert db.l.spans[capillary.index.COUNTRIES].len == 2 * capillary.index.COUNTRY_WORDS * 4
-        assert db.u32_at(capillary.index.COUNTRIES, 10) == 0x646b && db.u32_at(capillary.index.COUNTRIES, 11) % 64 == 0
-        assert db.u32_at(capillary.index.COUNTRIES, 12).to_u64() == db.l.docs
+        assert db.u32_at(capillary.index.COUNTRIES, 8) == 0x646b && db.u32_at(capillary.index.COUNTRIES, 9) % 64 == 0
+        assert db.u32_at(capillary.index.COUNTRIES, 10).to_u64() == db.l.docs
         assert !std.sys.Fs.exists("test.geo.parts")?
     }
 }

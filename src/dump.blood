@@ -79,7 +79,6 @@ pub struct House {
     pub area: u32,
     pub lat: i32,
     pub lon: i32,
-    pub osm: u64,
     pub number: u32,
 }
 
@@ -119,6 +118,8 @@ pub struct Rows {
     pub pieces: Vec<Piece>,
     pub points: Vec<i32>,
     pub houses: Vec<House>,
+    /// Type and id of every house of the map. Those of a register come after them and have none.
+    pub house_osm: Vec<u64>,
     pub counts: Counts,
     /// Lines that are no places.
     pub other_lines: u64,
@@ -136,11 +137,16 @@ pub fn Rows.new(slots: u64) -> Rows {
         pieces: [],
         points: [],
         houses: [],
+        house_osm: [],
         counts: Counts {},
         other_lines: 0,
         mixed_lines: 0,
     }
 }
+
+/// Type and id of a house, or 0.
+@inline
+pub fn Rows.osm(rows: Rows, house: u64) -> u64 { if house < rows.house_osm.len() { rows.house_osm[house] } else { 0 } }
 
 pub fn add_counts(mut to: Counts, c: Counts) {
     to.places += c.places
@@ -372,7 +378,8 @@ priv fn read_place(mut pull: std.json.Pull, wanted: Vec<bool>, mut rows: Rows, m
     }
     if number != 0 && kind != KIND_STREET {
         if street != 0 {
-            rows.houses.push(House { street, area, lat, lon, osm, number })
+            rows.houses.push(House { street, area, lat, lon, number })
+            rows.house_osm.push(osm)
             rows.counts.houses += 1
         } else {
             rows.counts.houses_without_street += 1
@@ -599,6 +606,7 @@ pub fn merge(mut all: Rows, part: Rows) {
             street: strings[h.street.to_u64()], area: areas[h.area.to_u64()], number: strings[h.number.to_u64()], ..h
         })
     }
+    all.house_osm.append_copy(part.house_osm)
     all.land = part.land
     add_counts(mut all.counts, part.counts)
 }

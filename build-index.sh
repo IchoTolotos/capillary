@@ -28,8 +28,11 @@ read_dump "$1" | CAPILLARY_DOCKER_ARGS="--memory=22g --memory-swap=22g" ./run.sh
   trap '\''for j in $(jobs -p); do kill "$j" 2>/dev/null || true; done; rm -rf "$new" "$new.part" "$new.parts" "$new.countries.tsv" "$new.joins.tsv" "$pipes"'\'' EXIT
   # Bash waits for the build before it obeys, but then the old index stays.
   trap "exit 130" INT TERM
+  : > "$pipes/counts"
   for file in /data/addresses/*.tsv.zst; do
     [[ -e $file ]] || continue
+    # How many addresses every register has. Without this file there is no build.
+    [[ -s $pipes/counts ]] || cp /data/addresses/counts "$pipes/counts"
     pipe=$pipes/$(basename "$file" .zst); mkfifo "$pipe"
     zstdcat "$file" > "$pipe" &
   done

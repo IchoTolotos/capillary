@@ -6,12 +6,14 @@
 namespace capillary.index
 
 pub const MAGIC: u64 = 0x3158_4449_4f45_4753 // "SGEOIDX1"
-pub const VERSION: u32 = 10
+pub const VERSION: u32 = 11
 pub const HEADER: u64 = 4096
 /// Where the date of the map data is in the header.
 pub const DATE_AT: u64 = 1024
+/// How many houses there are, each once.
+pub const HOUSES_TOTAL_AT: u64 = 24
 
-/// Entries, houses and details have no section: those of every country lie together, between header and sections.
+/// Entries with their details, and houses, have no section: those of every country lie together, between header and sections.
 ///
 /// Section numbers. The header holds offset and length of each. First the guides.
 /// First term of every page of `TERMS`: its number, the end of its text, its text.
@@ -24,42 +26,44 @@ pub const ENTRIES_AT: u64 = 3
 pub const BLOCKS: u64 = 4
 /// Common beginnings ("s", "ha") with an own list of entries in `POSTINGS`.
 pub const BEGINNINGS: u64 = 5
-/// Every country in the order of the entries: code, first entry and the one after the last, the same for houses, a
-/// free word, then where its details and houses are in the file.
+/// Every country in the order of the entries: code, first entry and the one after the last, the same for houses, its first
+/// place in `HOUSES_AT`, then where its houses are in the file.
 pub const COUNTRIES: u64 = 6
 /// Where the entries of every beginning of a hash start in `TYPOS`.
 pub const TYPOS_AT: u64 = 7
 /// First house of every group of 64 entries.
 pub const FIRST_HOUSE: u64 = 8
-/// Every 256th cell of `CELLS` and `DOC_CELLS`.
-pub const CELL_GUIDE: u64 = 9
-pub const DOC_CELL_GUIDE: u64 = 10
+/// Where every block of 64 houses begins, counted from the first of its country, and where the last one ends.
+pub const HOUSES_AT: u64 = 9
+/// The same for every group in `STANDINGS`.
+pub const STANDINGS_AT: u64 = 10
+/// The first cell of every bundle in `CELLS` and `DOC_CELLS`, and where the bundle is.
+pub const CELL_GUIDE: u64 = 11
+pub const DOC_CELL_GUIDE: u64 = 12
 /// House numbers; tags; streets as addresses write them.
-pub const STRINGS: u64 = 11
+pub const STRINGS: u64 = 13
 /// Entries number the terms in the order in which the builder met them. This says where each is in the alphabet.
-pub const RANKS: u64 = 12
+pub const RANKS: u64 = 14
 /// All terms in pages of 4 KB, each with the numbers a search needs of it.
-pub const TERMS: u64 = 13
-pub const POSTINGS: u64 = 14
+pub const TERMS: u64 = 15
+pub const POSTINGS: u64 = 16
 /// For every term, the entry ranges of all areas that hold it.
-pub const AREA_RANGES: u64 = 15
-pub const TYPOS: u64 = 16
-/// Eight bytes per entry: importance and kind points (11 bits), kind (4 bits), letters of the shortest
+pub const AREA_RANGES: u64 = 17
+pub const TYPOS: u64 = 18
+/// For every entry: importance and kind points (11 bits), kind (4 bits), letters of the shortest
 /// name (6 bits), what kind of place it is (4 bits), marks of its words (15 bits). For going through whole ranges of entries.
-pub const STANDINGS: u64 = 17
+pub const STANDINGS: u64 = 19
 /// House and street, for houses whose address writes the street differently than the map does.
-pub const OWN_STREETS: u64 = 18
-pub const CELLS: u64 = 19
-pub const CELL_HOUSES: u64 = 20
-pub const DOC_CELLS: u64 = 21
-pub const CELL_DOCS: u64 = 22
+pub const OWN_STREETS: u64 = 20
+/// Houses and named places by grid cell.
+pub const CELLS: u64 = 21
+pub const DOC_CELLS: u64 = 22
 pub const SECTIONS: u64 = 23
 /// Sections before this one are guides.
-pub const GUIDES: u64 = 13
+pub const GUIDES: u64 = 15
 
 pub const BLOCK: u64 = 64
 pub const BLOCK_SIZE: u64 = 24
-pub const CELL_STEP: u64 = 256
 /// In the width of a block: the numbers as they are, not their distances.
 pub const RAW: u8 = 0x80
 
@@ -77,15 +81,13 @@ pub const ENTRY_WORDS: u64 = 7
 /// Number, country, postcode, three lists of terms, six names. Names and lists lie in the same group.
 pub const AREA_WORDS: u64 = 12
 pub const AREA_PART_COUNTRY: u64 = capillary.dump.PARTS
-pub const DETAIL_SIZE: u64 = 28
-pub const HOUSE_SIZE: u64 = 24
 /// In the string number of a house: its address writes the street differently.
 pub const OWN_STREET: u32 = 0x8000_0000
 /// In the string number of a house: listed once more, by its second number.
 pub const SECOND_NUMBER: u32 = 0x4000_0000
 
 /// Words of a country in `COUNTRIES`.
-pub const COUNTRY_WORDS: u64 = 10
+pub const COUNTRY_WORDS: u64 = 8
 
 /// Place and length of a group of entries, both a multiple of eight, in one number.
 pub fn group_word(at: u64, len: u64) -> u64 {
@@ -135,8 +137,6 @@ pub struct Layout {
     pub docs: u64,
     pub terms: u64,
     pub houses: u64,
-    pub cells: u64,
-    pub doc_cells: u64,
     pub term_bits: u32,
     pub beginnings: u64,
 }
@@ -176,31 +176,34 @@ pub fn read_layout(d: [u8]) -> Layout fails { BadIndex } {
     }
     // Lists that belong together must have fitting lengths. A file that was cut or comes from another version of
     // the builder stops here, not in the middle of a search.
-    let docs = spans[STANDINGS].len / 8
+    let row_size = COUNTRY_WORDS * 4
+    let countries = spans[COUNTRIES].len / row_size
+    if countries == 0 || spans[COUNTRIES].len % row_size != 0 { fail BadIndex.Header }
+    let docs = std.bytes.load_u32_le(d, spans[COUNTRIES].at + (countries - 1) * row_size + 8).to_u64()
+    let groups = (docs + BLOCK - 1) / BLOCK
     let pages = spans[TERMS].len / PAGE
     let ok = spans[TERMS].len % PAGE == 0 && spans[TERMS].at % PAGE == 0
         && spans[TERM_FIRST].len == (pages + 1) * 4 && spans[TERM_GUIDE_AT].len == (pages + 1) * 4
-        && spans[ENTRIES_AT].len == (docs + BLOCK - 1) / BLOCK * 8 && spans[FIRST_HOUSE].len == spans[ENTRIES_AT].len / 2 + 4
-        && spans[COUNTRIES].len % (COUNTRY_WORDS * 4) == 0
-        && spans[CELL_GUIDE].len == (spans[CELLS].len / 16 + CELL_STEP - 1) / CELL_STEP * 8 && spans[DOC_CELL_GUIDE].len == (spans[DOC_CELLS].len / 16 + CELL_STEP - 1) / CELL_STEP * 8
+        && spans[ENTRIES_AT].len == groups * 8 && spans[FIRST_HOUSE].len == (groups + 1) * 4 && spans[STANDINGS_AT].len == (groups + 1) * 4
         && spans[TYPOS_AT].len == (TYPO_BUCKETS + 1) * 4
     if !ok { fail BadIndex.Header }
-    for k in 0..spans[COUNTRIES].len / (COUNTRY_WORDS * 4) {
-        let row = d[spans[COUNTRIES].at + k * COUNTRY_WORDS * 4..spans[COUNTRIES].at + (k + 1) * COUNTRY_WORDS * 4]
-        for x in [(4u64, 24u64, DETAIL_SIZE), (12u64, 32u64, HOUSE_SIZE)] {
-            let from = std.bytes.load_u32_le(row, x.0).to_u64()
-            let to = std.bytes.load_u32_le(row, x.0 + 4).to_u64()
-            let at = std.bytes.load_u64_le(row, x.1)
-            if from > to || at > total || (to - from) * x.2 > total - at { fail BadIndex.Header }
-        }
+    let blocks: u64 = 0
+    for k in 0..countries {
+        let row = d[spans[COUNTRIES].at + k * row_size..spans[COUNTRIES].at + (k + 1) * row_size]
+        let from = std.bytes.load_u32_le(row, 12).to_u64()
+        let to = std.bytes.load_u32_le(row, 16).to_u64()
+        if std.bytes.load_u32_le(row, 4) > std.bytes.load_u32_le(row, 8) || from > to || std.bytes.load_u32_le(row, 20).to_u64() != blocks { fail BadIndex.Header }
+        blocks += (to - from + BLOCK - 1) / BLOCK + 1
+        if spans[HOUSES_AT].len < blocks * 4 { fail BadIndex.Header }
+        let at = std.bytes.load_u64_le(row, 24)
+        if at > total || std.bytes.load_u32_le(d, spans[HOUSES_AT].at + (blocks - 1) * 4).to_u64() > total - at { fail BadIndex.Header }
     }
+    if spans[HOUSES_AT].len != blocks * 4 { fail BadIndex.Header }
     let terms = std.bytes.load_u32_le(d, spans[TERM_FIRST].at + pages * 4).to_u64()
     if spans[RANKS].len != terms * 4 { fail BadIndex.Header }
     Layout {
         spans, docs, terms,
-        houses: spans[CELL_HOUSES].len / 4,
-        cells: spans[CELLS].len / 16,
-        doc_cells: spans[DOC_CELLS].len / 16,
+        houses: std.bytes.load_u64_le(d, HOUSES_TOTAL_AT),
         term_bits: bits_for(terms),
         beginnings: spans[BEGINNINGS].len / 16,
     }
@@ -249,7 +252,7 @@ pub fn Db.rank(db: Db, word: u32) -> u32 { db.u32_at(RANKS, (word & TERM_MASK).t
 
 /// Where in `COUNTRIES` the last country is whose word `which` is not above `id`.
 @inline
-priv fn Db.country_row(db: Db, which: u64, id: u32) -> u64 {
+pub fn Db.country_row(db: Db, which: u64, id: u32) -> u64 {
     let at = db.l.spans[COUNTRIES].at
     let lo: u64 = 0
     let n = db.l.spans[COUNTRIES].len / (COUNTRY_WORDS * 4)
@@ -259,18 +262,6 @@ priv fn Db.country_row(db: Db, which: u64, id: u32) -> u64 {
         n -= half
     }
     at + lo * COUNTRY_WORDS * 4
-}
-
-/// Where the details of an entry are.
-pub fn Db.details_at(db: Db, id: u32) -> u64 {
-    let row = db.country_row(1, id)
-    std.bytes.load_u64_le(db.d, row + 24) + (id - db.word(row + 4)).to_u64() * DETAIL_SIZE
-}
-
-/// Where a house is. All houses of an entry lie together.
-pub fn Db.house_at(db: Db, id: u32) -> u64 {
-    let row = db.country_row(3, id)
-    std.bytes.load_u64_le(db.d, row + 32) + (id - db.word(row + 12)).to_u64() * HOUSE_SIZE
 }
 
 /// Whether there is an entry with this number. Every country begins with a new group, so the last group of the one
@@ -347,14 +338,11 @@ pub fn Db.entry(db: Db, id: u32) -> Entry {
 /// Everything about an entry; only for those that are shown.
 pub fn Db.doc(db: Db, id: u32) -> Doc {
     let e = db.entry(id)
-    let at = db.details_at(id)
-    let d = db.d[at..at + DETAIL_SIZE]
+    let more = db.details(id, e.lat, e.lon)
     Doc {
         lat: e.lat, lon: e.lon, area: e.area, names: e.names, first_house: e.first_house, houses: e.houses,
         importance: e.importance, kind: e.kind, village: e.standing & VILLAGE != 0, street: e.street, beside: e.beside,
-        osm: std.bytes.load_u64_le(d, 0), tag: std.bytes.load_u32_le(d, 8), number: e.number,
-        west: std.bytes.load_u32_le(d, 12).to_i32(), north: std.bytes.load_u32_le(d, 16).to_i32(),
-        east: std.bytes.load_u32_le(d, 20).to_i32(), south: std.bytes.load_u32_le(d, 24).to_i32(),
+        osm: more.osm, tag: more.tag, number: e.number, west: more.west, north: more.north, east: more.east, south: more.south,
     }
 }
 
@@ -383,22 +371,6 @@ pub fn Db.area_terms(db: Db, area: u64, list: u64) -> u64 { db.of_area(area, 3 +
 pub fn Db.area_part(db: Db, area: u64, part: u64, lang: u64) -> u64 {
     let four = db.of_area(area, 6 + part)
     four - db.word(four + lang * 4).to_u64() * 4
-}
-
-@derive(Copy)
-pub struct House { pub lat: i32, pub lon: i32, pub value: u32, pub number: u32, pub own_street: bool, pub osm: u64 }
-
-pub fn Db.house(db: Db, id: u32) -> House {
-    let at = db.house_at(id)
-    let d = db.d[at..at + HOUSE_SIZE]
-    let number = std.bytes.load_u32_le(d, 12)
-    House {
-        lat: std.bytes.load_u32_le(d, 0).to_i32(),
-        lon: std.bytes.load_u32_le(d, 4).to_i32(),
-        value: std.bytes.load_u32_le(d, 8),
-        number: number & ~(OWN_STREET | SECOND_NUMBER), own_street: number & OWN_STREET != 0,
-        osm: std.bytes.load_u64_le(d, 16),
-    }
 }
 
 /// The last page of `TERMS` whose first term fits `low`; the first page if none does.
@@ -510,9 +482,6 @@ pub fn Db.beginning(db: Db, text: [u8]) -> Option<Span> {
     .Some(Span { at, len: db.u32_at(BEGINNINGS, lo * 4 + 3).to_u64() - at })
 }
 
-@inline
-pub fn Db.standing(db: Db, doc: u32) -> u64 { db.u64_at(STANDINGS, doc.to_u64()) }
-
 /// The first entry of a block of postings.
 @inline
 pub fn Db.block_first(db: Db, i: u64) -> u32 { db.word(db.l.spans[BLOCKS].at + i * BLOCK_SIZE + 16) }
@@ -521,20 +490,25 @@ pub fn Db.block_first(db: Db, i: u64) -> u32 { db.word(db.l.spans[BLOCKS].at + i
 @inline
 pub fn Db.block_data(db: Db, i: u64) -> u64 { db.l.spans[POSTINGS].at + db.word(db.l.spans[BLOCKS].at + i * BLOCK_SIZE + 20).to_u64() * 8 }
 
-/// The most bytes a block takes.
-pub const MOST_BLOCK: u64 = (BLOCK * 32 + BLOCK * STANDING_BITS) / 8 + 1 + BLOCK * 2 + 8
+/// The most bytes a block takes: its standings, distances and places.
+pub const MOST_BLOCK: u64 = (STANDING_BITS * 2 + BLOCK * STANDING_BITS + BLOCK * 32 + BLOCK * 16) / 8 + 8
 
 /// A block divides its box into at most 256 columns or rows, each a power of two wide: the exponent for one side.
 pub fn cell_bits(from: u16, to: u16) -> u32 { bits_for((to.to_u64().saturating_sub(from.to_u64()) >> 8) + 1) }
 
+/// So many bits hold the number of a column or row.
+pub fn place_bits(from: u16, to: u16) -> u32 { std.num.min(bits_for(to.to_u64().saturating_sub(from.to_u64()) + 1), 8) }
+
 /// The part of the block's box in which entry `k` of block `i` itself lies, without its houses.
 pub fn Db.place(db: Db, i: u64, k: u64, b: Block) -> Block {
     let bits = (db.d[db.l.spans[BLOCKS].at + i * BLOCK_SIZE + 3] & ~RAW).to_u64()
-    let at = db.block_data(i) + ((BLOCK - 1) * bits + BLOCK * STANDING_BITS + 7) / 8 + k * 2
+    let at = db.block_data(i)
+    let (wide, high) = (place_bits(b.west, b.east).to_u64(), place_bits(b.south, b.north).to_u64())
+    let bit = standings_size(db.d, at) + (BLOCK - 1) * bits + k * (wide + high)
     let x = cell_bits(b.west, b.east)
     let y = cell_bits(b.south, b.north)
-    let west = b.west.to_u32() + (db.d[at].to_u32() << x)
-    let south = b.south.to_u32() + (db.d[at + 1].to_u32() << y)
+    let west = b.west.to_u32() + (bits_at(db.d, at, bit, wide).to_u32() << x)
+    let south = b.south.to_u32() + (bits_at(db.d, at, bit + wide, high).to_u32() << y)
     Block {
         west: west.to_u16(), south: south.to_u16(),
         east: std.num.min(west + (1u32 << x) - 1, b.east.to_u32()).to_u16(), north: std.num.min(south + (1u32 << y) - 1, b.north.to_u32()).to_u16(),
@@ -542,26 +516,21 @@ pub fn Db.place(db: Db, i: u64, k: u64, b: Block) -> Block {
     }
 }
 
-/// Unpacks the entries of a block and their standings. After the end of the last list, they hold nonsense.
-pub fn Db.unpack(db: Db, i: u64, mut docs: [u32; 64], mut standings: [u64; 64]) {
+/// Unpacks the entries of a block. After the end of the last list, they are nonsense.
+pub fn Db.unpack(db: Db, i: u64, mut docs: [u32; 64]) {
     let head = db.l.spans[BLOCKS].at + i * BLOCK_SIZE
     let width = db.d[head + 3]
     let bits = (width & ~RAW).to_u64()
-    let mask = (1u64 << bits) - 1
     let from = db.block_data(i)
+    let at = standings_size(db.d, from)
     let last = db.word(head + 16)
     let ordered = width & RAW == 0
     docs[0] = last
-    let at: u64 = 0
     for k in 1..64 {
-        let x = ((std.bytes.load_u64_le(db.d, from + at / 8) >> (at % 8)) & mask).to_u32()
+        let x = bits_at(db.d, from, at, bits).to_u32()
         at += bits
         last = if ordered { last.wrapping_add(x).wrapping_add(1) } else { x }
         docs[k] = last
-    }
-    for k in 0..64 {
-        standings[k] = ((std.bytes.load_u64_le(db.d, from + at / 8) >> (at % 8)) & ((1u64 << STANDING_BITS) - 1))
-        at += STANDING_BITS
     }
 }
 
@@ -611,8 +580,6 @@ pub fn cell_column(lon: i32) -> u64 { std.num.max((lon.to_i64() + 1_800_000_000)
 
 /// The easternmost column, 180 degrees.
 pub const LAST_COLUMN: u64 = 180_000
-/// A number of a house or an entry has so many bits beside its cell. A cell needs the other 34.
-pub const CELL_NUMBER_BITS: u32 = 30
 
 /// Row by row, from west to east.
 @inline

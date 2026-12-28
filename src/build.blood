@@ -126,11 +126,19 @@ priv const P_BESIDE: u64 = 3
 priv const P_RANGES: u64 = 4
 /// 20 bytes per entry: standing, box of the entry with its houses, its own point.
 priv const P_GLANCES: u64 = 5
-/// `cell << 30 | number` of every named place, sorted.
+/// Named places and houses by grid cell, in the form of the index but in several runs, see `CellRuns`.
 priv const P_DOC_CELLS: u64 = 6
+priv const P_HOUSE_CELLS: u64 = 7
 
 priv const GLANCE_SIZE: u64 = 20
 priv const SUM_WORDS: u64 = 5
+
+/// Sorted runs of packed grid cells in a section of a part.
+pub struct CellRuns {
+    /// First bundle of every run in `guide`, and where the run begins in the section; at the end how many bundles there are.
+    runs: Vec<(u64, u64)>,
+    guide: Vec<u64>,
+}
 
 /// What is taken in the index so far. One country after another books its share.
 pub struct Ledger {
@@ -145,19 +153,29 @@ pub struct Ledger {
     docs: u64,
     areas: u64,
     houses: u64,
-    /// The sections `ENTRIES_AT` and `FIRST_HOUSE`.
+    /// The sections `ENTRIES_AT`, `FIRST_HOUSE` and `HOUSES_AT`.
     groups: Vec<u64>,
     first_house: Vec<u32>,
+    houses_at: Vec<u32>,
 }
 
 pub fn Ledger.new() -> Ledger {
     let texts = std.bytes.Bytes.new()
     // Number 0 is the empty text.
     texts.push_u16_le(0)
-    Ledger {
-        terms: capillary.intern.Interner.new(1 << 16), strings: capillary.intern.Interner.new(1 << 16), texts, text_at: [0],
-        at: capillary.index.HEADER, docs: 0, areas: 0, houses: 0, groups: [], first_house: [],
+    let ledger = Ledger {
+        terms: capillary.intern.Interner.new(1 << 16), strings: capillary.intern.Interner.new(1 << 18), texts, text_at: [0],
+        at: capillary.index.HEADER, docs: 0, areas: 0, houses: 0, groups: [], first_house: [], houses_at: [],
     }
+    // Then come the plain house numbers, so that a house needs to name none of them.
+    let digits = std.bytes.Bytes.new()
+    for value in 0..capillary.index.PLAIN_NUMBERS {
+        digits.clear()
+        digits.push_u64(value.to_u64())
+        let at = ledger.text(digits)
+        assert at == capillary.index.plain_string(value)
+    }
+    ledger
 }
 
 /// The number of a text of `STRINGS`: where it begins.
@@ -195,16 +213,20 @@ pub struct Part {
     pub counts: capillary.dump.Counts,
     pub joined: u64,
     pub in_village: u64,
-    /// First entry and house, and where houses and details are in the index.
+    /// First entry and house, and where the houses are in the index.
     pub doc: u64,
     pub house: u64,
     pub houses_at: u64,
-    pub details_at: u64,
+    /// Its first place in `HOUSES_AT`.
+    pub house_blocks: u64,
+    pub doc_cells: CellRuns,
+    pub house_cells: CellRuns,
     /// House, and its street in `STRINGS`, for houses that write it in their own way.
     pub own: Vec<(u32, u32)>,
     /// Lines for the report about joined houses.
     pub sample: std.bytes.Bytes,
     pub register: capillary.registers.Tally,
+    pub room: u64,
 }
 
 /// Everything about the entries of a country, for `make_groups`.
@@ -249,8 +271,10 @@ pub struct Prepared {
     /// Terms in alphabetical order.
     by_text: Vec<u32>,
     strings: Strings,
-    /// How many words every group of entries has.
-    sizes: Vec<u32>,
+    /// How many words every group of entries has, without and with its details.
+    sizes: Vec<(u32, u32)>,
+    /// Where every block of houses begins, counted from the first, and where the last one ends.
+    blocks: Vec<u32>,
     /// Where every bundle of groups goes.
     begin: Vec<u64>,
     numbers: Numbers,
@@ -261,15 +285,17 @@ pub struct Prepared {
 priv const BUNDLE: u64 = 256
 
 /// Writes the part of a country to `path`. `land`: the numbers of the names of the country. `register`: the file with the
-/// addresses of its official register, or "".
-pub fn prepare(move rows: capillary.dump.Rows, land: [u32; 4], path: str, turn: u64, register: str) -> Prepared
+/// addresses of its official register, or "". `room`: how much of `MOST_PLACES` it takes.
+pub fn prepare(move rows: capillary.dump.Rows, land: [u32; 4], path: str, turn: u64, register: str, room: u64) -> Prepared
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, capillary.registers.BadRegister }
 {
     let known = rows.houses.len()
-    if register != "" { capillary.dump.merge(mut rows, capillary.registers.read(register, name_of_land(rows.land))?) }
+    if register != "" { capillary.registers.read(register, name_of_land(rows.land), mut rows)? }
     let joined = capillary.streets.join(rows)
-    let register_tally = capillary.registers.settle(mut rows, mut joined, known)
     let sample = sample_joins(rows, joined)
+    // The lines of the streets have done their work.
+    rows.points = []
+    let register_tally = capillary.registers.settle(mut rows, mut joined, known)
     let in_village: u64 = 0
     for i in 0..rows.houses.len() { if joined.house_piece[i] == capillary.streets.NONE && joined.in_village[i] { in_village += 1 } }
 
@@ -288,7 +314,6 @@ pub fn prepare(move rows: capillary.dump.Rows, land: [u32; 4], path: str, turn: 
     let houses_joined = joined.joined
     let _ = move joined
     rows.pieces = []
-    rows.points = []
 
     // Areas sorted by country, state, county, town ... so that one place name covers few ranges.
     let areas = rows.areas.len()
@@ -353,16 +378,27 @@ pub fn prepare(move rows: capillary.dump.Rows, land: [u32; 4], path: str, turn: 
         fours: capillary.intern.Interner.new(1 << 16), lists: capillary.intern.Interner.new(1 << 16), four_of: [], list_of: [], first_house, house_order, ways: [],
     }
     let w = Writer.open(path)?
-    let written = try write_sections(mut w, mut c, terms, by_text, area_terms, area_terms_at)
+    let doc_cells = CellRuns { runs: [], guide: [] }
+    let house_cells = CellRuns { runs: [], guide: [] }
+    let written = try write_sections(mut w, mut c, terms, by_text, area_terms, area_terms_at, mut doc_cells, mut house_cells)
     let closed = try w.close()
     let spans = closed?
     written?
     share_areas(mut c, area_terms, area_terms_at)
     // How large the groups are does not depend on the numbers that are still missing.
-    let sizes: Vec<u32> = Vec.with_capacity(c.first_house.len())
+    let sizes: Vec<(u32, u32)> = Vec.with_capacity(c.first_house.len())
     let measured = std.tasks.par_map_dynamic(stretches(c.first_house.len(), BUNDLE), 1) { x => make_groups(c, .None, x.0, x.1).1 }
     for x in measured { sizes.append_copy(x) }
     c.ways = own_ways(c)
+    let blocks: Vec<u32> = Vec.with_capacity(c.house_order.len() / capillary.index.BLOCK + 2)
+    blocks.push(0)
+    let lengths = std.tasks.par_map_dynamic(stretches(c.house_order.len(), HOUSES_AT_ONCE), 1) { x => make_houses(c, .None, x.0, x.1).1 }
+    for list in lengths {
+        for n in list {
+            assert blocks[blocks.len() - 1] < 0xffff_ffff - n
+            blocks.push(blocks[blocks.len() - 1] + n)
+        }
+    }
 
     let strings = Strings { ids: [], known: Vec.filled(c.rows.strings.len(), false) }
     for x in c.sorted {
@@ -372,15 +408,15 @@ pub fn prepare(move rows: capillary.dump.Rows, land: [u32; 4], path: str, turn: 
     }
     for i in 0..c.house_order.len() {
         let h = c.rows.houses[(c.house_order[i] & ~SECOND).to_u64()]
-        strings.put(h.number)
+        if !is_plain(c, i) { strings.put(h.number) }
         if c.ways[i] { strings.put(h.street) }
     }
     let part = Part {
         land: c.rows.land, path: path.clone(), spans, docs: c.drafts.len(), areas, houses: c.house_order.len(), terms: [], own: [],
-        streets: c.drafts.len() - named, counts: c.rows.counts, joined: houses_joined, in_village, doc: 0, house: 0, houses_at: 0, details_at: 0, sample,
-        register: register_tally,
+        streets: c.drafts.len() - named, counts: c.rows.counts, joined: houses_joined, in_village, doc: 0, house: 0, houses_at: 0, house_blocks: 0, doc_cells, house_cells, sample,
+        register: register_tally, room,
     }
-    Prepared { turn, c, terms, by_text, strings, sizes, begin: [], numbers: Numbers { terms: [], strings: [], area: 0, house: 0 }, part }
+    Prepared { turn, c, terms, by_text, strings, sizes, blocks, begin: [], numbers: Numbers { terms: [], strings: [], area: 0, house: 0 }, part }
 }
 
 /// Gives the country its numbers and its place in the file.
@@ -392,17 +428,17 @@ pub fn Prepared.book(mut p: Prepared, mut ledger: Ledger) {
     for id in p.strings.ids { p.numbers.strings[id.to_u64()] = ledger.text(short_text(p.c.rows.strings, id)) }
 
     let words: u64 = 0
-    for n in p.sizes { words += n.to_u64() }
+    for n in p.sizes { words += n.1.to_u64() }
     let at = ledger.room(words * 4)
     for g in 0..p.sizes.len() {
         if g % BUNDLE == 0 { p.begin.push(at) }
-        let len = p.sizes[g].to_u64() * 4
-        ledger.groups.push(capillary.index.group_word(at, len))
+        ledger.groups.push(capillary.index.group_word(at, p.sizes[g].0.to_u64() * 4))
         ledger.first_house.push(p.numbers.house + p.c.first_house[g])
-        at += len
+        at += p.sizes[g].1.to_u64() * 4
     }
-    p.part.details_at = ledger.room(p.part.docs * capillary.index.DETAIL_SIZE)
-    p.part.houses_at = ledger.room(p.part.houses * capillary.index.HOUSE_SIZE)
+    p.part.houses_at = ledger.room(p.blocks[p.blocks.len() - 1].to_u64())
+    p.part.house_blocks = ledger.houses_at.len()
+    ledger.houses_at.append_copy(p.blocks)
     p.part.house = ledger.houses
     // Every country begins with a new group.
     p.part.doc = (ledger.docs + capillary.index.BLOCK - 1) / capillary.index.BLOCK * capillary.index.BLOCK
@@ -415,10 +451,14 @@ pub fn Prepared.book(mut p: Prepared, mut ledger: Ledger) {
 
 /// Writes the entries and houses of a country to their place in the index.
 pub fn finish(move p: Prepared, file: std.os.Fd) -> Part needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let Prepared { c, begin, numbers, part, .. } = move p
+    let Prepared { c, begin, numbers, part, blocks, .. } = move p
     each(pieces(c.first_house.len(), BUNDLE)) { x => put_at(file, begin[x.from / BUNDLE], make_groups(c, .Some(numbers), x.from, x.to).0) }?
-    each(pieces(part.docs, 1 << 16)) { x => put_at(file, part.details_at + x.from * capillary.index.DETAIL_SIZE, make_details(c, numbers, x.from, x.to)) }?
-    each(pieces(part.houses, 1 << 16)) { x => put_at(file, part.houses_at + x.from * capillary.index.HOUSE_SIZE, make_houses(c, numbers, x.from, x.to)) }?
+    each(pieces(part.houses, HOUSES_AT_ONCE)) { x =>
+        let bytes = make_houses(c, .Some(numbers), x.from, x.to).0
+        let from = blocks[x.from / capillary.index.BLOCK]
+        assert bytes.len() == (blocks[(x.to + capillary.index.BLOCK - 1) / capillary.index.BLOCK] - from).to_u64()
+        put_at(file, part.houses_at + from.to_u64(), bytes)
+    }?
     for i in 0..c.house_order.len() {
         if c.ways[i] { part.own.push((numbers.house + i.to_u32(), numbers.strings[c.rows.houses[(c.house_order[i] & ~SECOND).to_u64()].street.to_u64()])) }
     }
@@ -454,32 +494,36 @@ priv fn own_ways(c: Country) -> Vec<bool> needs { std.tasks.Tasks } {
     ways
 }
 
-priv fn make_details(c: Country, numbers: Numbers, from: u64, to: u64) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity((to - from) * capillary.index.DETAIL_SIZE)
-    for i in from..to {
-        let d = c.drafts[c.sorted[i] & 0xffff_ffff]
-        out.push_u64_le(d.osm)
-        out.push_u32_le(numbers.strings[d.tag.to_u64()])
-        out.push_u32_le(d.bounds.west.to_u32())
-        out.push_u32_le(d.bounds.north.to_u32())
-        out.push_u32_le(d.bounds.east.to_u32())
-        out.push_u32_le(d.bounds.south.to_u32())
-    }
-    out
+/// A whole number of blocks.
+priv const HOUSES_AT_ONCE: u64 = 1 << 16
+
+/// Whether item `i` of the list of houses has a number that is only a number, and no marks.
+priv fn is_plain(c: Country, i: u64) -> bool {
+    let item = c.house_order[i]
+    if c.ways[i] || item & SECOND != 0 { return false }
+    let text = c.rows.strings.at(c.rows.houses[item.to_u64()].number)
+    capillary.index.is_plain(text, number_value(text))
 }
 
-priv fn make_houses(c: Country, numbers: Numbers, from: u64, to: u64) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity((to - from) * capillary.index.HOUSE_SIZE)
+/// The blocks of the houses `from..to`, and how long each is. Without `numbers`, only that is right.
+priv fn make_houses(c: Country, numbers: Option<view Numbers>, from: u64, to: u64) -> (std.bytes.Bytes, Vec<u32>) {
+    let out = std.bytes.Bytes.new()
+    let lengths: Vec<u32> = []
+    let rows: Vec<capillary.index.HouseRow> = []
     for i in from..to {
-        let h = c.rows.houses[(c.house_order[i] & ~SECOND).to_u64()]
-        out.push_u32_le(h.lat.to_u32())
-        out.push_u32_le(h.lon.to_u32())
-        out.push_u32_le(listed_value(c.rows, c.house_order[i]))
-        out.push_u32_le(numbers.strings[h.number.to_u64()] | if c.ways[i] { capillary.index.OWN_STREET } else { 0 }
-            | if c.house_order[i] & SECOND != 0 { capillary.index.SECOND_NUMBER } else { 0 })
-        out.push_u64_le(h.osm)
+        let item = c.house_order[i]
+        let h = c.rows.houses[(item & ~SECOND).to_u64()]
+        let marks = if c.ways[i] { capillary.index.OWN_STREET } else { 0 } | if item & SECOND != 0 { capillary.index.SECOND_NUMBER } else { 0 }
+        // Without `numbers`, those of the country tell just as well which are equal.
+        let number = if is_plain(c, i) { capillary.index.PLAIN } else { marks | if numbers is .Some(n) { n.strings[h.number.to_u64()] } else { h.number } }
+        rows.push(capillary.index.HouseRow { lat: h.lat, lon: h.lon, value: listed_value(c.rows, item), number, osm: c.rows.osm((item & ~SECOND).to_u64()) })
+        if rows.len() < capillary.index.BLOCK && i + 1 < to { continue }
+        let at = out.len()
+        capillary.index.pack_houses(rows, mut out)
+        lengths.push((out.len() - at).to_u32())
+        rows.clear()
     }
-    out
+    (move out, move lengths)
 }
 
 /// The middle of a municipality is often a forest between its villages. If the map also has the town itself, with the same
@@ -568,22 +612,9 @@ priv fn street_parts(mut rows: capillary.dump.Rows, joined: capillary.streets.Jo
     let base = rows.pieces.len()
     let orphan_ids = capillary.intern.Interner.new(1 << 12)
     let key = std.bytes.Bytes.new()
-    let house_street: Vec<u32> = Vec.with_capacity(rows.houses.len())
-    for i in 0..rows.houses.len() {
-        let p = joined.house_piece[i]
-        if p != capillary.streets.NONE {
-            house_street.push(joined.piece_street[p.to_u64()])
-            continue
-        }
-        key.clear()
-        key.push_u32_le(rows.houses[i].street)
-        key.push_u32_le(rows.houses[i].area)
-        house_street.push((base + orphan_ids.add(key).to_u64()).to_u32())
-    }
-
     // Every (street, area) pair gets a number.
     let parts = capillary.intern.Interner.new(1 << 20)
-    let part_of_house: Vec<u64> = Vec.with_capacity(rows.houses.len())
+    let part_of_house: Vec<u32> = Vec.with_capacity(rows.houses.len())
     let first_piece: Vec<u32> = [capillary.streets.NONE]
     let own_piece: Vec<bool> = [false]
     for i in 0..rows.pieces.len() {
@@ -600,25 +631,27 @@ priv fn street_parts(mut rows: capillary.dump.Rows, joined: capillary.streets.Jo
         }
     }
     for i in 0..rows.houses.len() {
+        let h = rows.houses[i]
+        let p = joined.house_piece[i]
+        let street = if p != capillary.streets.NONE { joined.piece_street[p.to_u64()] } else {
+            key.clear()
+            key.push_u32_le(h.street)
+            key.push_u32_le(h.area)
+            (base + orphan_ids.add(key).to_u64()).to_u32()
+        }
         key.clear()
-        key.push_u32_le(house_street[i])
-        key.push_u32_le(rows.houses[i].area)
-        let part = parts.add(key).to_u64()
-        if part == first_piece.len() {
-            first_piece.push(joined.house_piece[i])
+        key.push_u32_le(street)
+        key.push_u32_le(h.area)
+        let part = parts.add(key)
+        if part.to_u64() == first_piece.len() {
+            first_piece.push(p)
             own_piece.push(false)
         }
         part_of_house.push(part)
     }
 
     // Houses by part, then number, then the rest of the number ("7", "7a", "7b").
-    let keys: Vec<u64> = Vec.with_capacity(rows.houses.len())
-    for i in 0..rows.houses.len() {
-        keys.push((part_of_house[i] << 32) | i)
-        if street_number(rows, rows.houses[i]) != 0 { keys.push((part_of_house[i] << 32) | SECOND.to_u64() | i) }
-    }
-    keys.sort_u64()
-    let houses = order_in_parts(rows, keys)
+    let (house_from, houses) = order_in_parts(rows, part_of_house, parts.len())
 
     let part_names = names_of_parts(mut rows, joined, parts, part_of_house, first_piece, own_piece)
     let start = drafts.len()
@@ -642,19 +675,18 @@ priv fn street_parts(mut rows: capillary.dump.Rows, joined: capillary.streets.Jo
             })
         }
     }
-    let at: u64 = 0
-    while at < houses.len() {
-        let part = part_of_house[(houses[at] & ~SECOND).to_u64()]
-        let end = at
+    for part in 1..parts.len() {
+        let at = house_from[part].to_u64()
+        let end = house_from[part + 1].to_u64()
+        if at == end { continue }
         let lat: i64 = 0
         let lon: i64 = 0
         let n: i64 = 0
-        while end < houses.len() && part_of_house[(houses[end] & ~SECOND).to_u64()] == part {
-            end += 1
-            if houses[end - 1] & SECOND != 0 { continue }
+        for item in houses.view_of()[at..end] {
+            if item & SECOND != 0 { continue }
             n += 1
-            lat += rows.houses[houses[end - 1].to_u64()].lat.to_i64()
-            lon += rows.houses[houses[end - 1].to_u64()].lon.to_i64()
+            lat += rows.houses[item.to_u64()].lat.to_i64()
+            lon += rows.houses[item.to_u64()].lon.to_i64()
         }
         let d = start + part - 1
         drafts[d].houses_at = at
@@ -674,39 +706,59 @@ priv fn street_parts(mut rows: capillary.dump.Rows, joined: capillary.streets.Jo
             key.push_u32_le(rows.houses[(houses[at] & ~SECOND).to_u64()].street)
             drafts[d].names = rows.names.add(key)
         }
-        at = end
     }
     houses
 }
 
-/// `keys`: part and item of the list of houses, sorted by part. Returns the items, those of every part by number.
-priv fn order_in_parts(rows: capillary.dump.Rows, keys: Vec<u64>) -> Vec<u32> needs { std.tasks.Tasks } {
-    let sorted = std.tasks.par_map_dynamic(stretches(keys.len(), 1 << 16), 1) { x =>
-        // A stretch takes the parts that begin in it.
-        let from = x.0
-        while from > 0 && from < keys.len() && keys[from] >> 32 == keys[from - 1] >> 32 { from += 1 }
-        let out: Vec<u32> = []
-        let run: Vec<(u32, u32)> = []
-        while from < x.1 {
-            let part = keys[from] >> 32
-            run.clear()
-            while from < keys.len() && keys[from] >> 32 == part {
-                let item = (keys[from] & 0xffff_ffff).to_u32()
-                run.push((listed_value(rows, item), item))
-                from += 1
-            }
-            run.sort_unstable_by { (a: (u32, u32), b: (u32, u32)) -> Ordering =>
-                if a.0 != b.0 { return a.0.cmp(b.0) }
-                let c = std.bytes.cmp(rows.strings.at(rows.houses[(a.1 & ~SECOND).to_u64()].number), rows.strings.at(rows.houses[(b.1 & ~SECOND).to_u64()].number))
-                if c == Ordering.Equal { a.1.cmp(b.1) } else { c }
-            }
-            for r in run { out.push(r.1) }
+/// The list of houses, those of every part by number, and where every part begins in it.
+priv fn order_in_parts(rows: capillary.dump.Rows, part_of_house: Vec<u32>, parts: u64) -> (Vec<u32>, Vec<u32>) needs { std.tasks.Tasks } {
+    let from: Vec<u32> = Vec.filled(parts + 2, 0u32)
+    let second: Vec<u32> = []
+    for i in 0..part_of_house.len() {
+        from[part_of_house[i].to_u64() + 2] += 1
+        if street_number(rows, rows.houses[i]) != 0 {
+            second.push(i.to_u32())
+            from[part_of_house[i].to_u64() + 2] += 1
         }
-        out
     }
-    let out: Vec<u32> = Vec.with_capacity(keys.len())
-    for list in sorted { out.append_copy(list) }
-    out
+    for p in 2..from.len() { from[p] += from[p - 1] }
+    let items: Vec<u32> = Vec.filled(part_of_house.len() + second.len(), 0u32)
+    for i in 0..part_of_house.len() {
+        let p = part_of_house[i].to_u64() + 1
+        items[from[p].to_u64()] = i.to_u32()
+        from[p] += 1
+    }
+    for i in second {
+        let p = part_of_house[i.to_u64()].to_u64() + 1
+        items[from[p].to_u64()] = i | SECOND
+        from[p] += 1
+    }
+    // So many parts at once that what the threads return stays small.
+    for turn in stretches(parts, 1 << 20) {
+        let sorted = std.tasks.par_map_dynamic(stretches(turn.1 - turn.0, 1 << 14), 1) { x =>
+            let out: Vec<u32> = []
+            let run: Vec<(u32, u32)> = []
+            for p in turn.0 + x.0..turn.0 + x.1 {
+                run.clear()
+                for item in items.view_of()[from[p].to_u64()..from[p + 1].to_u64()] { run.push((listed_value(rows, item), item)) }
+                run.sort_unstable_by { (a: (u32, u32), b: (u32, u32)) -> Ordering =>
+                    if a.0 != b.0 { return a.0.cmp(b.0) }
+                    let c = std.bytes.cmp(rows.strings.at(rows.houses[(a.1 & ~SECOND).to_u64()].number), rows.strings.at(rows.houses[(b.1 & ~SECOND).to_u64()].number))
+                    if c == Ordering.Equal { a.1.cmp(b.1) } else { c }
+                }
+                for r in run { out.push(r.1) }
+            }
+            out
+        }
+        let at = from[turn.0].to_u64()
+        for list in sorted {
+            for item in list {
+                items[at] = item
+                at += 1
+            }
+        }
+    }
+    (from, items)
 }
 
 /// `0..n` in stretches of `size`, for many threads.
@@ -724,7 +776,7 @@ priv fn stretches(n: u64, size: u64) -> Vec<(u64, u64)> {
 /// as an old name, then what its houses call it. A part without a piece takes the names of the part its first
 /// house was joined to.
 priv fn names_of_parts(
-    mut rows: capillary.dump.Rows, joined: capillary.streets.Joined, parts: capillary.intern.Interner, part_of_house: Vec<u64>,
+    mut rows: capillary.dump.Rows, joined: capillary.streets.Joined, parts: capillary.intern.Interner, part_of_house: Vec<u32>,
     first_piece: Vec<u32>, own_piece: Vec<bool>,
 ) -> Vec<u32> {
     let part_of_piece: Vec<u32> = Vec.with_capacity(rows.pieces.len())
@@ -746,8 +798,8 @@ priv fn names_of_parts(
         let p = joined.house_piece[i]
         if p == capillary.streets.NONE { continue }
         // Most houses write the street exactly like the map.
-        if rows.houses[i].street == local_name(rows, rows.pieces[first_piece[part_of_house[i]].to_u64()].names) { continue }
-        called.push((part_of_house[i] << 32) | rows.houses[i].street.to_u64())
+        if rows.houses[i].street == local_name(rows, rows.pieces[first_piece[part_of_house[i].to_u64()].to_u64()].names) { continue }
+        called.push((part_of_house[i].to_u64() << 32) | rows.houses[i].street.to_u64())
     }
     called.sort_u64()
     called.dedup()
@@ -959,6 +1011,7 @@ priv fn seen_since(v: Vec<u32>, from: u64, x: u32) -> bool {
 /// Writes the part: what the last steps need of the country. Fills in the standings.
 priv fn write_sections(
     mut w: Writer, mut c: Country, terms: capillary.intern.Interner, by_text: Vec<u32>, area_terms: Vec<u32>, area_terms_at: Vec<u32>,
+    mut doc_cells: CellRuns, mut house_cells: CellRuns,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let next: u64 = 0
     let first_doc: Vec<u32> = Vec.with_capacity(c.area_order.len() + 1)
@@ -988,15 +1041,10 @@ priv fn write_sections(
     }
     w.end(P_GLANCES)?
 
-    let pairs: Vec<u64> = Vec.with_capacity(c.drafts.len() * 3)
-    for number in 0..c.sorted.len() {
-        let d = c.drafts[c.sorted[number] & 0xffff_ffff]
-        if d.kind == capillary.dump.KIND_STREET { continue }
-        let key = capillary.index.cell_key(capillary.index.cell_row(d.lat), capillary.index.cell_column(d.lon))
-        pairs.push((key << capillary.index.CELL_NUMBER_BITS) | number)
-    }
-    w.numbers(P_DOC_CELLS, mut pairs)?
+    write_cells(mut w, c, P_DOC_CELLS, mut doc_cells)?
+    write_cells(mut w, c, P_HOUSE_CELLS, mut house_cells)?
 
+    let pairs: Vec<u64> = Vec.with_capacity(c.drafts.len() * 3)
     // (Term, entry) pairs.
     for number in 0..c.sorted.len() {
         let at = c.names.at[c.drafts[c.sorted[number] & 0xffff_ffff].names.to_u64()].to_u64()
@@ -1047,6 +1095,46 @@ priv fn write_sections(
     w.begin(P_TERM_SUMS)?
     for t in 0..by_text.len() + 1 { for x in [starts[t], ranges_at[t], beside[t], inside[t], best[t]] { w.u32(x)? } }
     w.end(P_TERM_SUMS)?
+}
+
+/// The point of a named place, by its number among the entries. Streets are not in the grid.
+priv fn point_of_place(c: Country, number: u64) -> Option<(i32, i32)> {
+    let d = c.drafts[c.sorted[number] & 0xffff_ffff]
+    if d.kind == capillary.dump.KIND_STREET { .None } else { .Some((d.lat, d.lon)) }
+}
+
+/// The point of a house, by its number in the list of houses. One that is listed by two numbers counts once.
+priv fn point_of_house(c: Country, number: u64) -> Option<(i32, i32)> {
+    let item = c.house_order[number]
+    if item & SECOND != 0 { .None } else { .Some((c.rows.houses[item.to_u64()].lat, c.rows.houses[item.to_u64()].lon)) }
+}
+
+/// Writes the grid cells of all named places or houses, in runs that many threads sort at once.
+priv fn write_cells(mut w: Writer, c: Country, section: u64, mut out: CellRuns) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let houses = section == P_HOUSE_CELLS
+    let runs = std.tasks.par_map_dynamic(stretches(if houses { c.house_order.len() } else { c.sorted.len() }, 1 << 20), 1) { x =>
+        let items: Vec<u64> = Vec.with_capacity(x.1 - x.0)
+        for number in x.0..x.1 {
+            if (if houses { point_of_house(c, number) } else { point_of_place(c, number) }) is .Some(p) { items.push((capillary.index.cell_key(capillary.index.cell_row(p.0), capillary.index.cell_column(p.1)) << capillary.index.CELL_NUMBER_BITS) | number) }
+        }
+        items.sort_u64()
+        let bytes = std.bytes.Bytes.new()
+        let guide: Vec<u64> = []
+        capillary.index.pack_cells(items, 0, mut bytes, mut guide)
+        (move bytes, move guide)
+    }
+    w.begin(section)?
+    let at: u64 = 0
+    for run in runs {
+        out.runs.push((out.guide.len(), at))
+        out.guide.append_copy(run.1)
+        w.bytes(run.0)?
+        at += run.0.len()
+    }
+    out.runs.push((out.guide.len(), at))
+    // A reader loads eight bytes at a time.
+    w.u64(0)?
+    w.end(section)?
 }
 
 /// `pairs` is sorted: term in the upper half, entry in the lower half. Returns where each term starts.
@@ -1148,11 +1236,14 @@ priv fn share_areas(mut c: Country, area_terms: Vec<u32>, area_terms_at: Vec<u32
     }
 }
 
-/// The entries of the groups `from..to`, 64 in each with everything a search needs of them, their names and areas, and how
-/// many words every group has. Without `numbers`, only that is right.
-priv fn make_groups(c: Country, numbers: Option<view Numbers>, from: u64, to: u64) -> (std.bytes.Bytes, Vec<u32>) {
+/// The entries of the groups `from..to`, 64 in each with everything a search needs of them, their names and areas, then their
+/// details; and how many words every group has, without and with them. Without `numbers`, only that is right.
+priv fn make_groups(c: Country, numbers: Option<view Numbers>, from: u64, to: u64) -> (std.bytes.Bytes, Vec<(u32, u32)>) {
     let out = std.bytes.Bytes.new()
-    let sizes: Vec<u32> = []
+    let sizes: Vec<(u32, u32)> = []
+    let details = std.bytes.Bytes.new()
+    let rows: Vec<capillary.index.Details> = []
+    let points: Vec<(i32, i32)> = []
     let all = c.rows.strings
     let g = Group { words: [], texts: [], fours: [], lists: [], names: [] }
     let (house_base, area_base): (u32, u32) = if numbers is .Some(n) { (n.house, n.area) } else { (0, 0) }
@@ -1219,8 +1310,22 @@ priv fn make_groups(c: Country, numbers: Option<view Numbers>, from: u64, to: u6
             next_house += d.houses
         }
         if g.words.len() % 2 == 1 { g.words.push(0) }
-        sizes.push(g.words.len().to_u32())
-        if numbers is .Some(_) { for x in g.words { out.push_u32_le(x) } }
+        rows.clear()
+        points.clear()
+        for number in first..end {
+            let d = c.drafts[c.sorted[number] & 0xffff_ffff]
+            let b = d.bounds
+            rows.push(capillary.index.Details { osm: d.osm, tag: if numbers is .Some(n) { n.strings[d.tag.to_u64()] } else { d.tag }, west: b.west, north: b.north, east: b.east, south: b.south })
+            points.push((d.lat, d.lon))
+        }
+        details.clear()
+        capillary.index.pack_details(rows, points, mut details)
+        while details.len() % 8 != 0 { details.push_byte(0) }
+        sizes.push((g.words.len().to_u32(), g.words.len().to_u32() + (details.len() / 4).to_u32()))
+        if numbers is .Some(_) {
+            for x in g.words { out.push_u32_le(x) }
+            out.push_bytes(details)
+        }
     }
     (move out, move sizes)
 }
@@ -1356,7 +1461,7 @@ priv fn sample_joins(rows: capillary.dump.Rows, joined: capillary.streets.Joined
             let p = joined.house_piece[i]
             let h = rows.houses[i]
             out.push_str(if pass == 0 { "joined\t" } else { "alone\t" })
-            put_osm(mut out, h.osm)
+            put_osm(mut out, rows.osm(i))
             out.push_bytes(rows.strings.at(h.number))
             out.push_byte('\t')
             out.push_bytes(rows.strings.at(h.street))

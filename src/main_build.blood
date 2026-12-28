@@ -4,12 +4,13 @@ namespace capillary.build
 pub struct BadDump { why: str }
 
 /// Text read from the dump in one go. Workers split it at line ends.
-priv const CHUNK: u64 = 128 << 20
+priv const CHUNK: u64 = 64 << 20
 
 /// Reads a dump from standard input: `zstdcat dump.jsonl.zst | capillary-build INDEX COUNTRIES [REPORTS [ADDRESSES]]`.
 /// COUNTRIES are the codes to keep, like "de,at,ch"; a place anywhere else is counted and dropped. "all" keeps everything.
 /// REPORTS is the beginning of the names of two files that say what became of the places.
-/// ADDRESSES is a folder with the addresses of official registers, like "de.tsv". A country without a file has only the map.
+/// ADDRESSES is a folder with the addresses of official registers, like "de.tsv", and "counts" with how many each has. A country that is
+/// not in there has only the map.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
@@ -97,7 +98,7 @@ priv fn build(given: Option<view [u8]>, wanted: Vec<bool>, path: str, addresses:
 priv struct Read { parts: Vec<Part>, counts: capillary.dump.Counts, others: Vec<(u64, capillary.dump.Counts)>, date: std.bytes.Bytes, seen: Vec<bool> }
 
 /// So many places may be in memory at once: those of the country that is read and of those that are worked on. A
-/// larger country is read all the same, but alone.
+/// larger country is read all the same, but alone. An address of a register takes half as much as a place.
 priv const MOST_PLACES: u64 = 30_000_000
 /// So many countries are worked on at once. The other threads read on.
 priv const MOST_WRITTEN: u64 = 6
@@ -164,7 +165,7 @@ priv fn read_piece(text: [u8], wanted: Vec<bool>) -> Option<Vec<capillary.dump.R
 }
 
 /// Work on a country for another thread, and what came of it.
-priv enum Job { Prepare { turn: u64, rows: capillary.dump.Rows, names: [u32; 4], path: str, register: str }, Finish { country: Prepared } }
+priv enum Job { Prepare { turn: u64, rows: capillary.dump.Rows, names: [u32; 4], path: str, register: str, room: u64 }, Finish { country: Prepared } }
 
 priv enum Done { Prepared { country: Prepared }, Finished { part: Part }, Failed { why: std.sys.IoError }, Refused { why: capillary.registers.BadRegister } }
 
@@ -173,8 +174,8 @@ priv fn do_next(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, file:
     let next = try jobs.recv()
     let .Ok(job) = move next else { return }
     let _ = done.send(match move job {
-        .Prepare { turn, rows, names, path, register } => try {
-            Done.Prepared { country: prepare(move rows, names, path, turn, register)? }
+        .Prepare { turn, rows, names, path, register, room } => try {
+            Done.Prepared { country: prepare(move rows, names, path, turn, register, room)? }
         } catch {
             std.sys.IoError { path, kind } => Done.Failed { why: std.sys.IoError { path, kind } },
             capillary.registers.BadRegister { why } => Done.Refused { why: capillary.registers.BadRegister { why } },
@@ -184,6 +185,26 @@ priv fn do_next(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, file:
             .Err(why) => .Failed { why: move why },
         },
     })
+}
+
+/// How many addresses the registers have, by country.
+priv fn read_counts(addresses: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, capillary.registers.BadRegister } {
+    let out: Vec<u64> = Vec.filled(capillary.dump.LANDS, 0u64)
+    if addresses == "" { return out }
+    let path = "$addresses/counts"
+    let text = std.sys.Fs.read(path)?
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let line = text.view_of()[start..std.bytes.next_line(text, mut at)]
+        let cut = line.find_byte(0, line.len(), '\t')
+        let land = capillary.dump.land_of(line[0..cut])
+        let count: Option<u64> = if cut < line.len() { try std.num.parse_u64(std.bytes.to_str(line[cut + 1..line.len()]) ?? "") } else { .None }
+        let .Some(n) = count else { fail capillary.registers.BadRegister { why: "$path has a line that is not a country and a number" } }
+        if land == capillary.dump.LANDS - 1 || n == 0 { fail capillary.registers.BadRegister { why: "$path has a line that is not a country and a number" } }
+        out[land] = n
+    }
+    out
 }
 
 /// The countries that are worked on.
@@ -205,7 +226,7 @@ priv fn Bench.take(mut b: Bench, move done: Done, mut ledger: Ledger, mut parts:
         .Refused { why } => { fail move why },
         .Finished { part } => {
             b.open -= 1
-            b.places -= part.counts.places
+            b.places -= part.room
             parts.push(move part)
         },
         .Prepared { country } => b.waiting.push(move country),
@@ -304,6 +325,7 @@ priv fn read_parts(given: Option<view [u8]>, wanted: Vec<bool>, dir: str, addres
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, BadDump, capillary.registers.BadRegister }
 {
     let clock = std.perf.now_ns()
+    let in_registers = read_counts(addresses)?
     let out = Read { parts: [], counts: capillary.dump.Counts {}, others: [], date: std.bytes.Bytes.new(), seen: Vec.filled(capillary.dump.LANDS, false) }
     let countries = Countries { codes: [], names: [] }
     let empty: std.sync.Channel<Chunk> = std.sync.Channel.new(CHUNKS)
@@ -339,7 +361,7 @@ priv fn read_parts(given: Option<view [u8]>, wanted: Vec<bool>, dir: str, addres
             if move chunk.failed is .Some(e) { fail move e }
             chunk.failed = .None
             last = chunk.last
-            if !last && chunk.text.is_empty() { fail BadDump { why: "a line is longer than 128 MiB" } }
+            if !last && chunk.text.is_empty() { fail BadDump { why: "a line is longer than 64 MiB" } }
             if bytes == 0 {
                 read_header(chunk.text, mut countries, mut out.date)?
                 if out.date.is_empty() { fail BadDump { why: "the input does not start with the header of a dump" } }
@@ -372,12 +394,12 @@ priv fn read_parts(given: Option<view [u8]>, wanted: Vec<bool>, dir: str, addres
                     }
                     if complete.land != capillary.dump.LANDS && !wanted[complete.land] { out.others.push((complete.land, complete.counts)) }
                     if complete.land != capillary.dump.LANDS && wanted[complete.land] {
-                        bench.places += complete.counts.places
+                        let room = complete.counts.places + in_registers[complete.land] / 2
+                        bench.places += room
                         let names = names_of_land(countries, complete.land, mut complete.strings)
                         let path = "$dir/${name_of_land(complete.land)}"
-                        let file_of = "$addresses/${name_of_land(complete.land)}.tsv"
-                        let register = if addresses != "" && std.sys.Fs.exists(file_of)? { file_of } else { "" }
-                        let _ = jobs.send(.Prepare { turn: bench.begun, rows: move complete, names, path, register })
+                        let register = if in_registers[complete.land] > 0 { "$addresses/${name_of_land(complete.land)}.tsv" } else { "" }
+                        let _ = jobs.send(.Prepare { turn: bench.begun, rows: move complete, names, path, register, room })
                         threads.push_linear(fork { do_next(jobs, done, file) })
                         bench.begun += 1
                         bench.open += 1

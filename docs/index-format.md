@@ -6,7 +6,8 @@ change, or an old file opens and breaks in the middle of a search.
 
 - Bytes 0–7: magic. 8–11: version. 16–23: length of the whole file. 64 onwards: offset and length of every
   section. 1024 onwards: length and text of the data date.
-- From 4096: **country after country** its entries, details and houses. Then the sections.
+- 24–31: how many houses there are.
+- From 4096: **country after country** its entries with their details, then its houses. Then the sections.
 - The header is written last, so a file that was cut off is never accepted. `read_layout` also checks that all
   sections fit together.
 
@@ -41,8 +42,20 @@ Two marks that need a word:
 | What | One item | Content |
 |---|---|---|
 | Entries | groups | Standing, point, importance, names with their terms, street, houses and area of 64 entries, with all texts. One read, about 5 KB, tells everything about an entry that a search asks |
-| Details | 28 bytes | What only a shown entry needs: OSM id, tag, box |
-| Houses | 24 bytes | Point, value ("7b" is 7), number as text, OSM id; sorted by street part and number. Czech and Slovak houses like "727/39" stand here twice, by each number |
+| Details | about 14 bytes | What only a shown entry needs: OSM id, tag, box. They lie right behind their group |
+| Houses | about 8.5 bytes | Blocks of 64: point, value ("7b" is 7), number as text, OSM id; sorted by street part and number. Czech and Slovak houses like "727/39" stand here twice, by each number |
+
+## How things are packed
+
+`src/packed.blood` has all of it. Nothing gets lost: every number reads back as it was.
+
+- **In as many bits as needed.** A block of 64 houses says once where its south-west corner is and what its lowest value and id are. Every house is
+  then the difference to these, in as many bits as the largest difference in the block needs. All houses of a block take equally many bits, so one
+  can be read without the others.
+- **Plain house numbers** are not stored as text: that of house 17 is "17". `STRINGS` begins with all numbers below 100,000, so their place there is
+  known. The others, like "7b", are named by the block.
+- **Standings** are alike within a group or block. A mask says which bits are not the same in all 64, and only these are stored for each.
+- **Short numbers** (details and grid cells) are groups of three bits, each with a fourth that says whether another follows.
 
 Entries name a term by the number under which the builder met it first. `RANKS` leads from there to its place in the
 alphabet, by which `TERMS` and everything else is sorted.
@@ -58,10 +71,12 @@ starts:
 | `ENTRIES_AT` | u64 | Where every group of entries is in the file (upper 40 bits) and its length (lower 24), in units of 8 bytes |
 | `BLOCKS` | 24 bytes | For every 64 postings: highest points, shortest name, bits per number, kinds, box, first entry, place in `POSTINGS` |
 | `BEGINNINGS` | hash u64, from u32, to u32 | Where the list of a common beginning ("s", "ha") lies in `POSTINGS` |
-| `COUNTRIES` | 6 × u32, 2 × u64 | Country code, first entry, end, first house, end, nothing; where its details and its houses are |
+| `COUNTRIES` | 6 × u32, u64 | Country code, first entry, end, first house, end, its first place in `HOUSES_AT`; where its houses are |
 | `TYPOS_AT` | u32 | Where the terms of every beginning of a hash are in `TYPOS` |
 | `FIRST_HOUSE` | u32 | First house of every group |
-| `CELL_GUIDE`, `DOC_CELL_GUIDE` | u64 | Every 256th cell |
+| `HOUSES_AT` | u32 | Where every block of houses is, counted from the first of the country, and where the last one ends |
+| `STANDINGS_AT` | u32 | Where the standings of every group are |
+| `CELL_GUIDE`, `DOC_CELL_GUIDE` | u64 | The first cell of every bundle of 32 (upper 34 bits) and where the bundle is (lower 30) |
 | `STRINGS` | 2 bytes length + text | House numbers, tags, streets as addresses write them. A string number is its offset; 0 is empty |
 | `RANKS` | u32 | Place in the alphabet of every term |
 
@@ -70,13 +85,12 @@ The rest stays on the disk:
 | Section | One item | Content |
 |---|---|---|
 | `TERMS` | pages of 4 KB | Terms in alphabetical order, each with its numbers: first posting, first range of areas, first posting by street, entries in its areas, points of its best entry. One read per word |
-| `POSTINGS` | packed blocks of 64 | Entries by term in the name, then the lists of common beginnings, then named places by term of their street. Each block: distances from one entry to the next, in as many bits as the largest needs (or the numbers as they are, where a block holds several lists); 64 standings; 64 rough places within the box of the block |
+| `POSTINGS` | packed blocks of 64 | Entries by term in the name, then the lists of common beginnings, then named places by term of their street. Each block: distances from one entry to the next, in as many bits as the largest needs (or the numbers as they are, where a block holds several lists); 64 standings; 64 rough places within the box of the block, in at most 16 bits |
 | `AREA_RANGES` | 2 × u32 | Entry ranges by term of the area |
 | `TYPOS` | u32 | Every term with one letter left out: the first 20 bits of the hash choose the place, each item is the term and as much of the other 12 bits as fits |
-| `STANDINGS` | u64 | The standing of every entry, for going through a whole town |
+| `STANDINGS` | packed groups of 64 | The standing of every entry, for going through a whole town |
 | `OWN_STREETS` | 2 × u32 | House and street, where the address writes the street differently than the map ("Hauptstr." for "Hauptstraße" does not count) |
-| `CELLS`, `CELL_HOUSES` | 2 × u64, u32 | Houses by grid cell of 0.002 degrees |
-| `DOC_CELLS`, `CELL_DOCS` | 2 × u64, u32 | Named places by the same grid |
+| `CELLS`, `DOC_CELLS` | bundles of 32 cells | Numbers of houses, and of named places, by grid cell of 0.002 degrees |
 
 ## How it is built
 

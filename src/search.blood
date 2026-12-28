@@ -195,18 +195,20 @@ pub struct Searcher {
     priv started: u64,
     /// The block of postings unpacked last, by its number.
     priv block: [u32; 64],
-    priv block_standings: [u64; 64],
+    priv block_standings: capillary.index.Standings,
     /// For every word of the query, the marks an entry can have if the word is in its name.
     priv marks: Vec<u64>,
     /// `limit` for every set of words that are not in the name, as far as it was needed.
     priv limits: Vec<(u32, Limit)>,
     priv block_at: u64,
+    /// The same for a group of entries in `STANDINGS`.
+    priv group_standings: capillary.index.Standings,
+    priv group_at: u64,
     /// Entries that may be good enough. The most promising are judged first, many at once, so that the disk can
     /// load them together.
     priv waiting: Vec<Waiting>,
     priv ready: Vec<Waiting>,
     priv common: Vec<Range>,
-    priv known: Vec<u64>,
     /// The entries are only gone through to load the houses they need.
     priv only_loading: bool,
     pub fetcher: capillary.paging.Fetcher,
@@ -224,11 +226,11 @@ priv const MOST_TOGETHER: u64 = 192
 priv struct Range {
     from: u32,
     to: u32,
-    /// For a single entry from a list of postings: where in `Searcher.known` its standing is.
+    /// For a single entry from a list of postings: which posting it is. Its standing is there.
     known: u32 = NONE,
 }
 
-/// In `sorting`: not the end of a range, but the place in `known` of a single entry.
+/// In `sorting`: not the end of a range, but the posting of a single entry.
 priv const SINGLE: u64 = 0x8000_0000
 
 /// Longer lists are given back after a search. They are rare, but every worker would keep its longest for good.
@@ -241,7 +243,6 @@ pub fn Searcher.tidy(mut s: Searcher) {
     if s.waiting.cap() > MOST_KEPT { s.waiting = [] }
     if s.ready.cap() > MOST_KEPT { s.ready = [] }
     if s.common.cap() > MOST_KEPT { s.common = [] }
-    if s.known.cap() > MOST_KEPT { s.known = [] }
     if s.ranges.cap() > MOST_KEPT { s.ranges = [] }
 }
 
@@ -250,7 +251,7 @@ pub fn Searcher.new() -> Searcher {
         tokens: capillary.text.Tokens.new(), words: [], shorts: capillary.shorts.Shorts.new(), forms: [], also: [], numbers: [], ranges: [], lands: [], parts: [], sorting: [],
         spare: std.bytes.Bytes.new(), begun: std.bytes.Bytes.new(), hits: [], hidden: [], moving: [], area: NONE, area_fits: 0, area_near: 0,
         penalty: 0, spelling: 0, accents: false, last_in_name: false, needs_town: false, sure_code: false, five_digits: false, close_to: Option.None, room: 0, looked_at: 0, cut_short: false, work: 0, started: 0,
-        block: [0u32; 64], block_standings: [0u64; 64], marks: [], limits: [], block_at: std.u64.MAX, waiting: [], ready: [], common: [], known: [], only_loading: false, fetcher: capillary.paging.Fetcher.new(),
+        block: [0u32; 64], block_standings: capillary.index.Standings.none(), marks: [], limits: [], block_at: std.u64.MAX, group_standings: capillary.index.Standings.none(), group_at: std.u64.MAX, waiting: [], ready: [], common: [], only_loading: false, fetcher: capillary.paging.Fetcher.new(),
     }
 }
 
@@ -262,6 +263,7 @@ pub fn search(db: capillary.index.Db, asked: [u8], wish: Request, mut s: Searche
     let typed = if leave_out_flat(asked, s.tokens, mut without_flat) { without_flat.view_of() } else { asked }
     let request = Request { countries: wish.countries.clone(), ..wish }
     s.block_at = std.u64.MAX
+    s.group_at = std.u64.MAX
     s.hits.clear()
     s.hidden.clear()
     s.looked_at = 0
@@ -621,7 +623,8 @@ priv fn load(db: capillary.index.Db, section: u64, size: u64, from: u64, items: 
 
 /// Loads the houses of a street.
 priv fn load_houses(db: capillary.index.Db, doc: capillary.index.Entry, mut s: Searcher) needs { capillary.paging.Ahead } {
-    s.fetcher.fetch(db.d, db.house_at(doc.first_house), std.num.min(doc.houses.to_u64() * capillary.index.HOUSE_SIZE, 1 << 20))
+    let (at, len) = db.houses_span(doc.first_house, doc.houses)
+    s.fetcher.fetch(db.d, at, std.num.min(len, 1 << 20))
 }
 
 priv fn find_term(db: capillary.index.Db, text: [u8]) -> u32 {
@@ -1145,7 +1148,7 @@ priv fn collect(db: capillary.index.Db, query: [u8], request: Request, mut s: Se
             for r in 0..s.ranges.len() {
                 if r % 256 == 0 { load_standings(db, r, mut s) }
                 let range = s.ranges[r]
-                for doc in range.from..range.to { look(db, request, doc, db.standing(doc), 0, near_limit(request), mut s) }
+                for doc in range.from..range.to { look(db, request, doc, standing_of(db, doc, mut s), 0, near_limit(request), mut s) }
                 if s.cut_short { return }
             }
             judge_waiting(db, query, request, std.i64.MIN, mut s)
@@ -1192,7 +1195,6 @@ priv fn look_at_common(db: capillary.index.Db, query: [u8], request: Request, mu
     if order.len() < 2 { return false }
     order.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
     if order[0].0 > WHOLE_LIST * 2 { return false }
-    s.known.clear()
     s.ranges.clear()
     for r in s.lands { s.ranges.push(r) }
     if s.ranges.is_empty() { s.ranges.push(Range { from: 0, to: db.l.docs.to_u32() }) }
@@ -1209,13 +1211,24 @@ priv fn look_at_common(db: capillary.index.Db, query: [u8], request: Request, mu
         if i % 256 == 0 { load_standings(db, i, mut s) }
         let r = s.ranges[i]
         if r.known != NONE {
-            look(db, request, r.from, s.known[r.known.to_u64()], 0, near_limit(request), mut s)
+            look(db, request, r.from, block_standing(db, r.known.to_u64(), mut s), 0, near_limit(request), mut s)
             continue
         }
-        for doc in r.from..r.to { look(db, request, doc, db.standing(doc), 0, near_limit(request), mut s) }
+        for doc in r.from..r.to { look(db, request, doc, standing_of(db, doc, mut s), 0, near_limit(request), mut s) }
     }
     judge_waiting(db, query, request, std.i64.MIN, mut s)
     true
+}
+
+/// The standing of an entry. The next one asked for is mostly in the same group.
+@inline
+priv fn standing_of(db: capillary.index.Db, doc: u32, mut s: Searcher) -> u64 {
+    let group = doc.to_u64() / capillary.index.BLOCK
+    if s.group_at != group {
+        s.group_standings.open(db.d, db.group_standings(group))
+        s.group_at = group
+    }
+    s.group_standings.get(db.d, doc.to_u64() % capillary.index.BLOCK)
 }
 
 /// Loads the standings of the next 256 ranges.
@@ -1223,7 +1236,9 @@ priv fn load_standings(db: capillary.index.Db, from: u64, mut s: Searcher) needs
     for i in from..std.num.min(from + 256, s.ranges.len()) {
         let r = s.ranges[i]
         if r.known != NONE { continue }
-        load(db, capillary.index.STANDINGS, 8, r.from.to_u64(), (r.to - r.from).to_u64(), mut s)
+        let from = db.u32_at(capillary.index.STANDINGS_AT, r.from.to_u64() / capillary.index.BLOCK).to_u64()
+        let to = db.u32_at(capillary.index.STANDINGS_AT, (r.to.to_u64() - 1) / capillary.index.BLOCK + 1).to_u64()
+        load(db, capillary.index.STANDINGS, 1, from, to - from, mut s)
     }
 }
 
@@ -1333,8 +1348,7 @@ priv fn add_docs(db: capillary.index.Db, lo: u64, hi: u64, ordered: bool, mut s:
 priv fn push_docs(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searcher) {
     for i in lo..hi {
         let doc = posting(db, i, mut s).to_u64()
-        s.sorting.push((doc << 32) | SINGLE | s.known.len())
-        s.known.push(s.block_standings[i % capillary.index.BLOCK])
+        s.sorting.push((doc << 32) | SINGLE | i)
     }
 }
 
@@ -1459,7 +1473,7 @@ priv fn look_beside_term(db: capillary.index.Db, request: Request, from: u32, to
     for i in lo..hi {
         let doc = posting(db, i, mut s)
         if !s.lands.is_empty() && !in_ranges(s.lands, doc) { continue }
-        let standing = s.block_standings[i % capillary.index.BLOCK]
+        let standing = block_standing(db, i, mut s)
         look(db, request, doc, standing, done, near_limit(request), mut s)
         if s.cut_short { return }
     }
@@ -1490,7 +1504,7 @@ priv fn add_postings(
     for i in lo..hi {
         let doc = posting(db, i, mut s)
         if !in_ranges(s.ranges, doc) { continue }
-        let standing = s.block_standings[i % capillary.index.BLOCK]
+        let standing = block_standing(db, i, mut s)
         look(db, request, doc, standing, done, near_limit(request), mut s)
         if s.cut_short { return }
     }
@@ -1537,12 +1551,20 @@ priv fn load_postings(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searcher)
     s.fetcher.fetch(db.d, from, std.num.min(db.block_data(last) + capillary.index.MOST_BLOCK - from, 1 << 20))
 }
 
+/// The standing beside posting number `i`. The next one asked for is mostly in the same block.
+@inline
+priv fn block_standing(db: capillary.index.Db, i: u64, mut s: Searcher) -> u64 {
+    let at = db.block_data(i / capillary.index.BLOCK)
+    if s.block_standings.at != at { s.block_standings.open(db.d, at) }
+    s.block_standings.get(db.d, i % capillary.index.BLOCK)
+}
+
 /// Posting number `i`.
 @inline
 priv fn posting(db: capillary.index.Db, i: u64, mut s: Searcher) -> u32 {
     let block = i / capillary.index.BLOCK
     if s.block_at != block {
-        db.unpack(block, mut s.block, mut s.block_standings)
+        db.unpack(block, mut s.block)
         s.block_at = block
     }
     s.block[i % capillary.index.BLOCK]
@@ -1648,7 +1670,7 @@ priv fn look_at_parts(db: capillary.index.Db, query: [u8], request: Request, don
             let box: Option<capillary.index.Block> = if request.near is .Some(_) && s.numbers.is_empty() { Option.Some(db.block(p.at.to_u64() / capillary.index.BLOCK)) } else { .None }
             for k in p.at.to_u64()..p.end.to_u64() {
                 let doc = posting(db, k, mut s)
-                let standing = s.block_standings[k % capillary.index.BLOCK]
+                let standing = block_standing(db, k, mut s)
                 let near = p.near
                 if box is .Some(b) && request.near is .Some(point) { near = near_block(point, db.place(p.at.to_u64() / capillary.index.BLOCK, k % capillary.index.BLOCK, b)) }
                 look(db, request, doc, standing, done, near, mut s)
@@ -2361,7 +2383,7 @@ priv fn find_house(
             if end == 1 && value == 0 { break }
             let end = doc.first_house + doc.houses
             let at = first_house(db, doc.first_house, end, value)
-            while at < end.to_u64() && db.house(at.to_u32()).value == value {
+            while at < end.to_u64() && db.house_value(at.to_u32()) == value {
                 let number = db.string(db.house(at.to_u32()).number)
                 if !in_box(request, db.house(at.to_u32()).lat, db.house(at.to_u32()).lon) {
                     at += 1
@@ -2501,7 +2523,7 @@ priv fn first_house(db: capillary.index.Db, from: u32, to: u32, value: u32) -> u
     let hi = to.to_u64()
     while lo < hi {
         let mid = (lo + hi) / 2
-        if db.house(mid.to_u32()).value < value { lo = mid + 1 } else { hi = mid }
+        if db.house_value(mid.to_u32()) < value { lo = mid + 1 } else { hi = mid }
     }
     lo
 }
