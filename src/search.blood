@@ -56,6 +56,8 @@ pub struct Hit {
     pub missed: bool = false,
     /// The house with the closest number, if the street does not have the typed one.
     pub closest: u32 = NONE,
+    /// Where the typed number must be, between two known ones.
+    pub estimate: Option<Point> = .None,
     /// Only a house with a similar number was found.
     pub loose: bool = false,
     /// What tells this entry from one that would read the same.
@@ -2152,8 +2154,8 @@ priv fn judge(db: capillary.index.Db, query: [u8], request: Request, id: u32, mo
         municipality: doc.standing & capillary.index.MUNICIPALITY != 0,
         county: db.word(db.area_part(doc.area, capillary.dump.COUNTY, request.lang)), importance: doc.importance,
     }
-    let closest = if best_missed && is_street { closest_house(db, doc, s, best_hit) } else { NONE }
-    keep(mut s, Hit { score: best, doc: id, house: best_house, name: best_name, begun: best_begun, missed: best_missed, closest, loose: best_loose, whole: best_whole, place })
+    let (closest, estimate): (u32, Option<Point>) = if best_missed && is_street { closest_house(db, query, doc, s, best_hit) } else { (NONE, Option.None) }
+    keep(mut s, Hit { score: best, doc: id, house: best_house, name: best_name, begun: best_begun, missed: best_missed, closest, estimate, loose: best_loose, whole: best_whole, place })
 }
 
 /// How far the next piece of a street may be, if the house has another postcode than the one typed.
@@ -2450,18 +2452,61 @@ priv fn find_house(
     (NONE, -capillary.rank.NO_HOUSE_PENALTY.to_i64(), explained)
 }
 
-/// The house of a street whose number is closest to the typed one, which the street does not have. `in_name`: words of the name.
-priv fn closest_house(db: capillary.index.Db, doc: capillary.index.Entry, s: Searcher, in_name: u32) -> u32 {
+/// The house of a street whose number is closest to the typed one, which the street does not have, and where that must be. `in_name`:
+/// words of the name.
+priv fn closest_house(db: capillary.index.Db, query: [u8], doc: capillary.index.Entry, s: Searcher, in_name: u32) -> (u32, Option<Point>) {
     for n in s.numbers {
         if n.words > 1 || n.five || n.value == 0 || in_name & number_words(n) != 0 { continue }
         let end = doc.first_house + doc.houses
+        if doc.houses == 0 { return (NONE, .None) }
         let at = first_house(db, doc.first_house, end, n.value).to_u32()
-        if doc.houses == 0 { return NONE }
-        if at == end { return end - 1 }
-        if at == doc.first_house { return at }
-        return if n.value - db.house(at - 1).value <= db.house(at).value - n.value { at - 1 } else { at }
+        if at == end { return (end - 1, .None) }
+        if at == doc.first_house { return (at, .None) }
+        let closest = if n.value - db.house(at - 1).value <= db.house(at).value - n.value { at - 1 } else { at }
+        return (closest, if capillary.index.is_plain(query[n.from.to_u64()..n.to.to_u64()], n.value) { between(db, doc, at, n.value) } else { .None })
     }
-    NONE
+    (NONE, .None)
+}
+
+/// The two numbers around an unknown one may be this far apart, and so may their houses.
+priv const ESTIMATE_NUMBERS: u32 = 10
+priv const ESTIMATE_METRES: f64 = 250.0
+/// All houses with one number must be this close together, or it is not clear which one is meant.
+priv const ESTIMATE_SAME_METRES: f64 = 100.0
+
+/// Where the number `value` must be, which the street does not have: between the next lower and the next higher one on the same side, as
+/// far from them as their numbers say. `at`: the first house with a higher number.
+priv fn between(db: capillary.index.Db, doc: capillary.index.Entry, at: u32, value: u32) -> Option<Point> {
+    // In Japan numbers go around a block or by age.
+    if db.area_country(doc.area) == 0x6a70 { return .None }
+    let below = neighbour(db, doc, at, value, false)?
+    let above = neighbour(db, doc, at, value, true)?
+    if above.0 - below.0 > ESTIMATE_NUMBERS { return .None }
+    let (a, b) = (below.1, above.1)
+    if capillary.geo.distance(a.lat, a.lon, b.lat, b.lon) > ESTIMATE_METRES { return .None }
+    let share = (value - below.0).to_i64()
+    let whole = (above.0 - below.0).to_i64()
+    .Some(Point { lat: (a.lat.to_i64() + (b.lat.to_i64() - a.lat.to_i64()) * share / whole).to_i32(), lon: (a.lon.to_i64() + (b.lon.to_i64() - a.lon.to_i64()) * share / whole).to_i32() })
+}
+
+/// The next lower or higher number on the same side of the street that is nothing but a number, and its place, if that is clear.
+priv fn neighbour(db: capillary.index.Db, doc: capillary.index.Entry, at: u32, value: u32, up: bool) -> Option<(u32, Point)> {
+    let found: Option<(u32, Point)> = .None
+    let i = at
+    loop {
+        if if up { i == doc.first_house + doc.houses } else { i == doc.first_house } { break }
+        let h = db.house(if up { i } else { i - 1 })
+        i = if up { i + 1 } else { i - 1 }
+        if (if up { h.value - value } else { value - h.value }) >= ESTIMATE_NUMBERS { break }
+        if found is .Some(f) {
+            if h.value != f.0 { break }
+            if h.number == capillary.index.plain_string(h.value) && capillary.geo.distance(h.lat, h.lon, f.1.lat, f.1.lon) > ESTIMATE_SAME_METRES { return .None }
+            continue
+        }
+        if (h.value ^ value) & 1 == 1 || h.value == 0 || h.value >= capillary.index.PLAIN_NUMBERS || h.number != capillary.index.plain_string(h.value) { continue }
+        found = .Some((h.value, Point { lat: h.lat, lon: h.lon }))
+    }
+    found
 }
 
 /// The number a house number begins with.

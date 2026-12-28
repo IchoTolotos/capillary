@@ -190,6 +190,11 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
             lat = h.lat
             lon = h.lon
             field(mut out, "closest_housenumber", db.string(h.number))
+            if hit.estimate is .Some(p) {
+                lat = p.lat
+                lon = p.lon
+                out.push_str(",\"estimated\":true")
+            }
         }
         if !is_street {
             field(mut out, "housenumber", db.string(doc.number))
