@@ -11,7 +11,7 @@ pub struct Shorts {
 }
 
 pub fn Shorts.new() -> Shorts {
-    let list: [(view str, view str); 117] = [
+    let list: [(view str, view str); 240] = [
         ("av", "avenue"), ("av", "avenida"), ("av", "avinguda"), ("ave", "avenue"), ("avda", "avenida"),
         ("bd", "boulevard"), ("blvd", "boulevard"), ("boul", "boulevard"), ("bd", "bulevardul"), ("bul", "bulevar"),
         ("rd", "road"), ("ln", "lane"), ("sq", "square"), ("dr", "drive"), ("dr", "doktor"), ("dr", "doutor"), ("dr", "docteur"),
@@ -28,6 +28,14 @@ pub fn Shorts.new() -> Shorts {
         ("hts", "heights"), ("plz", "plaza"), ("cv", "cove"), ("aly", "alley"), ("mt", "mount"), ("ft", "fort"), ("pt", "point"),
         ("1st", "first"), ("2nd", "second"), ("3rd", "third"), ("4th", "fourth"), ("5th", "fifth"), ("6th", "sixth"), ("7th", "seventh"), ("8th", "eighth"),
         ("9th", "ninth"), ("10th", "tenth"),
+        ("g", "gate"), ("g", "gata"), ("v", "vei"), ("v", "veg"), ("sdr", "søndre"), ("sdr", "sønder"), ("ndr", "nordre"), ("nr", "nørre"), ("gl", "gammel"), ("gl", "gamle"), ("v", "vester"), ("v", "vestre"), ("ø", "øster"), ("ø", "østre"), ("skt", "sankt"), ("ll", "lille"), ("st", "store"), ("kgs", "kongens"),
+        ("tn", "tänav"), ("mnt", "maantee"), ("pst", "puiestee"), ("t", "tie"), ("k", "katu"),
+        ("v", "van"), ("pr", "prins"), ("pr", "prinses"), ("burg", "burgemeester"), ("kte", "korte"), ("gen", "generaal"), ("zr", "zuster"), ("dr", "dokter"), ("min", "minister"), ("past", "pastoor"), ("verl", "verlengde"), ("ln", "laan"), ("kon", "koning"), ("kon", "koningin"), ("mkt", "markt"), ("wg", "weg"), ("l", "lange"),
+        ("estr", "estrada"), ("tv", "travessa"), ("pe", "padre"), ("pca", "praça"), ("vl", "vila"), ("jd", "jardim"), ("jrd", "jardim"), ("bc", "beco"), ("rod", "rodovia"), ("cel", "coronel"), ("gov", "governador"), ("pres", "presidente"), ("eng", "engenheiro"), ("dep", "deputado"), ("ver", "vereador"), ("mal", "marechal"), ("cap", "capitão"), ("sgt", "sargento"), ("ten", "tenente"), ("profa", "professora"), ("alm", "almirante"),
+        ("gr", "grove"), ("tce", "terrace"), ("tc", "terrace"), ("esp", "esplanade"), ("cl", "close"), ("cl", "circle"), ("cr", "crescent"), ("wy", "way"), ("hy", "highway"), ("pde", "parade"), ("cct", "circuit"), ("mtn", "mountain"), ("xing", "crossing"), ("lk", "lake"), ("rdg", "ridge"), ("vw", "view"), ("hl", "hill"), ("hls", "hills"), ("ctr", "center"), ("ctr", "centre"), ("vly", "valley"), ("jct", "junction"), ("bnd", "bend"), ("ldg", "landing"), ("spgs", "springs"), ("gln", "glen"), ("crk", "creek"), ("pk", "park"), ("vlg", "village"), ("mnr", "manor"), ("hbr", "harbour"), ("hbr", "harbor"),
+        ("c", "cesta"), ("sp", "spodnji"), ("sp", "spodnja"), ("zg", "zgornji"), ("zg", "zgornja"), ("vel", "velika"),
+        ("marsz", "marszałka"), ("kard", "kardynała"), ("ks", "księdza"), ("ks", "księcia"), ("mjr", "majora"), ("gen", "generała"), ("dr", "doktora"), ("św", "świętego"), ("św", "świętej"), ("płk", "pułkownika"), ("kpt", "kapitana"), ("bp", "biskupa"),
+        ("crs", "cours"), ("imp", "impasse"), ("all", "allée"), ("mal", "maréchal"), ("pdt", "président"), ("cdt", "commandant"), ("col", "colonel"), ("lt", "lieutenant"), ("fg", "faubourg"), ("s", "san"), ("p", "piazza"), ("lgo", "largo"),
         ("i", "primo"), ("ii", "secondo"), ("iv", "quattro"), ("xx", "venti"), ("xxv", "venticinque"), ("josef", "joseph"),
     ]
     let tokens = capillary.text.Tokens.new()
@@ -35,7 +43,7 @@ pub fn Shorts.new() -> Shorts {
     for p in list { pairs.push((simple(p.0, mut tokens), simple(p.1, mut tokens))) }
     // "Str. Mihai Eminescu" outside Germany. For "Damstr. 5" see `straat` in the search.
     for long in ["strada", "straat", "street"] { pairs.push(("strasse", simple(long, mut tokens))) }
-    let kinds: [view str; 149] = [
+    let kinds: [view str; 174] = [
         "street", "st", "road", "rd", "avenue", "ave", "av", "lane", "ln", "drive", "dr", "court", "ct", "place", "pl", "way", "boulevard", "blvd", "circle", "cir",
         "terrace", "ter", "square", "sq", "highway", "hwy", "route", "rte", "parkway", "pkwy", "expressway", "expy", "expwy", "freeway", "fwy", "estate", "estates", "est", "ests", "trail", "trl", "plaza", "plz", "crescent", "cres", "close", "walk", "row",
         "loop", "north", "south", "east", "west", "n", "s", "e", "w", "ne", "nw", "se", "sw", "northeast", "northwest", "southeast", "southwest",
@@ -45,6 +53,7 @@ pub fn Shorts.new() -> Shorts {
         "ulica", "ul", "ulice", "aleja", "plac", "osiedle", "náměstí", "námestie", "třída", "utca", "út", "tér", "krt", "bulevar", "bulevardul", "calea", "aleea",
         "улица", "ул", "проспект", "пр", "переулок", "пер", "бульвар", "бул", "шоссе", "площадь", "пл", "вулиця", "вул", "провулок", "вуліца", "көшесі",
         "caddesi", "cad", "cadde", "sokak", "sok", "sk", "mahallesi", "mah", "bulvarı", "jalan", "jl", "ถนน",
+        "gate", "gata", "vei", "veg", "tänav", "tn", "mnt", "maantee", "puiestee", "pst", "tie", "katu", "cesta", "grove", "gr", "tce", "tc", "cl", "wy", "esp", "esplanade", "parade", "pde", "cct", "circuit",
     ]
     let ways: Vec<str> = []
     for k in kinds { ways.push(simple(k, mut tokens)) }
@@ -96,7 +105,7 @@ pub fn Shorts.is_nearly_way(s: Shorts, word: [u8]) -> bool {
 /// Words that say what kind of town or region it is.
 pub fn is_region(word: [u8]) -> bool {
     for w in ["city", "county", "state", "province", "district", "region", "republic", "municipality", "town", "township", "borough", "provincia", "departamento", "distrito",
-        "municipio", "republica", "republika", "kreis", "landkreis", "comune", "commune", "gmina", "powiat", "wojewodztwo", "woj", "stadt", "grad", "van", "город", "городской", "округ", "район", "область", "обл",
+        "municipio", "republica", "republika", "kreis", "landkreis", "comune", "commune", "gmina", "powiat", "wojewodztwo", "woj", "stadt", "grad", "linn", "kula", "alevik", "alev", "vald", "van", "город", "городской", "округ", "район", "область", "обл",
         "край", "республика", "область", "район", "місто"] { if std.bytes.eq(word, w) { return true } }
     false
 }
