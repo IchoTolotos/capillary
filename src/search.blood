@@ -419,9 +419,16 @@ priv fn answer(db: capillary.index.Db, asked: [u8], wish: Request, mut s: Search
         let with_typos = poor(s)
         if with_typos {
             try_typos(db, query, request, mut s)
-        } else if only_begun(s.hits) && s.tokens.len() == s.words.len() {
+        } else {
             // "Dresdne" is the beginning of Dresdner Heide. That must not hide Dresden.
-            if add_typos(db, query, s.words.len() - 1, false, mut s) { collect(db, query, request, mut s) }
+            let begun = only_begun(s.hits) && s.tokens.len() == s.words.len()
+            // Streets in three towns are called "Cincinatti", but Cincinnati is meant.
+            let obscure = is_obscure(db, request, s)
+            if begun || obscure {
+                let before = s.hits.clone()
+                if add_typos(db, query, if obscure { 0 } else { s.words.len() - 1 }, false, mut s) { collect(db, query, request, mut s) }
+                if !begun && (s.hits.is_empty() || db.entry(s.hits[0].doc).importance < capillary.rank.FAMOUS) { s.hits = move before }
+            }
         }
         if s.hits.is_empty() || s.hits[0].missed || s.hits[0].loose { try_other_town(db, query, request, mut s) }
         if s.hits.is_empty() || (with_typos && s.hits[0].missed) { try_other_code(db, query, request, mut s) }
@@ -544,6 +551,19 @@ priv fn try_spoken_number(db: capillary.index.Db, query: [u8], request: Request,
 priv fn try_typos(db: capillary.index.Db, query: [u8], request: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
     if add_typos(db, query, 0, true, mut s) { collect(db, query, request, mut s) }
     if poor(s) && add_typos(db, query, 0, false, mut s) { collect(db, query, request, mut s) }
+}
+
+/// Whether a short query for a place, without a house number, found only what hardly anybody knows.
+priv fn is_obscure(db: capillary.index.Db, request: Request, s: Searcher) -> bool {
+    if !s.numbers.is_empty() || s.words.len() > 2 || s.tokens.len() != s.words.len() || !kind_wanted(request, capillary.dump.KIND_CITY) { return false }
+    let letters: u64 = 0
+    for i in 0..s.words.len() {
+        if s.words[i].way { return false }
+        letters += capillary.text.letters(s.tokens.token(i))
+    }
+    if letters < 6 { return false }
+    for i in 0..std.num.min(s.hits.len(), 5) { if db.entry(s.hits[i].doc).importance > capillary.rank.OBSCURE { return false } }
+    true
 }
 
 priv fn only_begun(hits: Vec<Hit>) -> bool {

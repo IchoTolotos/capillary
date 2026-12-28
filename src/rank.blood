@@ -129,6 +129,10 @@ pub const OTHER_HOUSE_PENALTY: u64 = 4
 pub const MOST_OTHER_HOUSE: u64 = 40
 /// Below this, an answer is poor enough to look for typos as well.
 pub const WEAK_ANSWER: i64 = 900
+/// Places of less importance are known only to those who live there.
+pub const OBSCURE: u16 = 3000
+/// Places of this importance are known all over the country.
+pub const FAMOUS: u16 = 6000
 /// Below this, hardly anything of it is right.
 pub const NO_ANSWER: i64 = 450
 

@@ -310,6 +310,7 @@ pub fn prepare(move rows: capillary.dump.Rows, land: [u32; 4], path: str, turn: 
     }
     rows.named = []
     let _ = towns_not_forests(rows, mut drafts)
+    forget_fame_of_chains(rows, mut drafts)
     let house_order = street_parts(mut rows, joined, mut drafts)
     let houses_joined = joined.joined
     let _ = move joined
@@ -576,6 +577,28 @@ priv fn towns_not_forests(rows: capillary.dump.Rows, mut drafts: Vec<Draft>) -> 
         drafts[m.0].lon = points[k].1
     }
     moves.len()
+}
+
+/// So many places of the same name and the same importance are branches.
+priv const BRANCHES: u64 = 3
+
+/// The dump gives some branches of a chain the importance of the whole company, those that name it on the map. Then a supermarket at the other end of
+/// the country would come before the one around the corner.
+priv fn forget_fame_of_chains(rows: capillary.dump.Rows, mut drafts: Vec<Draft>) {
+    let list: Vec<(u64, u32)> = []
+    for i in 0..drafts.len() {
+        let d = drafts[i]
+        if d.kind != capillary.dump.KIND_HOUSE || d.importance == 0 || d.names == 0 || capillary.search.is_long(rows.strings.at(d.tag)) { continue }
+        list.push(((local_name(rows, d.names).to_u64() << 16) | d.importance.to_u64(), i.to_u32()))
+    }
+    list.sort_unstable_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let from: u64 = 0
+    while from < list.len() {
+        let to = from + 1
+        while to < list.len() && list[to].0 == list[from].0 { to += 1 }
+        if to - from >= BRANCHES { for k in from..to { drafts[list[k].1.to_u64()].importance = 0 } }
+        from = to
+    }
 }
 
 priv fn land(rows: capillary.dump.Rows, area: u32) -> u32 { std.bytes.load_u32_le(rows.areas.at(area), capillary.dump.AREA_CC * 4) }

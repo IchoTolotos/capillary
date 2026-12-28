@@ -11,7 +11,7 @@ pub struct Shorts {
 }
 
 pub fn Shorts.new() -> Shorts {
-    let list: [(view str, view str); 240] = [
+    let list: [(view str, view str); 238] = [
         ("av", "avenue"), ("av", "avenida"), ("av", "avinguda"), ("ave", "avenue"), ("avda", "avenida"),
         ("bd", "boulevard"), ("blvd", "boulevard"), ("boul", "boulevard"), ("bd", "bulevardul"), ("bul", "bulevar"),
         ("rd", "road"), ("ln", "lane"), ("sq", "square"), ("dr", "drive"), ("dr", "doktor"), ("dr", "doutor"), ("dr", "docteur"),
@@ -28,9 +28,9 @@ pub fn Shorts.new() -> Shorts {
         ("hts", "heights"), ("plz", "plaza"), ("cv", "cove"), ("aly", "alley"), ("mt", "mount"), ("ft", "fort"), ("pt", "point"),
         ("1st", "first"), ("2nd", "second"), ("3rd", "third"), ("4th", "fourth"), ("5th", "fifth"), ("6th", "sixth"), ("7th", "seventh"), ("8th", "eighth"),
         ("9th", "ninth"), ("10th", "tenth"),
-        ("g", "gate"), ("g", "gata"), ("v", "vei"), ("v", "veg"), ("sdr", "søndre"), ("sdr", "sønder"), ("ndr", "nordre"), ("nr", "nørre"), ("gl", "gammel"), ("gl", "gamle"), ("v", "vester"), ("v", "vestre"), ("ø", "øster"), ("ø", "østre"), ("skt", "sankt"), ("ll", "lille"), ("st", "store"), ("kgs", "kongens"),
+        ("g", "gate"), ("g", "gata"), ("v", "vei"), ("v", "veg"), ("sdr", "søndre"), ("sdr", "sønder"), ("ndr", "nordre"), ("nr", "nørre"), ("gl", "gammel"), ("gl", "gamle"), ("v", "vester"), ("v", "vestre"), ("ø", "øster"), ("ø", "østre"), ("skt", "sankt"), ("st", "store"), ("kgs", "kongens"),
         ("tn", "tänav"), ("mnt", "maantee"), ("pst", "puiestee"), ("t", "tie"), ("k", "katu"),
-        ("v", "van"), ("pr", "prins"), ("pr", "prinses"), ("burg", "burgemeester"), ("kte", "korte"), ("gen", "generaal"), ("zr", "zuster"), ("dr", "dokter"), ("min", "minister"), ("past", "pastoor"), ("verl", "verlengde"), ("ln", "laan"), ("kon", "koning"), ("kon", "koningin"), ("mkt", "markt"), ("wg", "weg"), ("l", "lange"),
+        ("v", "van"), ("pr", "prins"), ("pr", "prinses"), ("burg", "burgemeester"), ("kte", "korte"), ("gen", "generaal"), ("zr", "zuster"), ("dr", "dokter"), ("min", "minister"), ("past", "pastoor"), ("verl", "verlengde"), ("ln", "laan"), ("kon", "koning"), ("kon", "koningin"), ("mkt", "markt"), ("wg", "weg"), 
         ("estr", "estrada"), ("tv", "travessa"), ("pe", "padre"), ("pca", "praça"), ("vl", "vila"), ("jd", "jardim"), ("jrd", "jardim"), ("bc", "beco"), ("rod", "rodovia"), ("cel", "coronel"), ("gov", "governador"), ("pres", "presidente"), ("eng", "engenheiro"), ("dep", "deputado"), ("ver", "vereador"), ("mal", "marechal"), ("cap", "capitão"), ("sgt", "sargento"), ("ten", "tenente"), ("profa", "professora"), ("alm", "almirante"),
         ("gr", "grove"), ("tce", "terrace"), ("tc", "terrace"), ("esp", "esplanade"), ("cl", "close"), ("cl", "circle"), ("cr", "crescent"), ("wy", "way"), ("hy", "highway"), ("pde", "parade"), ("cct", "circuit"), ("mtn", "mountain"), ("xing", "crossing"), ("lk", "lake"), ("rdg", "ridge"), ("vw", "view"), ("hl", "hill"), ("hls", "hills"), ("ctr", "center"), ("ctr", "centre"), ("vly", "valley"), ("jct", "junction"), ("bnd", "bend"), ("ldg", "landing"), ("spgs", "springs"), ("gln", "glen"), ("crk", "creek"), ("pk", "park"), ("vlg", "village"), ("mnr", "manor"), ("hbr", "harbour"), ("hbr", "harbor"),
         ("c", "cesta"), ("sp", "spodnji"), ("sp", "spodnja"), ("zg", "zgornji"), ("zg", "zgornja"), ("vel", "velika"),

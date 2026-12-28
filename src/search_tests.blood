@@ -978,3 +978,18 @@ test "every way to go through the index finds the same" {
         }
     }
 }
+
+test "the next branch of a chain comes before a famous one far away" {
+    let dump = capillary.fixture.dump()
+    for x in [("81", "0.45", "8.0", "49.0"), ("82", "0.45", "8.2", "49.0"), ("83", "0.45", "8.4", "49.0"), ("84", "0.0", "8.7667", "50.81")] {
+        dump.push(capillary.fixture.place(std.num.parse_u64(x.0)?, "shop", "supermarket", "house", x.1, "\"name\":{\"name\":\"Kaufmarkt\"},\"address\":{},\"country_code\":\"de\"", x.2, x.3))
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "c.geo")?
+        let d = std.sys.Fs.read("c.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        search(db, b"Kaufmarkt", Request { limit: 1, near: .Some(Point { lat: 508_000_000, lon: 87_600_000 }) }, mut s)
+        assert s.hits[0].place.lat == 508_100_000
+    }
+}
