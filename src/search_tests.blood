@@ -860,13 +860,21 @@ test "a missing number between two known ones is estimated, and nothing else" {
             search(db, std.bytes.of_str("Am Hang ${x.0}, Marburg"), Request { limit: 1 }, mut s)
             assert s.hits[0].house == NONE && s.hits[0].closest != NONE
             assert s.hits[0].estimate is .Some(_)
-            let .Some(p) = s.hits[0].estimate else { return }
-            assert p.lat == 508_000_000 && p.lon - x.1 < 20 && x.1 - p.lon < 20
+            let .Some(e) = s.hits[0].estimate else { return }
+            assert e.at.lat == 508_000_000 && e.at.lon - x.1 < 20 && x.1 - e.at.lon < 20
         }
         let out = std.bytes.Bytes.new()
         capillary.reply.features(db, s.hits, 0, false, mut s.fetcher, mut out)
         let text = out.to_str() ?? ""
-        assert text.contains("\"closest_housenumber\":\"6 a\",\"estimated\":true") && !text.contains("\"housenumber\"")
+        assert text.contains("\"type\":\"house\",\"housenumber\":\"7\",\"estimated\":true,\"street\":\"Am Hang\"") && !text.contains("osm_id") && !text.contains("closest")
+        // Whoever wants only houses gets it, and whoever wants only streets gets the street.
+        for houses in [true, false] {
+            let kind = if houses { capillary.dump.KIND_HOUSE } else { capillary.dump.KIND_STREET }
+            search(db, b"Am Hang 7, Marburg", Request { limit: 1, kinds: 1u32 << kind.to_u32() }, mut s)
+            assert s.hits.len() == 1 && s.hits[0].house == NONE && (s.hits[0].estimate is .Some(_)) == houses
+        }
+        search(db, b"Am Hang 40, Marburg", Request { limit: 1, kinds: 1u32 << capillary.dump.KIND_HOUSE.to_u32() }, mut s)
+        assert s.hits.is_empty()
         // Before the first, after the last, with a letter, 12 numbers apart, and next to a number that is in two places.
         for x in ["1, Marburg", "10, Marburg", "40, Marburg", "4 b, Marburg", "8, Kassel", "4, Fulda"] {
             search(db, std.bytes.of_str("Am Hang $x"), Request { limit: 1 }, mut s)

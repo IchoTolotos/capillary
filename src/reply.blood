@@ -173,7 +173,7 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
     let lat = doc.lat
     let lon = doc.lon
     out.push_str("{\"type\":\"Feature\",\"properties\":{\"type\":")
-    text(mut out, std.bytes.of_str(kind_name(if has_house { 0 } else { doc.kind })))
+    text(mut out, std.bytes.of_str(kind_name(if has_house || hit.estimate is .Some(_) { 0 } else { doc.kind })))
     let name = display_name(db, doc.names, lang)
     if has_house {
         let h = db.house(hit.house)
@@ -182,6 +182,15 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
         lon = h.lon
         field(mut out, "housenumber", db.string(h.number))
         field(mut out, "street", street_name(db, doc.names, lang, hit.house))
+    } else if hit.estimate is .Some(e) {
+        // No map or register has this house, and it has no id: only its place is known, from those beside it.
+        osm = 0
+        lat = e.at.lat
+        lon = e.at.lon
+        out.push_str(",\"housenumber\":\"")
+        out.push_u64(e.number.to_u64())
+        out.push_str("\",\"estimated\":true")
+        field(mut out, "street", name)
     } else {
         field(mut out, "name", name)
         if hit.closest != capillary.search.NONE {
@@ -190,11 +199,6 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
             lat = h.lat
             lon = h.lon
             field(mut out, "closest_housenumber", db.string(h.number))
-            if hit.estimate is .Some(p) {
-                lat = p.lat
-                lon = p.lon
-                out.push_str(",\"estimated\":true")
-            }
         }
         if !is_street {
             field(mut out, "housenumber", db.string(doc.number))
@@ -221,6 +225,6 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
     field(mut out, "country", db.text(db.area_part(doc.area, capillary.index.AREA_PART_COUNTRY, lang)))
     field(mut out, "postcode", db.text(db.area_postcode(doc.area)))
     country_code(db.area_country(doc.area), mut out)
-    if !has_house && (doc.west != doc.east || doc.north != doc.south) { extent(doc.west, doc.north, doc.east, doc.south, mut out) }
+    if !has_house && hit.estimate is .None && (doc.west != doc.east || doc.north != doc.south) { extent(doc.west, doc.north, doc.east, doc.south, mut out) }
     point(lat, lon, mut out)
 }
