@@ -54,7 +54,8 @@ Weak: streets that are only numbers (Costa Rica, Japan), Arabic without its smal
 
 ## With the addresses of official registers
 
-The index of Europe with and without them (`fetch-addresses.sh`, Overture 2026-12-16.0 and Bavaria from basemap.de).
+The index of Europe with and without them (`fetch-addresses.sh`, Overture 2026-12-16.0 and Bavaria from basemap.de). Sizes and memory in the two tables of this
+section are from 27 December, before indexes were packed; see [Builds](#builds) for today's.
 
 | | Only the map | With registers |
 |---|---|---|
@@ -96,7 +97,7 @@ Milliseconds, p50 / p95. Photon had a heap of 14 GB; with 8 GB it refused reques
 | 8 at once | 0.27 / 2.8 | 14 / 42 |
 | 16 at once | 0.54 / 6.0 | 29 / 63 |
 | Nothing in memory yet | 0.92 / 5.3 | 11 / 38 |
-| Index of Europe on the disk | 13.0 GB | 48.9 GB |
+| Index of Europe on the disk, before it was packed | 13.0 GB | 48.9 GB |
 | Own memory | about 10 MB, up to 320 MB under full load | 10 GB |
 | Parts of the index the system kept in memory | 1.8 GB | 11.5 GB |
 
@@ -105,14 +106,26 @@ longer: 0.4 / 14 instead of 0.3 / 8 ms.
 
 ## Builds
 
-| | Time | Memory | Disk at most | Index |
+| | Time | Memory | Index |
+|---|---|---|---|
+| Planet with registers, while it downloads | 15 min | 11 GB | 27.3 GB: 510 million houses |
+| Germany with registers, from a stored dump | 36 s | 3.3 GB | 1.4 GB |
+
+Since 28 December houses, details, grid cells and standings are packed ([how](index-format.md)), and the build holds less at a time. The same data before that:
+
+| | Index before | Now | Memory before | Now |
 |---|---|---|---|---|
-| Planet, while it downloads | 14 min | 9 GB | 36 GB | 33.0 GB: 376 million places, 273 million houses |
-| Europe, from a stored dump | 5 min | 5 GB | 1.2 GB besides index and dump | 13.0 GB |
+| Planet, only the map | 33.0 GB | not built | 9 GB | |
+| Planet with registers | 42.0 GB | 27.3 GB | 17 GB | 11.2 GB |
+| USA with registers | 8.0 GB | 4.8 GB | 14.2 GB | 9.2 GB |
+| Germany with registers | 2.0 GB | 1.4 GB | 4.6 GB | 3.3 GB |
+
+Nothing is left out: 34,574 requests to the planet, 7,500 to the USA and 7,000 to Germany got the same answers byte by byte from both. A search takes 8 % more
+instructions; the times are the same: 0.22 / 2.5 ms one at a time, 0.36 / 5 ms 8 at once, 1.0 / 9 ms with nothing in memory yet.
 
 The index is the same byte by byte with two processor cores and with all.
 
 ## Checks
 
-92 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
+97 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
 everything, thousands of random searches without a difference; 1.7 million requests in 5 minutes with a limit of 2 GB, none wrong.
