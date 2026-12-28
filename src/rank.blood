@@ -105,6 +105,11 @@ pub const ALT_NAME_PENALTY: u64 = 30
 /// Only the translated name fits. Everybody says Mailand, but few know that a village in Poland was once called
 /// Sophienthal, so it stands behind the Sophienthal in Franconia. Less the better known the place is.
 pub fn translated_penalty(importance: u16) -> u64 { std.num.min(6_000u64.saturating_sub(importance.to_u64()) / 50, 50) }
+/// Only the beginning of a name in a language that answers cannot be shown in fits.
+pub const FOREIGN_BEGUN_PENALTY: u64 = 700
+/// All of such a name fits, but somebody is still typing: "Po" is all of Pau in Occitan, and the beginning of much else. The fewer
+/// letters, the less it says.
+pub fn foreign_typing_penalty(letters: u64) -> u64 { 10u64.saturating_sub(letters) * 60 + 100 }
 /// Germany, Austria and Switzerland win between otherwise equal places.
 pub const HOME_POINTS: u64 = 100
 /// At the given point; half of it 20 km away.

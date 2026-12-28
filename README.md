@@ -4,9 +4,11 @@ A fast geocoder for the whole world that needs almost no memory: it turns typed 
 into addresses. Written in [Blood](https://github.com/anomalyco/blood) 0.0.23, built from OpenStreetMap data, and a drop-in replacement
 for [Photon](https://github.com/komoot/photon)'s `/api` and `/reverse`.
 
-- **Small:** the index of the planet, with the addresses of official registers, is one file of 27 GB that stays on the disk. The server itself needs about 9 MB of
+- **Small:** the index of the planet, with the addresses of official registers, is one file of 18 GB that stays on the disk. The server itself needs about 9 MB of
   memory; the operating system keeps in memory what is used often.
 - **Fast:** half of all searches take less than half a millisecond, 95 % less than 15 ms.
+- **In every language:** München is also Munich, Monaco di Baviera, Мюнхен and ミュンヘン.
+- **Honest:** every answer to a whole address says how likely it is the right one.
 - **Forgiving:** typos, missing accents, short forms, any order of the parts, house numbers with letters and ranges, American addresses.
 - **Quick to build:** the planet in a quarter of an hour, while the map data downloads, with 11 GB of memory, official registers included.
 
@@ -29,10 +31,15 @@ Downloads, programs and indexes live in `../capillary-data` (change with `CAPILL
 
 | | |
 |---|---|
-| `/api?q=…` | Finds places and addresses. `limit`, `lang` (de, en, fr or the local name), `layer` (house, street, locality, district, city, county, state, country, other), `countrycode`, `bbox`, `lat` and `lon` for places nearby first |
+| `/autocomplete?q=…` or `/api?q=…` | For a field in which somebody is typing: the last word may be unfinished. `limit`, `lang` (de, en, fr or the local name), `layer` (house, street, locality, district, city, county, state, country, other), `countrycode`, `bbox`, `lat` and `lon` for places nearby first |
+| `/geocode?q=…` | For whole addresses, with the same options. Every answer has a `confidence`. Instead of `q` the parts, as far as known: `street`, `housenumber`, `district`, `postcode`, `city`, `county`, `state`, `country` (two letters, like `DE`, admit no other country) |
+| `POST /batch` | Up to 100 addresses at once, as a JSON list: `["Rue de Rivoli 99, Paris", {"street": "Main Street", "housenumber": 1, "city": "Springfield"}]`. Options for all of them go behind the `?`. The answer is a list in the same order, each item like one of `/geocode` (one hit, unless `limit` says more), or a `message` if that address is wrong |
 | `/api?postcode=…&countrycode=…` | Where a postcode is: one feature with its middle and its `extent`, from everything that has it in its address |
 | `/reverse?lat=…&lon=…` | What is nearest, within a kilometre |
 | `/status` | Does a real search; shows the date of the map data |
+
+`confidence` is the probability, from 0 to 0.99, that the answer lies within a kilometre of the place that was meant. It is
+[measured](docs/results.md#confidence): of answers with 0.76, about three quarters are right.
 
 Replies are GeoJSON in the shape of Photon. Differences from Photon:
 
@@ -65,8 +72,8 @@ crash does (`<name>.record`, `refused`); it stays on the host.
 ## Code
 
 - `src/`: the programs. `text` simplifies names, `tidy` leaves out what is no address, `shorts` knows short forms, `dump` reads GraphHopper's Photon dump, `streets` joins houses to streets, `build` and `link`
-  write the index, `index` reads it, `search` and `rank` find and order places, `reverse` finds what is near a point, `params`, `reply` and
-  `server` are the HTTP side.
+  write the index, `index` reads it, `search` and `rank` find and order places, `reverse` finds what is near a point, `trust` says how sure
+  an answer is, `params`, `batch`, `reply` and `server` are the HTTP side.
 - `container/`: the images of the compiler and of the server, and the script that keeps two server processes running.
 - `bench/`: tests of quality, speed and breakage. `tools/`: samples from map data and official registers, the table of accents.
 
@@ -84,6 +91,7 @@ crash does (`<name>.record`, `refused`); it stays on the host.
 | `python3 -I tools/check_fold.py <NormalizationTest.txt> ./run.sh /data/bin/capillary-tokens` | Accents against Unicode's own test file |
 | `bench/compare.sh eu bench/queries-eu.json <folder with photon_data>` | Speed against Photon |
 | `bench/server-faults.sh` | Crashes, hangs, damaged files |
+| `node bench/fuzz.mjs <url> bench/queries-de.json 60000 8` | Random and damaged requests; none may break a connection |
 | `MEMORY=2g bench/soak.sh 5 max <folder> eu` | Millions of requests with a memory log |
 
 ## Map data

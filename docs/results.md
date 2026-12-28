@@ -86,6 +86,32 @@ The index of the planet with all 41 registers, against the one with only the map
 Most found before and not now have a postcode that the register corrected, while the test still asks with the old one: 6 of 9 million such corrections outside
 Europe are in Canada.
 
+## Addresses copied from websites
+
+[MESSY STREETS](https://arxiv.org/abs/2609.01612), 959 addresses from all over the world, index of the planet. Percent of first answers in the right cell of the
+grid of the test (geohash; about 2,500, 20 and 0.6 km wide), with twice the standard error.
+
+| | Any answer | 2,500 km | 20 km | 0.6 km |
+|---|---|---|---|---|
+| Capillary, `/api` | 100.0 | 99.7 ± 0.3 | 96.5 ± 1.2 | 80.8 ± 3.2 |
+
+## Confidence
+
+The formula comes from 9,800 addresses, of websites and of registers. This is what it said about 4,999 others from websites, and how many answers were right,
+that is within a kilometre:
+
+| Said, on average | Answers | Right |
+|---|---|---|
+| 0.99 | 2,831 | 99 % |
+| 0.94 | 750 | 92 % |
+| 0.86 | 683 | 85 % |
+| 0.76 | 247 | 77 % |
+| 0.66 | 190 | 75 % |
+| 0.56 | 63 | 62 % |
+| 0.44 | 45 | 44 % |
+| 0.35 | 75 | 39 % |
+| under 0.3 | 96 | 26 % |
+
 ## Speed and size
 
 1,000 different requests from all of Europe, only one of the two servers running, on a server with 12 threads that also did other work.
@@ -136,12 +162,16 @@ invented numbers inside a street 12 % got one, beyond its ends none.
 
 | | Time | Memory | Index |
 |---|---|---|---|
-| Planet with registers, while it downloads | 15 min | 11 GB | 27.3 GB: 510 million houses |
-| Germany with registers, from a stored dump | 36 s | 3.3 GB | 1.4 GB |
+| Planet with registers, while it downloads | 13 to 15 min | 11 GB | 18.4 GB: 510 million houses |
+| Germany with registers, from a stored dump | 36 s | 3.3 GB | 0.9 GB |
 
-Since 28 December houses, details, grid cells and standings are packed ([how](index-format.md)), and the build holds less at a time. The same data before that:
+Version 0.12 packs the lists and the entries as well, and has names in all languages: the planet went from 27.3 to 18.4 GB. The same tests as before give the same
+totals or better, apart from single addresses. Half of the searches, and 95 of 100, are as fast as before (0.4 and 4 to 5 ms one at a time, on a busy computer). The slowest
+hundredth, such as "Avenue Pr" in the whole world, takes a quarter longer, single ones twice as long: up to 0.3 s.
 
-| | Index before | Now | Memory before | Now |
+In version 0.11, houses, details, grid cells and standings are packed ([how](index-format.md)), and the build holds less at a time. The same data before that:
+
+| | Index before | 0.11 | Memory before | 0.11 |
 |---|---|---|---|---|
 | Planet, only the map | 33.0 GB | not built | 9 GB | |
 | Planet with registers | 42.0 GB | 27.3 GB | 17 GB | 11.2 GB |
@@ -155,5 +185,5 @@ The index is the same byte by byte with two processor cores and with all.
 
 ## Checks
 
-99 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
-everything, thousands of random searches without a difference; 1.7 million requests in 5 minutes with a limit of 2 GB, none wrong.
+109 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
+everything, thousands of random searches without a difference; 80,000 random and damaged requests, none breaking a connection; 1.7 million requests in 5 minutes with a limit of 2 GB, none wrong.

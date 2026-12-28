@@ -30,7 +30,7 @@ pub fn nearest(db: capillary.index.Db, at: capillary.search.Point, limit: u64, k
     for i in 0..found.len() { if found[i].house != capillary.search.NONE { found[i].doc = db.doc_of_house(found[i].house) } }
     for n in found {
         if n.metres > RADIUS_METRES { break }
-        let name: u32 = if n.house == capillary.search.NONE { db.word(db.entry(n.doc).names + 4) } else { 0 }
+        let name: u32 = if n.house == capillary.search.NONE { capillary.index.text_key(db.letters(db.name(db.entry(n.doc).names))) } else { 0 }
         out.push(capillary.search.Hit { score: 0, doc: n.doc, house: n.house, name })
     }
 }

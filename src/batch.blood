@@ -1,0 +1,89 @@
+/// Many addresses in one request. Each becomes the target of a request of its own, so that it is read, answered, written down and refused
+/// like one.
+namespace capillary.batch
+
+/// More would keep others waiting for too long. Whoever has more sends several requests at once.
+pub const MOST: u64 = 100
+/// Enough for so many of the longest.
+pub const LONGEST: u64 = 262_144
+
+pub enum BadBatch { Json, TooMany, Item { number: u64 } }
+
+/// `[ "Main Street 1, Springfield", {"street": "Main Street", "housenumber": 1, "city": "Springfield"} ]`. `options`: the query string that holds for all.
+pub fn targets(body: [u8], options: [u8]) -> Vec<std.bytes.Bytes> fails { BadBatch } {
+    let out: Vec<std.bytes.Bytes> = []
+    let pull = std.json.Pull.new(body)
+    try { read(mut pull, options, mut out)? } catch {
+        std.json.Bad { .. } => fail BadBatch.Json,
+        BadBatch.Json => fail BadBatch.Json,
+        BadBatch.TooMany => fail BadBatch.TooMany,
+        BadBatch.Item { number } => fail BadBatch.Item { number },
+    }
+    out
+}
+
+priv fn read(mut pull: std.json.Pull, options: [u8], mut out: Vec<std.bytes.Bytes>) fails { std.json.Bad, BadBatch } {
+    let text = std.bytes.Bytes.new()
+    if !(pull.peek_kind()? is .Array) { fail BadBatch.Json }
+    pull.enter_array()?
+    while pull.next_elem_kind()? is .Some(kind) {
+        if out.len() == MOST { fail BadBatch.TooMany }
+        let target = std.bytes.Bytes.new()
+        target.push_str("/geocode?limit=1&")
+        target.push_bytes(options)
+        match kind {
+            .Str => {
+                target.push_str("&q=")
+                text.clear()
+                encode(pull.read_str_bytes(mut text)?, mut target)
+            },
+            .Object => {
+                pull.enter_object()?
+                while pull.next_field_key()? is .Some(key) {
+                    target.push_byte('&')
+                    encode(key, mut target)
+                    target.push_byte('=')
+                    match pull.peek_kind()? {
+                        .Str => {
+                            text.clear()
+                            encode(pull.read_str_bytes(mut text)?, mut target)
+                        },
+                        // "housenumber": 5
+                        .Number => encode(pull.read_raw()?, mut target),
+                        .Null => pull.skip_value()?,
+                        _ => fail BadBatch.Item { number: out.len() + 1 },
+                    }
+                }
+            },
+            _ => fail BadBatch.Item { number: out.len() + 1 },
+        }
+        out.push(move target)
+    }
+    if !pull.at_end() { fail BadBatch.Json }
+}
+
+/// Writes a text as part of a query string.
+priv fn encode(text: [u8], mut out: std.bytes.Bytes) {
+    let digits = b"0123456789ABCDEF"
+    for b in text {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(digits[(b >> 4).to_u64()])
+            out.push_byte(digits[(b & 15).to_u64()])
+        }
+    }
+}
+
+test "a batch becomes one request per address" {
+    let body = "[\"Rue 5, L\\u00fcx\", {\"street\": \"A&B\", \"housenumber\": 7, \"city\": null}]"
+    let list = targets(std.bytes.of_str(body), b"lang=de")?
+    assert list.len() == 2
+    assert std.bytes.eq(list[0], "/geocode?limit=1&lang=de&q=Rue%205%2C%20L%C3%BCx")
+    assert std.bytes.eq(list[1], "/geocode?limit=1&lang=de&street=A%26B&housenumber=7&city=")
+    for bad in ["", "{}", "[\"a\"", "[\"a\"] x", "[1]", "[{\"q\": [1]}]"] { assert (try targets(std.bytes.of_str(bad), b"")).is_err() }
+    let many = std.bytes.Bytes.new()
+    many.push_byte('[')
+    for i in 0..MOST { many.push_str(if i == 0 { "\"a\"" } else { ",\"a\"" }) }
+    many.push_str(",\"a\"]")
+    assert (try targets(many, b"")).is_err()
+}

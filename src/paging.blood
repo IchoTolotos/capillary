@@ -21,20 +21,20 @@ pub layer Ahead.Off: Ahead { fn load(_pages: [u8]) {} }
 priv const WILL_NEED: i32 = 3
 priv const PAGE: u64 = 4096
 priv const PIECE: u64 = 32
-/// Pages asked for a moment ago need no second request. The place in the list comes from the page number.
-priv const PLACES: u64 = 4096
-priv const MOMENT_NS: u64 = 100_000_000
+/// Pages asked for a moment ago need no second request.
+priv const MOMENT_NS: u64 = 1_000_000_000
 
-pub struct Fetcher { priv recent: Vec<u32>, priv since: u64, pub asked: u64 }
+/// `recent` has a bit for every page of the file.
+pub struct Fetcher { priv recent: Vec<u64>, priv since: u64, pub asked: u64 }
 
-pub fn Fetcher.new() -> Fetcher { Fetcher { recent: Vec.filled(PLACES, 0u32), since: 0, asked: 0 } }
+pub fn Fetcher.new() -> Fetcher { Fetcher { recent: [], since: 0, asked: 0 } }
 
 /// Call this once per search.
 pub fn Fetcher.begin(mut f: Fetcher, now: u64) {
     f.asked = 0
     if now - f.since < MOMENT_NS { return }
     f.since = now
-    for i in 0..PLACES { f.recent[i] = 0 }
+    for i in 0..f.recent.len() { f.recent[i] = 0 }
 }
 
 /// Loads `len` bytes of the file from `at`. It is only a hint, so an error does no harm: the read itself then waits.
@@ -43,14 +43,16 @@ pub fn Fetcher.fetch(mut f: Fetcher, d: [u8], at: u64, len: u64) needs { Ahead }
     let first = at / PAGE
     let end = std.num.min((std.num.min(at + len, d.len()) + PAGE - 1) / PAGE, d.len() / PAGE)
     if first >= end { return }
+    if f.recent.is_empty() { f.recent = Vec.filled(d.len() / PAGE / 64 + 1, 0u64) }
     let known = true
-    for p in first..std.num.min(end, first + 64) {
-        if f.recent[p % PLACES] != p.to_u32() + 1 {
+    for p in first..end {
+        let bit = 1u64 << (p % 64).to_u32()
+        if f.recent[p / 64] & bit == 0 {
             known = false
-            f.recent[p % PLACES] = p.to_u32() + 1
+            f.recent[p / 64] |= bit
         }
     }
-    if known && end - first <= 64 { return }
+    if known { return }
     f.asked += 1
     // The system loads only the beginning of a long part, so ask for it in pieces.
     let at = first

@@ -38,10 +38,9 @@ priv fn some_word(db: capillary.index.Db, mut seed: u64, mut out: std.bytes.Byte
     // few names ("★") have no word.
     let term: Option<u32> = .None
     for _try in 0..100 {
-        let at = db.entry(some_entry(db, mut seed)).names
-        let count = ((db.word(at + 8) >> 8) & 0xff).to_u64()
-        if count == 0 { continue }
-        term = .Some(db.rank(db.word(at + 12 + (next(mut seed) % count) * 4)))
+        let name = db.name(db.entry(some_entry(db, mut seed)).names)
+        if name.count == 0 { continue }
+        term = .Some(db.rank(db.word(name.terms + (next(mut seed) % name.count) * 4)))
         break
     }
     let .Some(known) = term else { return }
@@ -106,7 +105,7 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
         // Every third time a name as the map has it, with accents and all, cut anywhere: long names while typing.
         let whole = next(mut seed) % 3 == 0
         if whole {
-            let name = capillary.reply.name_text(db, db.entry(some_entry(db, mut seed)).names + 4)
+            let name = db.letters(db.name(db.entry(some_entry(db, mut seed)).names))
             let keep = std.num.min(name.len(), 3 + next(mut seed) % 60)
             while keep < name.len() && name[keep] >= 0x80 && name[keep] < 0xc0 { keep += 1 }
             query.push_bytes(name[0..keep])
@@ -133,7 +132,7 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
                 area = other
                 break
             }
-            query.push_bytes(capillary.reply.name_text(db, one.names + 4))
+            query.push_bytes(db.letters(db.name(one.names)))
             query.push_byte(' ')
             query.push_u64(1 + next(mut seed) % 30)
             query.push_str(", ")

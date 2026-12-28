@@ -14,7 +14,7 @@ priv fn ask_in(dump: str, query: str, options: str) -> str needs { capillary.pag
     let _ = capillary.build.build_from_text(std.bytes.of_str(dump), path)?
     let d = std.sys.Fs.read(path)?
     let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-    let p = capillary.params.read(std.bytes.of_str("q=$query$options"), false)?
+    let p = capillary.params.read(std.bytes.of_str("q=$query$options"), capillary.params.Ask.Typing)?
     let s = Searcher.new()
     search(db, p.query, p.request, mut s)
     let out = std.bytes.Bytes.new()
@@ -55,6 +55,17 @@ test "a name is found in any language and shown in the wanted one" {
         assert ask("K%C3%B6ln", "&lang=en")? == "Cologne"
         assert ask("Koeln", "")? == "Köln"
         assert ask("colonia", "")? == "Köln"
+    }
+}
+
+test "names in all other languages find a place, but never before one that is really called so" {
+    let dump = capillary.fixture.dump()
+    dump.push(capillary.fixture.place(80, "place", "city", "city", "0.8", "\"name\":{\"name\":\"München\",\"name:fi\":\"München\",\"name:it\":\"Monaco di Baviera\",\"name:ru\":\"Мюнхен\",\"name:etymology\":\"Mönche\"},\"country_code\":\"de\"", "11.57", "48.13"))
+    dump.push(capillary.fixture.place(81, "place", "village", "city", "0.3", "\"name\":{\"name\":\"Monaco\"},\"country_code\":\"de\"", "11.8", "48.3"))
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        for q in ["%D0%9C%D1%8E%D0%BD%D1%85%D0%B5%D0%BD", "%D0%9C%D1%8E%D0%BD%D1%85", "Monaco+di+Baviera"] { assert ask_in(dump, q, "&limit=1")? == "München" }
+        for q in ["Mon", "Monaco"] { assert ask_in(dump, q, "")? == "Monaco / München" }
+        assert ask_in(dump, "M%C3%B6nche", "")? == ""
     }
 }
 
@@ -486,8 +497,8 @@ test "an address with too much or wrong around it still leads to the street, els
         search(db, b"Qwertzgasse 12, 35075", Request { limit: 1 }, mut s)
         assert s.hits.len() == 1 && s.hits[0].middle is .Some(_)
         let out = std.bytes.Bytes.new()
-        capillary.reply.features(db, s.hits, 0, false, mut s.fetcher, mut out)
-        assert (out.to_str() ?? "").contains("\"osm_value\":\"postcode\"") && (out.to_str() ?? "").contains("35075")
+        capillary.reply.features(db, s.hits, 0, false, true, mut s.fetcher, mut out)
+        assert (out.to_str() ?? "").contains("\"osm_value\":\"postcode\"") && (out.to_str() ?? "").contains("35075") && (out.to_str() ?? "").contains("\"confidence\":0.")
     }
 }
 
@@ -761,7 +772,7 @@ test "a wrong postcode without a town does not lead through every street with a 
         let d = std.sys.Fs.read("rue.geo")?
         let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
         let s = Searcher.new()
-        search(db, b"7 Rue Alleron 37200", capillary.params.read(b"q=x", false)?.request, mut s)
+        search(db, b"7 Rue Alleron 37200", capillary.params.read(b"q=x", capillary.params.Ask.Typing)?.request, mut s)
         assert std.bytes.eq(db.string(db.house(s.hits[0].house).number), b"7")
         assert s.looked_at < 100
     }
@@ -902,9 +913,9 @@ test "a missing number between two known ones is estimated, and nothing else" {
             assert e.at.lat == 508_000_000 && e.at.lon - x.1 < 20 && x.1 - e.at.lon < 20
         }
         let out = std.bytes.Bytes.new()
-        capillary.reply.features(db, s.hits, 0, false, mut s.fetcher, mut out)
+        capillary.reply.features(db, s.hits, 0, false, false, mut s.fetcher, mut out)
         let text = out.to_str() ?? ""
-        assert text.contains("\"type\":\"house\",\"housenumber\":\"7\",\"estimated\":true,\"street\":\"Am Hang\"") && !text.contains("osm_id") && !text.contains("closest")
+        assert text.contains("\"type\":\"house\",\"housenumber\":\"7\",\"estimated\":true,\"street\":\"Am Hang\"") && !text.contains("osm_id") && !text.contains("confidence") && !text.contains("closest")
         // Whoever wants only houses gets it, and whoever wants only streets gets the street.
         for houses in [true, false] {
             let kind = if houses { capillary.dump.KIND_HOUSE } else { capillary.dump.KIND_STREET }

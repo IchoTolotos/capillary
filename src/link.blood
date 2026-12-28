@@ -241,13 +241,20 @@ priv fn put_standings(mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>, d
         let out = std.bytes.Bytes.new()
         let lengths: Vec<u32> = []
         let list: [u64; 64] = [0u64; 64]
+        let (xs, ys): ([u16; 64], [u16; 64]) = ([0u16; 64], [0u16; 64])
         let from = x.from
         while from < x.to {
             let n = std.num.min(x.to - from, capillary.index.BLOCK)
-            for i in 0..n { list[i] = std.bytes.load_u64_le(d, parts[x.part].spans[P_GLANCES].at + (from + i) * GLANCE_SIZE) }
+            for i in 0..n {
+                let g = glance_at(d, parts[x.part], from + i)
+                list[i] = g.standing
+                xs[i] = g.x
+                ys[i] = g.y
+            }
             let start = out.len()
             let bits = capillary.index.Bits.new()
             capillary.index.pack_standings(list, n, mut bits, mut out)
+            capillary.index.pack_places(xs, ys, n, mut bits, mut out)
             bits.end(mut out)
             lengths.push((out.len() - start).to_u32())
             from += n
@@ -374,11 +381,11 @@ priv fn join_ranges(mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>, ter
 }
 
 /// Collects postings and sums up every `BLOCK` of them.
-pub struct Blocks { bytes: std.bytes.Bytes, data: std.bytes.Bytes, data_at: u64, docs: [u32; 64], standings: [u64; 64], xs: [u16; 64], ys: [u16; 64], n: u64, standing: u16, letters: u64, kinds: u32, west: u16, south: u16, east: u16, north: u16 }
+pub struct Blocks { bytes: std.bytes.Bytes, data: std.bytes.Bytes, data_at: u64, docs: [u32; 64], points: [u16; 64], names: [u8; 64], n: u64, standing: u16, letters: u64, kinds: u32, west: u16, south: u16, east: u16, north: u16 }
 
 pub fn Blocks.new() -> Blocks {
     Blocks {
-        bytes: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), data_at: 0, docs: [0u32; 64], standings: [0u64; 64], xs: [0u16; 64], ys: [0u16; 64],
+        bytes: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), data_at: 0, docs: [0u32; 64], points: [0u16; 64], names: [0u8; 64],
         n: 0, standing: 0, letters: 255, kinds: 0, west: 0, south: 0, east: 0, north: 0,
     }
 }
@@ -401,9 +408,8 @@ pub fn Blocks.add(mut b: Blocks, doc: u32, g: Glance, letters: u64) {
     b.east = std.num.max(b.east, g.east)
     b.north = std.num.max(b.north, g.north)
     b.docs[b.n] = doc
-    b.standings[b.n] = g.standing
-    b.xs[b.n] = g.x
-    b.ys[b.n] = g.y
+    b.points[b.n] = (g.standing & 0x7ff).to_u16()
+    b.names[b.n] = letters.to_u8()
     b.n += 1
     if b.n == capillary.index.BLOCK { b.close() }
 }
@@ -421,7 +427,16 @@ pub fn Blocks.close(mut b: Blocks) {
     let bits = capillary.index.bits_for((if ordered { farthest } else { most }).to_u64() + 1)
     let width = bits.to_u8() | if ordered { 0 } else { capillary.index.RAW }
     b.bytes.push_u32_le(b.standing.to_u32() | (b.letters.to_u32() << 16) | (width.to_u32() << 24))
-    b.bytes.push_u32_le(b.kinds)
+    let hints: [(u32, u32); 64] = [(0u32, 0u32); 64]
+    let (points, letters) = (0u32, 0u32)
+    for i in 0..b.n {
+        hints[i] = (capillary.index.points_hint((b.standing - b.points[i]).to_u32()), capillary.index.letters_hint(b.names[i].to_u64() - b.letters))
+        points = std.num.max(points, hints[i].0)
+        letters = std.num.max(letters, hints[i].1)
+    }
+    let (points_bits, letters_bits) = (capillary.index.bits_for(points.to_u64() + 1), capillary.index.bits_for(letters.to_u64() + 1))
+    assert b.kinds < 1 << 16
+    b.bytes.push_u32_le(b.kinds | (points_bits << 16) | (letters_bits << 20))
     b.bytes.push_u16_le(b.west)
     b.bytes.push_u16_le(b.south)
     b.bytes.push_u16_le(b.east)
@@ -430,17 +445,13 @@ pub fn Blocks.close(mut b: Blocks) {
     b.bytes.push_u32_le((b.data_at / 8).to_u32())
     let from = b.data.len()
     let packed = capillary.index.Bits.new()
-    capillary.index.pack_standings(b.standings, b.n, mut packed, mut b.data)
-    // Always as many as in a full block, so that the places have theirs in a short one too.
+    // Always as many as in a full block, so that the hints have their place in a short one too.
     for i in 1..capillary.index.BLOCK {
         packed.put(mut b.data, if i >= b.n { 0 } else if ordered { (b.docs[i] - b.docs[i - 1] - 1).to_u64() } else { b.docs[i].to_u64() }, bits)
     }
-    let x = capillary.index.cell_bits(b.west, b.east)
-    let y = capillary.index.cell_bits(b.south, b.north)
-    let (wide, high) = (capillary.index.place_bits(b.west, b.east), capillary.index.place_bits(b.south, b.north))
     for i in 0..b.n {
-        packed.put(mut b.data, ((b.xs[i] - b.west).to_u32() >> x).to_u64(), wide)
-        packed.put(mut b.data, ((b.ys[i] - b.south).to_u32() >> y).to_u64(), high)
+        packed.put(mut b.data, hints[i].0.to_u64(), points_bits)
+        packed.put(mut b.data, hints[i].1.to_u64(), letters_bits)
     }
     packed.end(mut b.data)
     while b.data.len() % 8 != 0 { b.data.push_byte(0) }

@@ -1,4 +1,4 @@
-/// The HTTP server: `/api`, `/reverse` and `/status`.
+/// The HTTP server: `/api` or `/autocomplete`, `/geocode`, `/batch`, `/reverse` and `/status`.
 ///
 /// Usage: capillary-server INDEX PORT LOOPS STATE_DIR NAME
 ///
@@ -20,7 +20,7 @@ priv const MOST_REFUSED: u64 = RECORD / 8 - 1
 priv const HANGS_NS: u64 = 10_000_000_000
 /// So long a loop may take to end when the server stops.
 priv const STOPS_NS: u64 = 5_000_000_000
-priv const VERSION: str = "capillary 0.11.0"
+priv const VERSION: str = "capillary 0.12.0"
 
 /// Counters of one loop, eight bytes each. Only that loop writes them.
 priv const COUNTERS: u64 = 512
@@ -54,16 +54,18 @@ priv linear struct Loop {
 /// The loop as the web server calls it. A trait could not pass on the right to load parts of the index. Every loop
 /// has its own layer, so nobody ever waits for the lock.
 priv layer Handling(held: view std.sync.Mutex<Loop>): http.ConnHandler needs { capillary.paging.Ahead } {
-    fn check_head(head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
-        if head.method is .Get { return true }
-        http.write_bytes_response(mut tx, 405, "application/json", b"{\"message\":\"Only GET is supported.\"}", date, true)
+    fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        let target = rx[head.target.off..head.target.off + head.target.len]
+        let is_batch = std.bytes.eq(target[0..target.find_byte(0, target.len(), '?')], b"/batch")
+        if if is_batch { head.method is .Post } else { head.method is .Get } { return true }
+        http.write_bytes_response(mut tx, 405, "application/json", b"{\"message\":\"Only GET is supported, and only POST for /batch.\"}", date, true)
         false
     }
 
     fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
         held.with { mut l =>
             let target = rx[req.head.target.off..req.head.target.off + req.head.target.len]
-            let status = answer(mut l, target)
+            let status = if req.head.method is .Post { answer_batch(mut l, target, rx[req.body.off..req.body.off + req.body.len]) } else { answer(mut l, target) }
             http.write_bytes_response(mut tx, status, "application/json", l.body, date, close)
         }
     }
@@ -76,6 +78,34 @@ priv fn message(mut body: std.bytes.Bytes, s: str) {
     body.push_byte('}')
 }
 
+/// Answers every address of a batch as if it had come alone, in one list.
+priv fn answer_batch(mut h: Loop, target: [u8], body: [u8]) -> u16 needs { capillary.paging.Ahead } {
+    let cut = target.find_byte(0, target.len(), '?')
+    let list = match try capillary.batch.targets(body, target[std.num.min(cut + 1, target.len())..target.len()]) {
+        .Ok(list) => list,
+        .Err(e) => {
+            count(h, BAD, 1)
+            message(mut h.body, match e {
+                .Json => "The body must be a JSON list of addresses.",
+                .TooMany => "At most ${capillary.batch.MOST} addresses at once.",
+                .Item { number } => "Address $number must be a text or an object with the parts of an address.",
+            })
+            return 400
+        },
+    }
+    let all = std.bytes.Bytes.new()
+    all.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 { all.push_byte(',') }
+        // One that is wrong has a message in its place.
+        let _ = answer(mut h, list[i])
+        all.push_bytes(h.body)
+    }
+    all.push_byte(']')
+    h.body = move all
+    200
+}
+
 /// Fills `h.body` and returns the HTTP status.
 priv fn answer(mut h: Loop, target: [u8]) -> u16 needs { capillary.paging.Ahead } {
     h.body.clear()
@@ -86,13 +116,15 @@ priv fn answer(mut h: Loop, target: [u8]) -> u16 needs { capillary.paging.Ahead 
     let cut = target.find_byte(0, target.len(), '?')
     let path = target[0..cut]
     let query = if cut < target.len() { target[cut + 1..target.len()] } else { target[cut..cut] }
-    let is_search = std.bytes.eq(path, b"/api") || std.bytes.eq(path, b"/api/")
-    let is_reverse = std.bytes.eq(path, b"/reverse") || std.bytes.eq(path, b"/reverse/")
+    let ask: Option<capillary.params.Ask> = if std.bytes.eq(path, b"/api") || std.bytes.eq(path, b"/api/") || std.bytes.eq(path, b"/autocomplete") { .Some(.Typing) }
+        else if std.bytes.eq(path, b"/geocode") || std.bytes.eq(path, b"/structured") { .Some(.Address) }
+        else if std.bytes.eq(path, b"/reverse") || std.bytes.eq(path, b"/reverse/") { .Some(.Point) } else { .None }
     if std.bytes.eq(path, b"/status") { return write_status(mut h) }
-    if !is_search && !is_reverse {
+    let .Some(kind) = ask else {
         message(mut h.body, "Not found.")
         return 404
     }
+    let is_reverse = kind == capillary.params.Ask.Point
     let key = capillary.text.hash(target)
     if is_refused(h.record, h.refused_at, key) {
         count(h, REFUSED, 1)
@@ -101,7 +133,7 @@ priv fn answer(mut h: Loop, target: [u8]) -> u16 needs { capillary.paging.Ahead 
     }
     note(h.record, h.record_at, key, target)
     let start = std.perf.now_ns()
-    let status = work(mut h, query, is_reverse)
+    let status = work(mut h, query, kind)
     note(h.record, h.record_at, 0, b"")
     let took = std.perf.now_ns() - start
     count(h, if is_reverse { REVERSES } else { SEARCHES }, 1)
@@ -151,8 +183,9 @@ priv fn report(file: str, name: str, counters: std.SharedRwHandle, loops: u64) n
     std.sys.Fs.rename("$file.part", file)?
 }
 
-priv fn work(mut h: Loop, query: [u8], is_reverse: bool) -> u16 needs { capillary.paging.Ahead } {
-    let params = try capillary.params.read(query, is_reverse)
+priv fn work(mut h: Loop, query: [u8], ask: capillary.params.Ask) -> u16 needs { capillary.paging.Ahead } {
+    let is_reverse = ask == capillary.params.Ask.Point
+    let params = try capillary.params.read(query, ask)
     let p = match move params {
         .Ok(p) => p,
         .Err(e) => {
@@ -182,7 +215,7 @@ priv fn work(mut h: Loop, query: [u8], is_reverse: bool) -> u16 needs { capillar
         capillary.search.search(db, p.query, p.request, mut h.searcher)
     }
     let cut_short = !is_reverse && h.searcher.cut_short
-    capillary.reply.features(db, h.searcher.hits, p.request.lang, cut_short, mut h.searcher.fetcher, mut h.body)
+    capillary.reply.features(db, h.searcher.hits, p.request.lang, cut_short, p.request.finished, mut h.searcher.fetcher, mut h.body)
     h.searcher.tidy()
     200
 }
@@ -477,7 +510,7 @@ priv fn listen(port: u16) needs { http.ConnHandler, std.sys.Net, std.sys.Poll, s
     std.sys.Net.set_nonblocking(listener, true)?
     let raw = listener.borrow().raw_fd()
     let sockets = http.SocketTransport { listener: raw }
-    let reactor = http.Reactor.open(http.Config { max_body: 0 }, raw, 4096)?
+    let reactor = http.Reactor.open(http.Config { max_body: capillary.batch.LONGEST }, raw, 4096)?
     defer reactor.close_sockets(sockets)
     let date = http.DateCache.new()
     let ms = std.sys.Clock.now() / 1_000_000

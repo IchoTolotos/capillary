@@ -14,6 +14,10 @@ pub struct Params {
     pub request: capillary.search.Request,
 }
 
+/// What is asked. `Typing` completes the last word, `Address` takes a whole address, as one text or part by part.
+@derive(Copy, std.Eq)
+pub enum Ask { Typing, Address, Point }
+
 /// Enough for 200 characters; some scripts need three bytes for each.
 priv const LONGEST_QUERY: u64 = 800
 
@@ -60,8 +64,19 @@ priv fn kind_bit(s: [u8]) -> Option<u32> {
     .None
 }
 
-pub fn read(raw: [u8], reverse: bool) -> Params fails { BadRequest } {
-    let p = Params { query: std.bytes.Bytes.new(), postcode: std.bytes.Bytes.new(), request: capillary.search.Request { limit: if reverse { 1 } else { 15 } } }
+/// "DE" in lower case as one number.
+priv fn country(value: [u8]) -> Option<u32> {
+    if value.len() != 2 { return .None }
+    let a = std.text.ascii_lower(value[0])
+    let b = std.text.ascii_lower(value[1])
+    if a < 'a' || a > 'z' || b < 'a' || b > 'z' { return .None }
+    .Some((a.to_u32() << 8) | b.to_u32())
+}
+
+pub fn read(raw: [u8], ask: Ask) -> Params fails { BadRequest } {
+    let reverse = ask == Ask.Point
+    let parts: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new() for _i in 0..8]
+    let p = Params { query: std.bytes.Bytes.new(), postcode: std.bytes.Bytes.new(), request: capillary.search.Request { limit: match ask { .Typing => 15, .Address => 5, .Point => 1 } } }
     let value = std.bytes.Bytes.new()
     let lat: Option<i32> = .None
     let lon: Option<i32> = .None
@@ -77,7 +92,12 @@ pub fn read(raw: [u8], reverse: bool) -> Params fails { BadRequest } {
         if !reverse && std.bytes.eq(key, b"q") {
             decode(coded, "q", mut p.query)?
             if p.query.len() > LONGEST_QUERY { fail BadRequest.Invalid { name: "q" } }
-        } else if !reverse && std.bytes.eq(key, b"postcode") {
+        } else if ask == Ask.Address && field_of(key) is .Some(i) {
+            decode(coded, std.text.from_utf8_lossy(key), mut value)?
+            let text = std.bytes.trim_ascii(value)
+            parts[i].clear()
+            if i == 7 && country(text) is .Some(code) { p.request.countries.push(code) } else { parts[i].push_bytes(text) }
+        } else if ask == Ask.Typing && std.bytes.eq(key, b"postcode") {
             decode(coded, "postcode", mut p.postcode)?
             if std.bytes.trim_ascii(p.postcode).len() == 0 || p.postcode.len() > 20 { fail BadRequest.Invalid { name: "postcode" } }
         } else if std.bytes.eq(key, b"limit") {
@@ -106,11 +126,7 @@ pub fn read(raw: [u8], reverse: bool) -> Params fails { BadRequest } {
             p.request.kinds |= bit
         } else if !reverse && std.bytes.eq(key, b"countrycode") {
             decode(coded, "countrycode", mut value)?
-            if value.len() != 2 { fail BadRequest.Invalid { name: "countrycode" } }
-            let a = std.text.ascii_lower(value.byte(0))
-            let b = std.text.ascii_lower(value.byte(1))
-            if a < 'a' || a > 'z' || b < 'a' || b > 'z' { fail BadRequest.Invalid { name: "countrycode" } }
-            let code = (a.to_u32() << 8) | b.to_u32()
+            let .Some(code) = country(value) else { fail BadRequest.Invalid { name: "countrycode" } }
             if !p.request.countries.contains(code) { p.request.countries.push(code) }
         } else if !reverse && std.bytes.eq(key, b"bbox") {
             decode(coded, "bbox", mut value)?
@@ -139,8 +155,26 @@ pub fn read(raw: [u8], reverse: bool) -> Params fails { BadRequest } {
         if p.request.countries.len() != 1 { fail BadRequest.Missing { name: "countrycode" } }
         return p
     }
+    p.request.finished = ask == Ask.Address
+    let given = false
+    for i in 0..8 {
+        if parts[i].is_empty() { continue }
+        if !given && p.query.len() > 0 { fail BadRequest.Invalid { name: "q" } }
+        // "Main Street 5, 45056 Oxford"
+        if given { p.query.push_str(if (i == 1 || i == 4) && !parts[i - 1].is_empty() { " " } else { ", " }) }
+        p.query.push_bytes(parts[i])
+        given = true
+    }
+    if p.query.len() > LONGEST_QUERY { fail BadRequest.Invalid { name: "q" } }
     if !reverse && std.bytes.trim_ascii(p.query).len() == 0 { fail BadRequest.Missing { name: "q" } }
     p
+}
+
+/// Which part of an address it is, in the order in which they are searched.
+priv fn field_of(key: [u8]) -> Option<u64> {
+    let names: [view str; 8] = ["street", "housenumber", "district", "postcode", "city", "county", "state", "country"]
+    for i in 0..8 { if std.bytes.eq(key, names[i]) { return .Some(i) } }
+    .None
 }
 
 /// "west,south,east,north" as Photon reads it.

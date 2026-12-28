@@ -35,7 +35,7 @@ priv fn run() needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std.sys.S
         let options = std.bytes.Bytes.new()
         options.push_str("q=x&limit=8&lang=de")
         options.push_bytes(bytes[cut..bytes.len()])
-        let .Ok(p) = try capillary.params.read(options, false) else {
+        let .Ok(p) = try capillary.params.read(options, capillary.params.Ask.Typing) else {
             std.sys.Stdio.eprintln("query: wrong parameters: $query")
             continue
         }
@@ -43,13 +43,13 @@ priv fn run() needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std.sys.S
         capillary.search.search(db, bytes[0..cut], p.request, mut s)
         // An answer is only an answer when it is written.
         let answer = std.bytes.Bytes.new()
-        capillary.reply.features(db, s.hits, p.request.lang, s.cut_short, mut s.fetcher, mut answer)
+        capillary.reply.features(db, s.hits, p.request.lang, s.cut_short, true, mut s.fetcher, mut answer)
         let micros = (std.perf.now_ns() - start) / 1000
         let out = std.bytes.Bytes.new()
         out.push_str("== $query  ($micros us, ${s.looked_at} looked at, ${s.fetcher.asked} asked${if s.cut_short { ", cut short" } else { "" }})\n")
         for h in s.hits {
             let doc = db.doc(h.doc)
-            out.push_str("  ${h.score} k${doc.kind} ")
+            out.push_str("  ${h.score} k${doc.kind} lost ${h.lost} lead ${h.lead} ")
             out.push_bytes(capillary.reply.display_name(db, doc.names, 0))
             if h.house != capillary.search.NONE {
                 out.push_str(" ")
@@ -61,7 +61,9 @@ priv fn run() needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std.sys.S
                 out.push_str(" / ")
                 out.push_bytes(db.text(db.area_part(doc.area, part, capillary.dump.DE)))
             }
-            out.push_str("  imp ${doc.importance}\n")
+            let what: view str = if h.house != capillary.search.NONE { if h.loose { "similar house" } else { "house" } } else if h.estimate is .Some(_) { "estimate" }
+                else if h.closest != capillary.search.NONE || h.missed { "no house" } else if h.middle is .Some(_) { "postcode" } else { "entry" }
+            out.push_str("  imp ${doc.importance}, $what at ${h.place.lat} ${h.place.lon}\n")
         }
         std.sys.Stdio.write_out(out)?
     }

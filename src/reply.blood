@@ -49,41 +49,30 @@ pub fn degrees(mut out: std.bytes.Bytes, x: i32) {
 /// with what somebody entered.
 pub fn street_name(db: capillary.index.Db, names_at: u64, lang: u64, house: u32) -> [u8] from { db } {
     if !db.house(house).own_street { return display_name(db, names_at, lang) }
-    let k = names_at + 4
-    for _n in 0..db.word(names_at) {
-        if lang != capillary.dump.LOCAL && (db.word(k + 4) & 0xff).to_u64() == lang { return name_text(db, k) }
-        k = next_name(db, k)
+    let k = names_at
+    while k != 0 {
+        let name = db.name(k)
+        if lang != capillary.dump.LOCAL && name.tag.to_u64() == lang { return db.letters(name) }
+        k = name.next
     }
     db.string(db.own_street(house))
 }
 
-/// Letters of the name at `k`.
-pub fn name_text(db: capillary.index.Db, k: u64) -> [u8] from { db } {
-    let head = db.word(k + 4)
-    let at = k + 8 + ((head >> 8) & 0xff).to_u64() * 4
-    db.d[at..at + (head >> 16).to_u64()]
-}
-
-priv fn next_name(db: capillary.index.Db, k: u64) -> u64 {
-    let head = db.word(k + 4)
-    k + 8 + ((head >> 8) & 0xff).to_u64() * 4 + ((head >> 16).to_u64() + 3) / 4 * 4
-}
-
 /// The name in the wanted language, else the local one.
 pub fn display_name(db: capillary.index.Db, names_at: u64, lang: u64) -> [u8] from { db } {
-    let k = names_at + 4
-    let first: u64 = 0
-    let local: u64 = 0
-    let wanted: u64 = 0
-    for _n in 0..db.word(names_at) {
-        let tag = (db.word(k + 4) & 0xff).to_u64()
-        if first == 0 { first = k }
-        if tag == capillary.dump.LOCAL { local = k }
-        if tag == lang { wanted = k }
-        k = next_name(db, k)
+    let best = names_at
+    let sure = false
+    let k = names_at
+    while k != 0 {
+        let name = db.name(k)
+        if name.tag.to_u64() == lang { return db.letters(name) }
+        if name.tag.to_u64() == capillary.dump.LOCAL && !sure {
+            best = k
+            sure = true
+        }
+        k = name.next
     }
-    let at = if wanted != 0 { wanted } else if local != 0 { local } else { first }
-    if at == 0 { b"" } else { name_text(db, at) }
+    db.letters(db.name(best))
 }
 
 priv fn kind_name(kind: u8) -> str {
@@ -93,7 +82,8 @@ priv fn kind_name(kind: u8) -> str {
     }
 }
 
-pub fn features(db: capillary.index.Db, hits: Vec<capillary.search.Hit>, lang: u64, cut_short: bool, mut fetcher: capillary.paging.Fetcher, mut out: std.bytes.Bytes) needs { capillary.paging.Ahead } {
+/// `sure`: also how sure each answer is.
+pub fn features(db: capillary.index.Db, hits: Vec<capillary.search.Hit>, lang: u64, cut_short: bool, sure: bool, mut fetcher: capillary.paging.Fetcher, mut out: std.bytes.Bytes) needs { capillary.paging.Ahead } {
     // Load all that the hits need at once: first the entries and houses, then the texts they name.
     let strings = db.l.spans[capillary.index.STRINGS].at
     for hit in hits {
@@ -115,7 +105,7 @@ pub fn features(db: capillary.index.Db, hits: Vec<capillary.search.Hit>, lang: u
     out.push_str("\"features\":[")
     for i in 0..hits.len() {
         if i > 0 { out.push_byte(',') }
-        feature(db, hits[i], lang, mut out)
+        feature(db, hits[i], lang, sure, mut out)
     }
     out.push_str("]}")
 }
@@ -177,7 +167,15 @@ priv fn around(db: capillary.index.Db, area: u64, lang: u64, mut out: std.bytes.
     country_code(db.area_country(area), mut out)
 }
 
-priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mut out: std.bytes.Bytes) {
+/// "0.07"
+priv fn confidence(hit: capillary.search.Hit, mut out: std.bytes.Bytes) {
+    let n = capillary.trust.percent(hit)
+    out.push_str(",\"confidence\":0.")
+    out.push_byte('0' + (n / 10).to_u8())
+    out.push_byte('0' + (n % 10).to_u8())
+}
+
+priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, sure: bool, mut out: std.bytes.Bytes) {
     let doc = db.doc(hit.doc)
     if hit.middle is .Some(p) {
         // Photon shows a postcode like this.
@@ -185,6 +183,7 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
         field(mut out, "name", db.text(db.area_postcode(doc.area)))
         out.push_str(",\"osm_key\":\"place\",\"osm_value\":\"postcode\"")
         around(db, doc.area, lang, mut out)
+        if sure { confidence(hit, mut out) }
         point(p.lat, p.lon, mut out)
         return
     }
@@ -223,7 +222,7 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
         }
         if !is_street {
             field(mut out, "housenumber", db.string(doc.number))
-            if doc.beside != 0 { field(mut out, "street", name_text(db, doc.beside + 4)) }
+            if doc.beside != 0 { field(mut out, "street", db.letters(db.name(doc.beside))) }
         }
         let tag = db.string(doc.tag)
         let cut = tag.find_byte(0, tag.len(), 0)
@@ -239,6 +238,7 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
         out.push_u64(osm & 0x3fff_ffff_ffff_ffff)
     }
     around(db, doc.area, lang, mut out)
+    if sure { confidence(hit, mut out) }
     if !has_house && hit.estimate is .None && (doc.west != doc.east || doc.north != doc.south) { extent(doc.west, doc.north, doc.east, doc.south, mut out) }
     point(lat, lon, mut out)
 }

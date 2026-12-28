@@ -5,7 +5,7 @@ priv fn x_of(doc: u32) -> u16 { (doc % 60_000).to_u16() + 5 }
 /// Packs the entries like the builder does and reads them back.
 priv fn packed(docs: Vec<u32>) -> Vec<u32> {
     let blocks = Blocks.new()
-    for d in docs { blocks.add(d, Glance { standing: d.to_u64() * 0x101 & 0xff_ffff_ffff, kind: 1, west: x_of(d) - 3, south: 7, east: x_of(d) + 9, north: 30_000, x: x_of(d), y: 7 }, 3) }
+    for d in docs { blocks.add(d, Glance { standing: d.to_u64() * 0x101 & 0xff_ffff_ffff, kind: 1, west: x_of(d) - 3, south: 7, east: x_of(d) + 9, north: 30_000, x: x_of(d), y: 7 }, d.to_u64() % 60) }
     blocks.close()
     blocks.data.push_u64_le(0)
     let spans: [capillary.index.Span; 23] = [capillary.index.Span { at: 0, len: 0 }; 23]
@@ -18,17 +18,18 @@ priv fn packed(docs: Vec<u32>) -> Vec<u32> {
     let db = capillary.index.Db { d, l: capillary.index.Layout { spans, docs: 0, terms: 0, houses: 0, term_bits: 0, beginnings: 0 } }
     let out: Vec<u32> = []
     let block: [u32; 64] = [0u32; 64]
-    let standings = capillary.index.Standings.none()
     for i in 0..docs.len() {
         if i % 64 == 0 {
             db.unpack(i / 64, mut block)
-            standings.open(d, db.block_data(i / 64))
             assert db.block_first(i / 64) == docs[i]
         }
-        assert standings.get(d, i % 64) == docs[i].to_u64() * 0x101 & 0xff_ffff_ffff
         let b = db.block(i / 64)
-        let place = db.place(i / 64, i % 64, b)
-        assert place.west <= x_of(docs[i]) && place.east >= x_of(docs[i]) && place.east - place.west < 256 && place.south == 7
+        // What the hints say is never too bad, and not far off for the best.
+        let (less, more) = db.hints(i / 64).get(d, i % 64)
+        let points = b.standing.to_i64() - less
+        let own = (docs[i].to_u64() * 0x101 & 0x7ff).to_i64()
+        assert points >= own && (points - own < 8 || less == 120) && b.letters.to_u64() + more <= docs[i].to_u64() % 60
+        assert b.west <= x_of(docs[i]) - 3 && b.east >= x_of(docs[i]) + 9 && b.south == 7
         out.push(block[i % 64])
     }
     out

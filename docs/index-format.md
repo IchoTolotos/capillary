@@ -23,7 +23,7 @@ country, state or town is one range of entry numbers.
 
 Every country begins with a new group of 64 entries, so the last group of the country before may be shorter: its first
 word says how many entries it has (`Db.has`). The numbers in between belong to no entry, and no list names them. Texts
-in groups and streets have numbers that are only good for telling two of one country apart.
+have no numbers at all: two are the same if their hash is (`text_key`). Streets have numbers that are only good for telling two of one country apart.
 
 Two marks that need a word:
 
@@ -32,16 +32,19 @@ Two marks that need a word:
   where no street of that name is near. Stored like a street part, but shown only together with a house number;
   without one, the village itself is the answer.
 
-- **Standing**: what a search needs to rule an entry out without looking at it, in 40 bits: points for importance and
-  kind (11 bits), kind (4), letters of the shortest name (6), what kind of place it is (4), and the marks of its
-  words (15). Every word in a name sets one mark, by its first two letters, so an entry says that "Am" is not in it.
+- **Standing**: what a search needs to rule an entry out without looking at it, in 56 bits: points for importance and
+  kind (11 bits), kind (4), letters of the shortest name (6), what kind of place it is (5), and the marks of its
+  words (30). Every word in a name sets one mark, by its first two letters, so an entry says that "Am" is not in it.
+- **Hint**: the little that the lists say about an entry besides its number: at least so many points less than the best of its
+  block, at least so many letters more than the shortest name there.
+- **Foreign name**: a name in a language that no answer is written in ("Мюнхен" for Munich). It finds its place, but is never shown.
 - **Group**: 64 entries in a row with all that belongs to them.
 
 ## The share of a country
 
 | What | One item | Content |
 |---|---|---|
-| Entries | groups | Standing, point, importance, names with their terms, street, houses and area of 64 entries, with all texts. One read, about 5 KB, tells everything about an entry that a search asks |
+| Entries | groups | Standing, point, importance, names with their terms, street, houses and area of 64 entries, with all texts. One read, about 4 KB, tells everything about an entry that a search asks |
 | Details | about 14 bytes | What only a shown entry needs: OSM id, tag, box. They lie right behind their group |
 | Houses | about 8.5 bytes | Blocks of 64: point, value ("7b" is 7), number as text, OSM id; sorted by street part and number. Czech and Slovak houses like "727/39" stand here twice, by each number |
 
@@ -52,6 +55,10 @@ Two marks that need a word:
 - **In as many bits as needed.** A block of 64 houses says once where its south-west corner is and what its lowest value and id are. Every house is
   then the difference to these, in as many bits as the largest difference in the block needs. All houses of a block take equally many bits, so one
   can be read without the others.
+- **Entries** are packed the same way: nine numbers each, in as many bits as the largest of the group needs, then the areas of the group, then the names.
+  Areas say in two bytes where a text or a list of terms lies, and what several of them have lies there once.
+- **The lists** of entries (`POSTINGS`) hold only the distance from one entry to the next and two hints of at most 7 bits together. Standing and rough place
+  of an entry are in `STANDINGS`, once, however many words lead to it.
 - **Plain house numbers** are not stored as text: that of house 17 is "17". `STRINGS` begins with all numbers below 100,000, so their place there is
   known. The others, like "7b", are named by the block.
 - **Standings** are alike within a group or block. A mask says which bits are not the same in all 64, and only these are stored for each.
@@ -69,7 +76,7 @@ starts:
 |---|---|---|
 | `TERM_FIRST`, `TERM_GUIDE_AT`, `TERM_GUIDE` | u32, u32, text | First term of every page of `TERMS` |
 | `ENTRIES_AT` | u64 | Where every group of entries is in the file (upper 40 bits) and its length (lower 24), in units of 8 bytes |
-| `BLOCKS` | 24 bytes | For every 64 postings: highest points, shortest name, bits per number, kinds, box, first entry, place in `POSTINGS` |
+| `BLOCKS` | 24 bytes | For every 64 postings: highest points, shortest name, bits per number and hint, kinds, box, first entry, place in `POSTINGS` |
 | `BEGINNINGS` | hash u64, from u32, to u32 | Where the list of a common beginning ("s", "ha") lies in `POSTINGS` |
 | `COUNTRIES` | 6 × u32, u64 | Country code, first entry, end, first house, end, its first place in `HOUSES_AT`; where its houses are |
 | `TYPOS_AT` | u32 | Where the terms of every beginning of a hash are in `TYPOS` |
@@ -85,10 +92,10 @@ The rest stays on the disk:
 | Section | One item | Content |
 |---|---|---|
 | `TERMS` | pages of 4 KB | Terms in alphabetical order, each with its numbers: first posting, first range of areas, first posting by street, entries in its areas, points of its best entry. One read per word |
-| `POSTINGS` | packed blocks of 64 | Entries by term in the name, then the lists of common beginnings, then named places by term of their street. Each block: distances from one entry to the next, in as many bits as the largest needs (or the numbers as they are, where a block holds several lists); 64 standings; 64 rough places within the box of the block, in at most 16 bits |
+| `POSTINGS` | packed blocks of 64 | Entries by term in the name, then the lists of common beginnings, then named places by term of their street. Each block: distances from one entry to the next, in as many bits as the largest needs (or the numbers as they are, where a block holds several lists); 64 hints |
 | `AREA_RANGES` | 2 × u32 | Entry ranges by term of the area |
 | `TYPOS` | u32 | Every term with one letter left out: the first 20 bits of the hash choose the place, each item is the term and as much of the other 12 bits as fits |
-| `STANDINGS` | packed groups of 64 | The standing of every entry, for going through a whole town |
+| `STANDINGS` | packed groups of 64 | The standing of every entry, and where in the box of its group it lies, in at most 8 bits each way |
 | `OWN_STREETS` | 2 × u32 | House and street, where the address writes the street differently than the map ("Hauptstr." for "Hauptstraße" does not count) |
 | `CELLS`, `DOC_CELLS` | bundles of 32 cells | Numbers of houses, and of named places, by grid cell of 0.002 degrees |
 
@@ -148,7 +155,9 @@ Never read something in a loop that also uses it. That turns one round into hund
    tried after all, with much higher limits.
 2. For each block of 64 postings the index knows the best any of its entries can reach. Blocks that cannot beat
    the hits already found are skipped; the most promising ones come first.
-3. For the rest, the standing beside each posting rules out most entries without reading anything else.
+3. For the rest, the hints beside each posting rule out most entries without reading anything else. What is left waits:
+   the standing of an entry is read only when no better hit was found by then. It says which words are not in the name.
+   Such a word has to be in the area, and if not too many areas have it, the search knows them all: then it need not look at the entry.
 4. A postcode decides like any other word, wherever it is right. Only in countries where a wrong one is forgiven
    there is a second look, at entries without it, and by then the bound counts the points that costs.
 5. The bound is exact, not an estimate. `capillary-verify` proves it: for random queries with random filters it

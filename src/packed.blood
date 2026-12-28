@@ -219,6 +219,187 @@ pub fn Db.houses_span(db: Db, first: u32, n: u32) -> (u64, u64) {
     (std.bytes.load_u64_le(db.d, row + 24) + at, db.u32_at(HOUSES_AT, blocks + to).to_u64() - at)
 }
 
+// ---- Entries ----
+
+/// What a group has of one entry, besides its names and its area.
+@derive(Copy)
+pub struct EntryRow {
+    pub standing: u32,
+    pub lat: i32,
+    pub lon: i32,
+    pub importance: u32,
+    /// Words from the first one after the packed entries to its area.
+    pub area: u32,
+    /// Bytes from the first name to its own.
+    pub names: u32,
+    /// The number of a street, or for a named place where the name of its street is, and one more.
+    pub street: u32,
+    /// Counted from the first house of the group.
+    pub first_house: u32,
+    pub houses: u32,
+    pub number: u32,
+}
+
+/// Counts of entries and of different house numbers, words to the areas; bytes to the names; the standing: what all have in common and which bits
+/// not all have; lowest latitude, longitude and street number, lowest importance; bits per column.
+priv const ENTRIES_HEAD: u64 = 40
+priv const COLUMNS: u64 = 9
+
+/// Appends the entries of a group. `area_words`: how long the part with the areas is, which follows, and after it the names. How long it gets does not
+/// depend on the numbers in `STRINGS`, only on which of them are equal.
+pub fn pack_entries(rows: Vec<EntryRow>, area_words: u64, mut out: std.bytes.Bytes) {
+    let (all, any) = (rows[0].standing, rows[0].standing)
+    let (south, west, least) = (std.i32.MAX, std.i32.MAX, std.u32.MAX)
+    let first_street = std.u32.MAX
+    let numbers: Vec<u32> = []
+    for r in rows {
+        all &= r.standing
+        any |= r.standing
+        south = std.num.min(south, r.lat)
+        west = std.num.min(west, r.lon)
+        least = std.num.min(least, r.importance)
+        if is_street(r.standing) { first_street = std.num.min(first_street, r.street) }
+        if r.number != 0 && !numbers.contains(r.number) { numbers.push(r.number) }
+    }
+    let widths: [u32; 9] = [0u32; 9]
+    let columns: Vec<[u64; 9]> = []
+    for r in rows {
+        let row: [u64; 9] = [
+            (r.lat.to_i64() - south.to_i64()).to_u64(), (r.lon.to_i64() - west.to_i64()).to_u64(), (r.importance - least).to_u64(), r.area.to_u64(), r.names.to_u64(),
+            (if is_street(r.standing) { r.street - first_street } else { r.street }).to_u64(), r.first_house.to_u64(), r.houses.to_u64(),
+            if r.number == 0 { 0 } else { (numbers.index_of(r.number) ?? 0) + 1 },
+        ]
+        for c in 0..COLUMNS { widths[c] = std.num.max(widths[c], bits_for(row[c] + 1)) }
+        columns.push(row)
+    }
+    let mask = (all ^ any).to_u64()
+    let bits_each = mask.popcount()
+    for w in widths { bits_each += w.to_u64() }
+    let row_words = (rows.len() * bits_each + 31) / 32
+    let areas_at = ENTRIES_HEAD / 4 + numbers.len() + row_words
+    out.push_byte(rows.len().to_u8())
+    out.push_byte(numbers.len().to_u8())
+    out.push_u16_le(areas_at.to_u16())
+    out.push_u32_le(((areas_at + area_words) * 4).to_u32())
+    for x in [all, mask.to_u32(), south.to_u32(), west.to_u32(), first_street] { out.push_u32_le(x) }
+    out.push_u16_le(least.to_u16())
+    for w in widths { out.push_byte(w.to_u8()) }
+    out.push_byte(0)
+    for n in numbers { out.push_u32_le(n) }
+    let bits = Bits.new()
+    for i in 0..rows.len() {
+        bits.put(mut out, gathered(rows[i].standing.to_u64(), mask), mask.popcount().to_u32())
+        for c in 0..COLUMNS { bits.put(mut out, columns[i][c], widths[c]) }
+    }
+    bits.end(mut out)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+priv fn is_street(standing: u32) -> bool { standing >> 11 & 15 == capillary.dump.KIND_STREET.to_u32() }
+
+/// The bits of `x` that are in the mask, side by side.
+priv fn gathered(x: u64, mask: u64) -> u64 {
+    let out: u64 = 0
+    let at: u32 = 0
+    let left = mask
+    while left != 0 {
+        out |= (x >> left.trailing_zeros().to_u32() & 1) << at
+        at += 1
+        left &= left - 1
+    }
+    out
+}
+
+/// Bits that lie side by side, back at the places of the mask.
+@inline
+priv fn scattered(bits: u64, mask: u64) -> u64 {
+    let x = bits
+    let left = mask
+    let out: u64 = 0
+    while left != 0 {
+        let low = left.trailing_zeros().to_u32()
+        let len = (~(left >> low)).trailing_zeros().to_u32()
+        let ones = (1u64 << len) - 1
+        out |= (x & ones) << low
+        x = x >> len
+        left &= ~(ones << low)
+    }
+    out
+}
+
+pub fn Db.entry(db: Db, id: u32) -> Entry {
+    let (group, _) = db.group(id)
+    let d = db.d
+    let head = std.bytes.load_u64_le(d, group)
+    let areas = group + (head >> 16 & 0xffff) * 4
+    let names = group + (head >> 32)
+    let mask = db.word(group + 12).to_u64()
+    let widths = std.bytes.load_u64_le(d, group + 30)
+    let number_width = d[group + 38].to_u64()
+    let own = mask.popcount()
+    // All bytes of `widths` summed up in the highest one; each is at most 32.
+    let size = own + number_width + (widths & 0xff) + (widths >> 8 & 0xff) + (widths >> 16 & 0xff) + (widths >> 24 & 0xff) + (widths >> 32 & 0xff)
+        + (widths >> 40 & 0xff) + (widths >> 48 & 0xff) + (widths >> 56)
+    let from = group + ENTRIES_HEAD + (head >> 8 & 0xff) * 4
+    let bit = id.to_u64() % BLOCK * size
+    let standing = db.word(group + 8) | scattered(bits_at(d, from, bit, own), mask).to_u32()
+    bit += own
+    let row: [u64; 8] = [0u64; 8]
+    let left = widths
+    for c in 0..8 {
+        row[c] = bits_at(d, from, bit, left & 0xff)
+        bit += left & 0xff
+        left = left >> 8
+    }
+    let n = bits_at(d, from, bit, number_width)
+    let street = is_street(standing)
+    Entry {
+        id, standing, lat: (db.word(group + 16).to_i32().to_i64() + row[0].to_i64()).to_i32(), lon: (db.word(group + 20).to_i32().to_i64() + row[1].to_i64()).to_i32(),
+        importance: std.bytes.load_u16_le(d, group + 28) + row[2].to_u16(), kind: (standing >> 11 & 15).to_u8(),
+        area: areas + row[3] * 4, names: names + row[4],
+        street: if street { db.word(group + 24) + row[5].to_u32() } else { 0 }, beside: if street || row[5] == 0 { 0 } else { names + row[5] - 1 },
+        first_house: if street { db.u32_at(FIRST_HOUSE, id.to_u64() / BLOCK) + row[6].to_u32() } else { 0 }, houses: row[7].to_u32(),
+        number: if n == 0 { 0 } else { db.word(group + ENTRIES_HEAD + (n - 1) * 4) },
+    }
+}
+
+/// In the first byte of a name, beside its tag: another name of the entry follows.
+pub const ANOTHER: u8 = 0x80
+
+/// Appends a name: tag, number of terms, length, terms, letters. A length of 255 or more takes two more bytes.
+pub fn pack_name(tag: u32, another: bool, terms: Vec<u32>, text: [u8], mut out: std.bytes.Bytes) {
+    assert tag < 128 && terms.len() < 256
+    out.push_byte(tag.to_u8() | if another { ANOTHER } else { 0 })
+    out.push_byte(terms.len().to_u8())
+    out.push_byte(std.num.min(text.len(), 255).to_u8())
+    if text.len() >= 255 { out.push_u16_le(text.len().to_u16()) }
+    for t in terms { out.push_u32_le(t) }
+    out.push_bytes(text)
+}
+
+/// A name of an entry: tag, how many terms it has, and where these, its letters and the next name are; `next` is 0 after the last one.
+/// An entry without a name has a single one without terms and letters.
+@derive(Copy)
+pub struct Name { pub tag: u32, pub count: u64, pub terms: u64, pub text: u64, pub len: u64, pub next: u64 }
+
+@inline
+pub fn Db.name(db: Db, at: u64) -> Name {
+    let head = db.word(at)
+    let count = (head >> 8 & 0xff).to_u64()
+    let len = (head >> 16 & 0xff).to_u64()
+    let terms = at + 3
+    if len == 255 {
+        len = std.bytes.load_u16_le(db.d, at + 3).to_u64()
+        terms += 2
+    }
+    let text = terms + count * 4
+    Name { tag: head & 0x7f, count, terms, text, len, next: if head & ANOTHER.to_u32() != 0 { text + len } else { 0 } }
+}
+
+/// Its letters.
+@inline
+pub fn Db.letters(db: Db, n: Name) -> [u8] from { db } { db.d[n.text..n.text + n.len] }
+
 // ---- Details ----
 
 /// What only a shown entry needs.
@@ -271,7 +452,7 @@ pub fn Db.details(db: Db, id: u32, lat: i32, lon: i32) -> Details {
     let at = group + len
     let tags = db.word(at).to_u64()
     let lengths = at + 12 + tags * 4
-    let from = lengths + db.word(group).to_u64()
+    let from = lengths + db.d[group].to_u64()
     for k in 0..id.to_u64() % BLOCK { from += db.d[lengths + k].to_u64() }
     let next = from * 2
     let first = short_at(db.d, mut next)
@@ -430,6 +611,38 @@ pub fn pack_standings(list: [u64; 64], n: u64, mut bits: Bits, mut out: std.byte
 @inline
 priv fn standings_size(d: [u8], at: u64) -> u64 { STANDINGS_HEAD + (std.bytes.load_u64_le(d, at + STANDING_BITS / 8) & ((1u64 << STANDING_BITS) - 1)).popcount() * BLOCK }
 
+/// Appends the box around the entries of a group and in which part of it each of them lies, without its houses.
+pub fn pack_places(xs: [u16; 64], ys: [u16; 64], n: u64, mut bits: Bits, mut out: std.bytes.Bytes) {
+    let (west, south, east, north) = (xs[0], ys[0], xs[0], ys[0])
+    for i in 1..n {
+        west = std.num.min(west, xs[i])
+        south = std.num.min(south, ys[i])
+        east = std.num.max(east, xs[i])
+        north = std.num.max(north, ys[i])
+    }
+    for x in [west, south, east, north] { bits.put(mut out, x.to_u64(), 16) }
+    let (x, y) = (cell_bits(west, east), cell_bits(south, north))
+    for i in 0..n {
+        bits.put(mut out, ((xs[i] - west).to_u32() >> x).to_u64(), place_bits(west, east))
+        bits.put(mut out, ((ys[i] - south).to_u32() >> y).to_u64(), place_bits(south, north))
+    }
+}
+
+/// About where an entry is: west, south, east, north in `BOX_STEP` units.
+pub fn Db.place(db: Db, doc: u32) -> [u16; 4] {
+    let at = db.group_standings(doc.to_u64() / BLOCK)
+    let bit = standings_size(db.d, at)
+    let corner = [0u16; 4]
+    for i in 0..4 { corner[i] = bits_at(db.d, at, bit + i * 16, 16).to_u16() }
+    let (west, south, east, north) = (corner[0], corner[1], corner[2], corner[3])
+    let (wide, high) = (place_bits(west, east).to_u64(), place_bits(south, north).to_u64())
+    let own = bit + 64 + doc.to_u64() % BLOCK * (wide + high)
+    let (x, y) = (cell_bits(west, east), cell_bits(south, north))
+    let left = west.to_u32() + (bits_at(db.d, at, own, wide).to_u32() << x)
+    let low = south.to_u32() + (bits_at(db.d, at, own + wide, high).to_u32() << y)
+    [left.to_u16(), low.to_u16(), std.num.min(left + (1u32 << x) - 1, east.to_u32()).to_u16(), std.num.min(low + (1u32 << y) - 1, north.to_u32()).to_u16()]
+}
+
 /// 64 packed standings, ready to read any of them. Most searches need only a few.
 pub struct Standings { pub at: u64, all: u64, width: u64, s: Spread }
 
@@ -450,6 +663,13 @@ pub fn Standings.get(p: Standings, d: [u8], k: u64) -> u64 {
     let out = p.all
     for r in 0..p.s.n { out |= (x & p.s.masks[r]) << p.s.shifts[r] }
     out
+}
+
+/// A single one of the packed standings at `at`.
+pub fn standing_at(d: [u8], at: u64, k: u64) -> u64 {
+    let mask = bits_at(d, at, STANDING_BITS, STANDING_BITS)
+    let width = mask.popcount()
+    bits_at(d, at, 0, STANDING_BITS) | scattered(bits_at(d, at, STANDINGS_HEAD + k * width, width), mask)
 }
 
 /// Where the standings of a group of entries are, for going through whole ranges of them.
@@ -556,7 +776,34 @@ test "packed standings read back as they were" {
         out.push_u64_le(0)
         let back = Standings.none()
         back.open(out, 0)
-        for i in 0..n { assert back.get(out, i) == list[i] }
+        for i in 0..n { assert back.get(out, i) == list[i] && standing_at(out, 0, i) == list[i] }
         assert out.len() - 8 == (standings_size(out, 0) + 7) / 8
+    }
+}
+
+test "packed places read back about as they were" {
+    let seed: u64 = 4
+    for round in 0..200 {
+        let (xs, ys): ([u16; 64], [u16; 64]) = ([0u16; 64], [0u16; 64])
+        let wide = 1u64 << (round % 17).to_u32()
+        for i in 0..64 {
+            xs[i] = (65_535 - some(mut seed) % wide).to_u16()
+            ys[i] = (some(mut seed) % 200).to_u16()
+        }
+        let n = 1 + some(mut seed) % 64
+        let out = std.bytes.Bytes.new()
+        let bits = Bits.new()
+        pack_standings([7u64; 64], n, mut bits, mut out)
+        pack_places(xs, ys, n, mut bits, mut out)
+        bits.end(mut out)
+        out.push_u64_le(0)
+        let spans: [Span; 23] = [Span { at: 0, len: 0 }; 23]
+        // The group is at the beginning, and so says the zero behind it.
+        spans[STANDINGS_AT] = Span { at: out.len() - 8, len: 8 }
+        let db = Db { d: out.view_of(), l: Layout { spans, docs: n, terms: 0, houses: 0, term_bits: 0, beginnings: 0 } }
+        for i in 0..n {
+            let p = db.place(i.to_u32())
+            assert p[0] <= xs[i] && xs[i] <= p[2] && p[2] - p[0] < 256 && p[1] == ys[i] && p[3] == ys[i]
+        }
     }
 }

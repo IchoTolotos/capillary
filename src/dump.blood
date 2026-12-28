@@ -10,6 +10,8 @@ pub const LANGS: u64 = 4
 /// Name tags after the four languages: names that find a place but are not displayed.
 pub const ALT: u32 = 4
 pub const OLD: u32 = 5
+/// The name in any other language.
+pub const FOREIGN: u32 = 6
 
 pub const CITY: u64 = 0
 pub const DISTRICT: u64 = 1
@@ -199,6 +201,14 @@ priv fn language(suffix: [u8]) -> Option<u64> {
     if std.bytes.eq(suffix, b"en") { return .Some(EN) }
     if std.bytes.eq(suffix, b"fr") { return .Some(FR) }
     .None
+}
+
+/// "ru", "gsw", "sr-Latn", but not "etymology" or "left".
+priv fn is_language(suffix: [u8]) -> bool {
+    let n = suffix.find_byte(0, suffix.len(), '-')
+    if n < 2 || n > 3 { return false }
+    for b in suffix[0..n] { if b < 'a' || b > 'z' { return false } }
+    true
 }
 
 /// Same mapping as Photon 1.3.0 (`PhotonDoc.ADDRESS_TYPE_LOOKUP`).
@@ -399,6 +409,7 @@ pub fn halves(name: [u8]) -> Option<(u64, u64)> {
 priv fn add_halves(mut rows: Rows, mut scratch: Scratch) {
     let more: Vec<u32> = []
     for k in 0..scratch.names.len() / 8 {
+        if std.bytes.load_u32_le(scratch.names, k * 8) == FOREIGN { continue }
         let id = std.bytes.load_u32_le(scratch.names, k * 8 + 4)
         let name = rows.strings.at(id)
         let .Some(cut) = halves(name) else { continue }
@@ -410,7 +421,10 @@ priv fn add_halves(mut rows: Rows, mut scratch: Scratch) {
     }
     for id in more {
         let known = id == 0
-        for k in 0..scratch.names.len() / 8 { if std.bytes.load_u32_le(scratch.names, k * 8 + 4) == id { known = true } }
+        // A half that is also the name in some language stays a name of its own.
+        for k in 0..scratch.names.len() / 8 {
+            if std.bytes.load_u32_le(scratch.names, k * 8 + 4) == id && std.bytes.load_u32_le(scratch.names, k * 8) != FOREIGN { known = true }
+        }
         if known { continue }
         scratch.names.push_u32_le(ALT)
         scratch.names.push_u32_le(id)
@@ -457,6 +471,7 @@ priv fn read_names(mut pull: std.json.Pull, mut rows: Rows, mut scratch: Scratch
                     || std.bytes.eq(key, b"brand") || std.bytes.eq(key, b"ref") { ALT }
                 else if key.len() > 9 && std.bytes.eq(key[0..9], b"alt_name:")
                     && language(key[9..key.len()]) is .Some(_) { ALT }
+                else if key.len() > 6 && std.bytes.eq(key[0..5], b"name:") && is_language(key[5..key.len()]) { FOREIGN }
                 else { 0 }
             if tag == 0 {
                 pull.skip_value()?
@@ -484,8 +499,8 @@ priv fn read_names(mut pull: std.json.Pull, mut rows: Rows, mut scratch: Scratch
         scratch.names.push_u32_le(id)
         seen.push(id)
     }
-    // Old names last, else in the order of the dump.
-    for tag in [ALT, OLD] {
+    // Old names and those in other languages last, else in the order of the dump.
+    for tag in [ALT, OLD, FOREIGN] {
         for x in more {
             if x.0 != tag || seen.contains(x.1) { continue }
             scratch.names.push_u32_le(tag)

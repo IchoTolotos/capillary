@@ -1,7 +1,7 @@
 namespace capillary.params
 
-priv fn error_of(query: str, reverse: bool) -> str {
-    match try read(std.bytes.of_str(query), reverse) {
+priv fn error_of(query: str, ask: Ask) -> str {
+    match try read(std.bytes.of_str(query), ask) {
         .Ok(_) => "ok",
         .Err(e) => match e {
             .Unknown { name } => "unknown $name",
@@ -12,29 +12,46 @@ priv fn error_of(query: str, reverse: bool) -> str {
 }
 
 test "every wrong request is an error, never a guess" {
-    assert error_of("q=halle", false) == "ok"
-    assert error_of("", false) == "missing q"
-    assert error_of("q=+++", false) == "missing q"
-    assert error_of("q=a&foo=1", false) == "unknown foo"
-    assert error_of("q=%zz", false) == "invalid q"
-    assert error_of("q=%", false) == "invalid q"
-    assert error_of("q=%ff", false) == "invalid q"
-    assert error_of("q=a&limit=0", false) == "invalid limit"
-    assert error_of("q=a&limit=-1", false) == "invalid limit"
-    assert error_of("q=a&lang=xx", false) == "invalid lang"
-    assert error_of("q=a&lat=1", false) == "missing lon"
-    assert error_of("q=a&lat=91&lon=1", false) == "invalid lat"
-    assert error_of("q=a&lat=nan&lon=1", false) == "invalid lat"
-    assert error_of("q=a&layer=planet", false) == "invalid layer"
-    assert error_of("q=a&countrycode=d1", false) == "invalid countrycode"
-    assert error_of("q=a&bbox=1,2,3", false) == "invalid bbox"
-    assert error_of("q=a&bbox=1,2,3,4,5", false) == "invalid bbox"
-    assert error_of("postcode=10115&countrycode=de", false) == "ok"
-    assert error_of("postcode=10115", false) == "missing countrycode"
-    assert error_of("postcode=10115&countrycode=de&q=a", false) == "invalid q"
-    assert error_of("postcode=+&countrycode=de", false) == "invalid postcode"
-    assert error_of("postcode=1&lat=1&lon=1", true) == "unknown postcode"
-    assert error_of("lat=1&lon=2", true) == "ok"
-    assert error_of("lat=1", true) == "missing lon"
-    assert error_of("q=a&lat=1&lon=2", true) == "unknown q"
+    assert error_of("q=halle", .Typing) == "ok"
+    assert error_of("", .Typing) == "missing q"
+    assert error_of("q=+++", .Typing) == "missing q"
+    assert error_of("q=a&foo=1", .Typing) == "unknown foo"
+    assert error_of("q=%zz", .Typing) == "invalid q"
+    assert error_of("q=%", .Typing) == "invalid q"
+    assert error_of("q=%ff", .Typing) == "invalid q"
+    assert error_of("q=a&limit=0", .Typing) == "invalid limit"
+    assert error_of("q=a&limit=-1", .Typing) == "invalid limit"
+    assert error_of("q=a&lang=xx", .Typing) == "invalid lang"
+    assert error_of("q=a&lat=1", .Typing) == "missing lon"
+    assert error_of("q=a&lat=91&lon=1", .Typing) == "invalid lat"
+    assert error_of("q=a&lat=nan&lon=1", .Typing) == "invalid lat"
+    assert error_of("q=a&layer=planet", .Typing) == "invalid layer"
+    assert error_of("q=a&countrycode=d1", .Typing) == "invalid countrycode"
+    assert error_of("q=a&bbox=1,2,3", .Typing) == "invalid bbox"
+    assert error_of("q=a&bbox=1,2,3,4,5", .Typing) == "invalid bbox"
+    assert error_of("postcode=10115&countrycode=de", .Typing) == "ok"
+    assert error_of("postcode=10115", .Typing) == "missing countrycode"
+    assert error_of("postcode=10115&countrycode=de&q=a", .Typing) == "invalid q"
+    assert error_of("postcode=+&countrycode=de", .Typing) == "invalid postcode"
+    assert error_of("postcode=1&lat=1&lon=1", .Point) == "unknown postcode"
+    assert error_of("lat=1&lon=2", .Point) == "ok"
+    assert error_of("lat=1", .Point) == "missing lon"
+    assert error_of("q=a&lat=1&lon=2", .Point) == "unknown q"
+}
+
+/// What is searched for a question for a whole address.
+priv fn searched(query: str) -> str fails { BadRequest } {
+    let p = read(std.bytes.of_str(query), .Address)?
+    assert p.request.finished
+    for c in p.request.countries { p.query.push_str(" [$c]") }
+    p.query.to_str() ?? "?"
+}
+
+test "an address comes as one text or in parts" {
+    assert searched("q=Main+St+1")? == "Main St 1"
+    assert searched("housenumber=5&street=Main+St&city=Oxford&postcode=45056&state=OH&country=us")? == "Main St 5, 45056 Oxford, OH [30067]"
+    assert searched("city=Oxford&country=England")? == "Oxford, England"
+    assert searched("housenumber=5&city=Berg")? == "5, Berg"
+    assert searched("street=A&housenumber=&street=B&city=C")? == "B, C"
+    assert error_of("q=a&city=b", .Address) == "invalid q" && error_of("country=de", .Address) == "missing q" && error_of("street=a", .Typing) == "unknown street"
 }

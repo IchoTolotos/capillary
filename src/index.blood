@@ -6,7 +6,7 @@
 namespace capillary.index
 
 pub const MAGIC: u64 = 0x3158_4449_4f45_4753 // "SGEOIDX1"
-pub const VERSION: u32 = 11
+pub const VERSION: u32 = 12
 pub const HEADER: u64 = 4096
 /// Where the date of the map data is in the header.
 pub const DATE_AT: u64 = 1024
@@ -51,7 +51,7 @@ pub const POSTINGS: u64 = 16
 pub const AREA_RANGES: u64 = 17
 pub const TYPOS: u64 = 18
 /// For every entry: importance and kind points (11 bits), kind (4 bits), letters of the shortest
-/// name (6 bits), what kind of place it is (4 bits), marks of its words (15 bits). For going through whole ranges of entries.
+/// name (6 bits), what kind of place it is (5 bits), marks of its words (30 bits), and roughly where it is.
 pub const STANDINGS: u64 = 19
 /// House and street, for houses whose address writes the street differently than the map does.
 pub const OWN_STREETS: u64 = 20
@@ -77,9 +77,8 @@ pub const AT_BESIDE: u64 = 2
 pub const AT_INSIDE: u64 = 3
 pub const AT_BEST: u64 = 4
 
-pub const ENTRY_WORDS: u64 = 7
-/// Number, country, postcode, three lists of terms, six names. Names and lists lie in the same group.
-pub const AREA_WORDS: u64 = 12
+/// Number; then two bytes each: country, postcode, three lists of terms, six names. Names and lists lie in the same group, so many words before.
+pub const AREA_WORDS: u64 = 7
 pub const AREA_PART_COUNTRY: u64 = capillary.dump.PARTS
 /// In the string number of a house: its address writes the street differently.
 pub const OWN_STREET: u32 = 0x8000_0000
@@ -96,21 +95,24 @@ pub fn group_word(at: u64, len: u64) -> u64 {
 }
 
 /// Bits of a standing.
-pub const STANDING_BITS: u64 = 40
-/// The first 25 bits; in the 15 after them, `mark` of every word in every name of the entry.
-pub const OWN_BITS: u64 = 25
-pub const ALL_MARKS: u64 = 0x7fff
+pub const STANDING_BITS: u64 = 56
+/// The first 26 bits; in the 30 after them, `mark` of every word in every name of the entry.
+pub const OWN_BITS: u64 = 26
+pub const MARKS: u64 = 30
+pub const ALL_MARKS: u64 = (1 << MARKS) - 1
 
-/// Every word sets one of 15 bits, by its first two letters. So an entry says without a further look that a word, even
+/// Every word sets one of these bits, by its first two letters. So an entry says without a further look that a word, even
 /// an unfinished one, is not in its name.
 pub fn mark(word: [u8]) -> u64 {
     if word.len() == 0 { return ALL_MARKS }
-    1u64 << ((word[0].to_u64() * 7 + (if word.len() > 1 { word[1].to_u64() } else { 0 }) * 11) % 15)
+    1u64 << (((word[0].to_u64() << 8 | if word.len() > 1 { word[1].to_u64() } else { 0 }) * 0x9e37_79b1 >> 16) % MARKS).to_u32()
 }
 pub const VILLAGE: u32 = 1 << 21
 pub const NUMBERED: u32 = 1 << 22
 pub const LONG: u32 = 1 << 23
 pub const MUNICIPALITY: u32 = 1 << 24
+/// A named place that lies at a street with a name.
+pub const AT_STREET: u32 = 1 << 25
 
 /// Bits of a hash that choose the place in `TYPOS_AT`, and those left over.
 pub const TYPO_BUCKETS: u64 = 1 << 20
@@ -236,8 +238,12 @@ pub fn Db.string(db: Db, id: u32) -> [u8] from { db } {
     db.d[at + 2..at + 2 + n]
 }
 
-/// A text inside a group of entries: number, length, letters. Equal texts of one country have equal numbers.
-pub fn Db.text(db: Db, at: u64) -> [u8] from { db } { db.d[at + 8..at + 8 + db.word(at + 4).to_u64()] }
+/// A text inside a group of entries: two bytes with its length, letters.
+pub fn Db.text(db: Db, at: u64) -> [u8] from { db } { db.d[at + 2..at + 2 + std.bytes.load_u16_le(db.d, at).to_u64()] }
+
+/// A number that tells texts apart.
+@inline
+pub fn text_key(text: [u8]) -> u32 { (capillary.text.hash(text) & 0xffff_ffff).to_u32() }
 
 /// Where the group of an entry is, and its length.
 @inline
@@ -267,7 +273,7 @@ pub fn Db.country_row(db: Db, which: u64, id: u32) -> u64 {
 /// Whether there is an entry with this number. Every country begins with a new group, so the last group of the one
 /// before may have fewer than 64.
 @inline
-pub fn Db.has(db: Db, id: u32) -> bool { id.to_u64() % BLOCK < db.word(db.group(id).0).to_u64() }
+pub fn Db.has(db: Db, id: u32) -> bool { id.to_u64() % BLOCK < db.d[db.group(id).0].to_u64() }
 
 @derive(Copy)
 pub struct Doc {
@@ -275,7 +281,7 @@ pub struct Doc {
     pub lon: i32,
     /// Where its area is in the file.
     pub area: u64,
-    /// Where its names are in the file.
+    /// Where its first name is in the file, see `name`.
     pub names: u64,
     pub first_house: u32,
     pub houses: u32,
@@ -315,26 +321,6 @@ pub struct Entry {
     pub number: u32,
 }
 
-pub fn Db.entry(db: Db, id: u32) -> Entry {
-    let (group, _) = db.group(id)
-    let at = group + 4 + (id.to_u64() % BLOCK) * ENTRY_WORDS * 4
-    let d = db.d[at..at + ENTRY_WORDS * 4]
-    let standing = std.bytes.load_u32_le(d, 0)
-    let mixed = std.bytes.load_u32_le(d, 12)
-    let more = std.bytes.load_u32_le(d, 24)
-    let kind = ((standing >> 11) & 15).to_u8()
-    let is_street = kind == capillary.dump.KIND_STREET
-    let street = std.bytes.load_u32_le(d, 16)
-    let number = std.bytes.load_u32_le(d, 20)
-    Entry {
-        id, standing, lat: std.bytes.load_u32_le(d, 4).to_i32(), lon: std.bytes.load_u32_le(d, 8).to_i32(),
-        importance: (mixed & 0xffff).to_u16(), kind,
-        area: group + (more >> 16).to_u64() * 4, names: group + (mixed >> 16).to_u64() * 4,
-        street: if is_street { street } else { 0 }, beside: if is_street || street == 0 { 0 } else { group + street.to_u64() * 4 },
-        first_house: if is_street { number } else { 0 }, houses: more & 0xffff, number: if is_street { 0 } else { number },
-    }
-}
-
 /// Everything about an entry; only for those that are shown.
 pub fn Db.doc(db: Db, id: u32) -> Doc {
     let e = db.entry(id)
@@ -352,25 +338,25 @@ pub fn Db.area_id(db: Db, area: u64) -> u32 { db.word(area) }
 
 /// Two letters, packed, or 0.
 @inline
-pub fn Db.area_country(db: Db, area: u64) -> u32 { db.word(area + 4) }
+pub fn Db.area_country(db: Db, area: u64) -> u32 { std.bytes.load_u16_le(db.d, area + 4).to_u32() }
 
 /// Place in the file of a text or list that belongs to an area. It lies before the area, so many words away.
 @inline
-priv fn Db.of_area(db: Db, area: u64, word: u64) -> u64 { area - db.word(area + word * 4).to_u64() * 4 }
+priv fn Db.of_area(db: Db, area: u64, which: u64) -> u64 { area - std.bytes.load_u16_le(db.d, area + 6 + which * 2).to_u64() * 4 }
 
 /// Where the postcode of an area is, for `text` and `word`.
 @inline
-pub fn Db.area_postcode(db: Db, area: u64) -> u64 { db.of_area(area, 2) }
+pub fn Db.area_postcode(db: Db, area: u64) -> u64 { db.of_area(area, 0) }
 
 /// Where the terms of the postcode (0), of the town with its parts (1) and of the rest (2) are: their number, then they.
 @inline
-pub fn Db.area_terms(db: Db, area: u64, list: u64) -> u64 { db.of_area(area, 3 + list) }
+pub fn Db.area_terms(db: Db, area: u64, list: u64) -> u64 { db.of_area(area, 1 + list) }
 
 /// Where the name of part `part` of an area is, for `text` and `word`. The builder already filled gaps from other languages.
 @inline
 pub fn Db.area_part(db: Db, area: u64, part: u64, lang: u64) -> u64 {
-    let four = db.of_area(area, 6 + part)
-    four - db.word(four + lang * 4).to_u64() * 4
+    let four = db.of_area(area, 4 + part)
+    four - std.bytes.load_u16_le(db.d, four + lang * 2).to_u64() * 4
 }
 
 /// The last page of `TERMS` whose first term fits `low`; the first page if none does.
@@ -490,31 +476,48 @@ pub fn Db.block_first(db: Db, i: u64) -> u32 { db.word(db.l.spans[BLOCKS].at + i
 @inline
 pub fn Db.block_data(db: Db, i: u64) -> u64 { db.l.spans[POSTINGS].at + db.word(db.l.spans[BLOCKS].at + i * BLOCK_SIZE + 20).to_u64() * 8 }
 
-/// The most bytes a block takes: its standings, distances and places.
-pub const MOST_BLOCK: u64 = (STANDING_BITS * 2 + BLOCK * STANDING_BITS + BLOCK * 32 + BLOCK * 16) / 8 + 8
+/// The most bytes a block takes: its distances and hints.
+pub const MOST_BLOCK: u64 = (BLOCK * 32 + BLOCK * (POINTS_HINT + LETTERS_HINT).to_u64()) / 8 + 8
 
-/// A block divides its box into at most 256 columns or rows, each a power of two wide: the exponent for one side.
+/// Beside every posting are a few bits that say about how many points less than the best of its block the entry has, and how many letters
+/// more than the shortest its name has. That rules out most entries without a look at their standing.
+pub const POINTS_HINT: u32 = 4
+pub const LETTERS_HINT: u32 = 3
+pub const HINT_STEP: u32 = 8
+priv const MORE_LETTERS: [u8; 8] = [0, 1, 2, 3, 5, 8, 12, 18]
+
+/// An entry with this hint has at least so many points less than the best.
+pub fn points_hint(less: u32) -> u32 { std.num.min(less / HINT_STEP, (1 << POINTS_HINT) - 1) }
+
+pub fn letters_hint(more: u64) -> u32 {
+    let h: u64 = 7
+    while MORE_LETTERS[h].to_u64() > more { h -= 1 }
+    h.to_u32()
+}
+
+/// The hints of one block: how many bits each kind has, where they begin.
+@derive(Copy)
+pub struct Hints { at: u64, bit: u64, points: u64, letters: u64 }
+
+@inline
+pub fn Db.hints(db: Db, i: u64) -> Hints {
+    let head = db.l.spans[BLOCKS].at + i * BLOCK_SIZE
+    let widths = db.d[head + 6].to_u64()
+    Hints { at: db.block_data(i), bit: (BLOCK - 1) * (db.d[head + 3] & ~RAW).to_u64(), points: widths & 15, letters: widths >> 4 }
+}
+
+/// For posting `k` of a block: points it has at least less, letters it has at least more.
+@inline
+pub fn Hints.get(h: Hints, d: [u8], k: u64) -> (i64, u64) {
+    let x = bits_at(d, h.at, h.bit + k * (h.points + h.letters), h.points + h.letters)
+    ((x & ((1u64 << h.points) - 1)).to_i64() * HINT_STEP.to_i64(), MORE_LETTERS[x >> h.points].to_u64())
+}
+
+/// A group divides its box into at most 256 columns or rows, each a power of two wide: the exponent for one side.
 pub fn cell_bits(from: u16, to: u16) -> u32 { bits_for((to.to_u64().saturating_sub(from.to_u64()) >> 8) + 1) }
 
 /// So many bits hold the number of a column or row.
 pub fn place_bits(from: u16, to: u16) -> u32 { std.num.min(bits_for(to.to_u64().saturating_sub(from.to_u64()) + 1), 8) }
-
-/// The part of the block's box in which entry `k` of block `i` itself lies, without its houses.
-pub fn Db.place(db: Db, i: u64, k: u64, b: Block) -> Block {
-    let bits = (db.d[db.l.spans[BLOCKS].at + i * BLOCK_SIZE + 3] & ~RAW).to_u64()
-    let at = db.block_data(i)
-    let (wide, high) = (place_bits(b.west, b.east).to_u64(), place_bits(b.south, b.north).to_u64())
-    let bit = standings_size(db.d, at) + (BLOCK - 1) * bits + k * (wide + high)
-    let x = cell_bits(b.west, b.east)
-    let y = cell_bits(b.south, b.north)
-    let west = b.west.to_u32() + (bits_at(db.d, at, bit, wide).to_u32() << x)
-    let south = b.south.to_u32() + (bits_at(db.d, at, bit + wide, high).to_u32() << y)
-    Block {
-        west: west.to_u16(), south: south.to_u16(),
-        east: std.num.min(west + (1u32 << x) - 1, b.east.to_u32()).to_u16(), north: std.num.min(south + (1u32 << y) - 1, b.north.to_u32()).to_u16(),
-        ..b
-    }
-}
 
 /// Unpacks the entries of a block. After the end of the last list, they are nonsense.
 pub fn Db.unpack(db: Db, i: u64, mut docs: [u32; 64]) {
@@ -522,7 +525,7 @@ pub fn Db.unpack(db: Db, i: u64, mut docs: [u32; 64]) {
     let width = db.d[head + 3]
     let bits = (width & ~RAW).to_u64()
     let from = db.block_data(i)
-    let at = standings_size(db.d, from)
+    let at: u64 = 0
     let last = db.word(head + 16)
     let ordered = width & RAW == 0
     docs[0] = last

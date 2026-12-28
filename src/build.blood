@@ -889,14 +889,33 @@ priv fn name_words(rows: capillary.dump.Rows, kinds: Vec<u8>, mut terms: capilla
             continue
         }
         let list = rows.names.at(i.to_u32())
-        out.words.push((list.len() / 8).to_u32())
+        let start = out.words.len()
+        out.words.push(0)
         for k in 0..list.len() / 8 {
             let tag = std.bytes.load_u32_le(list, k * 8)
             let id = std.bytes.load_u32_le(list, k * 8 + 4)
+            let at = out.words.len()
             push_name(rows.strings, id, tag, is_town(kinds[i]), mut terms, mut tokens, mut out.words)
+            // "Berlin" is that in most languages.
+            if tag == capillary.dump.FOREIGN && has_words(out.words, start + 1, at) { out.words.truncate(at) } else { out.words[start] += 1 }
         }
     }
     out
+}
+
+/// Whether one of the names in `words[from..to]` has the same terms as the one that begins at `to`, or that has none.
+priv fn has_words(words: Vec<u32>, from: u64, to: u64) -> bool {
+    let n = (words[to + 1] >> 8).to_u64()
+    if n == 0 { return true }
+    let k = from
+    while k < to {
+        let m = (words[k + 1] >> 8).to_u64()
+        let same = m == n
+        for t in 2..if same { n + 2 } else { 0u64 } { if (words[k + t] ^ words[to + t]) & capillary.index.TERM_MASK != 0 { same = false } }
+        if same { return true }
+        k += 2 + m
+    }
+    false
 }
 
 priv fn push_name(
@@ -1150,22 +1169,11 @@ priv fn term_starts(pairs: Vec<u64>, terms: u64) -> Vec<u32> {
 }
 
 /// What many areas share and what one group of entries needs of it, once per group.
-priv struct Group { words: Vec<u32>, texts: Vec<(u32, u32)>, fours: Vec<(u32, u32)>, lists: Vec<(u32, u32)>, names: Vec<(u32, u32)> }
+priv struct Group { words: Vec<u32>, texts: Vec<(u32, u32)>, fours: Vec<(u32, u32)>, lists: Vec<(u32, u32)>, letters: std.bytes.Bytes, names: Vec<(u32, u32)> }
 
 priv fn known(list: Vec<(u32, u32)>, id: u32) -> Option<u32> {
     for x in list { if x.0 == id { return .Some(x.1) } }
     .None
-}
-
-/// Letters, four to a word.
-priv fn push_letters(mut words: Vec<u32>, text: [u8]) {
-    let i: u64 = 0
-    while i < text.len() {
-        let word: u32 = 0
-        for k in i..std.num.min(i + 4, text.len()) { word |= text[k].to_u32() << ((k - i) * 8).to_u32() }
-        words.push(word)
-        i += 4
-    }
 }
 
 priv fn short_text(all: capillary.intern.Interner, id: u32) -> [u8] from { all } {
@@ -1177,10 +1185,17 @@ priv fn short_text(all: capillary.intern.Interner, id: u32) -> [u8] from { all }
 priv fn Group.text(mut g: Group, all: capillary.intern.Interner, id: u32) -> u32 {
     if known(g.texts, id) is .Some(at) { return at }
     let at = g.words.len().to_u32()
+    // Two bytes with the length, letters, zeros to the end of the word.
     let text = short_text(all, id)
-    g.words.push(id)
-    g.words.push(text.len().to_u32())
-    push_letters(mut g.words, text)
+    let word = text.len().to_u32()
+    for i in 0..text.len() {
+        if i % 4 == 2 {
+            g.words.push(word)
+            word = 0
+        }
+        word |= text[i].to_u32() << ((i + 2) % 4 * 8).to_u32()
+    }
+    g.words.push(word)
     g.texts.push((id, at))
     at
 }
@@ -1191,24 +1206,20 @@ priv fn own_term(numbers: Option<view Numbers>, word: u32) -> u32 {
     if numbers is .Some(n) { (word & ~capillary.index.TERM_MASK) | n.terms[(word & capillary.index.TERM_MASK).to_u64()] } else { word }
 }
 
-/// Adds a list of names: how many, then for each its string number, tag | terms << 8 | letters << 16, terms, letters.
+/// Adds a list of names. Returns how many bytes after the first one it begins.
 priv fn Group.name_list(mut g: Group, all: capillary.intern.Interner, names: NameWords, from: u32, numbers: Option<view Numbers>) -> u32 {
     if known(g.names, from) is .Some(at) { return at }
-    let at = g.words.len().to_u32()
+    let at = g.letters.len().to_u32()
     g.names.push((from, at))
     let count = names.words[from.to_u64()]
-    g.words.push(count)
     let k = from.to_u64() + 1
-    for _n in 0..count {
-        let id = names.words[k]
+    for i in 0..count {
         let n = (names.words[k + 1] >> 8).to_u64()
-        let text = short_text(all, id)
-        g.words.push(id)
-        g.words.push(names.words[k + 1] | (text.len().to_u32() << 16))
-        for t in k + 2..k + 2 + n { g.words.push(own_term(numbers, names.words[t])) }
-        push_letters(mut g.words, text)
+        let terms: Vec<u32> = [own_term(numbers, names.words[t]) for t in k + 2..k + 2 + n]
+        capillary.index.pack_name(names.words[k + 1] & 0xff, i + 1 < count, terms, short_text(all, names.words[k]), mut g.letters)
         k += 2 + n
     }
+    if count == 0 { capillary.index.pack_name(0, false, [], b"", mut g.letters) }
     at
 }
 
@@ -1245,19 +1256,21 @@ priv fn make_groups(c: Country, numbers: Option<view Numbers>, from: u64, to: u6
     let rows: Vec<capillary.index.Details> = []
     let points: Vec<(i32, i32)> = []
     let all = c.rows.strings
-    let g = Group { words: [], texts: [], fours: [], lists: [], names: [] }
-    let (house_base, area_base): (u32, u32) = if numbers is .Some(n) { (n.house, n.area) } else { (0, 0) }
+    let g = Group { words: [], texts: [], fours: [], lists: [], letters: std.bytes.Bytes.new(), names: [] }
+    let entries: Vec<capillary.index.EntryRow> = []
+    let packed = std.bytes.Bytes.new()
+    let area_base = if numbers is .Some(n) { n.area } else { 0 }
     for group in from..to {
         let first = group * capillary.index.BLOCK
         let end = std.num.min(first + capillary.index.BLOCK, c.sorted.len())
-        let next_house = c.first_house[group] + house_base
+        let next_house: u32 = 0
         g.words.clear()
         g.texts.clear()
         g.fours.clear()
         g.lists.clear()
+        g.letters.clear()
         g.names.clear()
-        for _i in 0..1 + (end - first) * capillary.index.ENTRY_WORDS { g.words.push(0) }
-        g.words[0] = (end - first).to_u32()
+        entries.clear()
         let area = std.u64.MAX
         let area_at: u32 = 0
         for number in first..end {
@@ -1267,11 +1280,12 @@ priv fn make_groups(c: Country, numbers: Option<view Numbers>, from: u64, to: u6
             if a != area {
                 area = a
                 let src = c.rows.areas.at(c.area_order[a])
-                let place: [u32; 12] = [0u32; 12]
-                place[2] = g.text(all, if src.len() == 0 { 0 } else { std.bytes.load_u32_le(src, capillary.dump.AREA_POSTCODE * 4) })
+                // Postcode, three lists, six names.
+                let place: [u32; 10] = [0u32; 10]
+                place[0] = g.text(all, if src.len() == 0 { 0 } else { std.bytes.load_u32_le(src, capillary.dump.AREA_POSTCODE * 4) })
                 for k in 0..3 {
                     let id = c.list_of[a * 3 + k]
-                    place[3 + k] = if known(g.lists, id) is .Some(x) { x } else {
+                    place[1 + k] = if known(g.lists, id) is .Some(x) { x } else {
                         let x = g.words.len().to_u32()
                         let list = c.lists.at(id)
                         g.words.push((list.len() / 4).to_u32())
@@ -1282,34 +1296,38 @@ priv fn make_groups(c: Country, numbers: Option<view Numbers>, from: u64, to: u6
                 }
                 for part in 0..capillary.dump.PARTS + 1 {
                     let id = c.four_of[a * (capillary.dump.PARTS + 1) + part]
-                    place[6 + part] = if known(g.fours, id) is .Some(x) { x } else {
+                    place[4 + part] = if known(g.fours, id) is .Some(x) { x } else {
                         let texts: [u32; 4] = [0u32; 4]
                         for l in 0..4 { texts[l] = g.text(all, std.bytes.load_u32_le(c.fours.at(id), l * 4)) }
                         let x = g.words.len().to_u32()
-                        for l in 0..4 { g.words.push(x - texts[l]) }
+                        for l in 0..4 { assert x - texts[l] < 65_536 }
+                        g.words.push((x - texts[0]) | ((x - texts[1]) << 16))
+                        g.words.push((x - texts[2]) | ((x - texts[3]) << 16))
                         g.fours.push((id, x))
                         x
                     }
                 }
                 area_at = g.words.len().to_u32()
                 g.words.push(a.to_u32() + area_base)
-                g.words.push(country_of(c.rows, c.area_order[a]))
-                for k in 2..capillary.index.AREA_WORDS { g.words.push(area_at - place[k]) }
+                for x in place { assert area_at - x < 65_536 }
+                g.words.push(country_of(c.rows, c.area_order[a]) | ((area_at - place[0]) << 16))
+                for k in 0..4 { g.words.push((area_at - place[1 + k * 2]) | ((area_at - place[2 + k * 2]) << 16)) }
+                g.words.push(area_at - place[9])
             }
             let named = g.name_list(all, c.names, c.names.at[d.names.to_u64()], numbers)
-            let street = if is_street { d.street } else if d.street == 0 { 0 } else { g.name_list(all, c.names, c.street_words[d.street.to_u64()], numbers) }
-            assert named < 65_536 && area_at < 65_536 && d.houses < 65_536
-            let e = 1 + (number - first) * capillary.index.ENTRY_WORDS
-            g.words[e] = (c.standings[number] & ((1u64 << capillary.index.OWN_BITS) - 1)).to_u32()
-            g.words[e + 1] = d.lat.to_u32()
-            g.words[e + 2] = d.lon.to_u32()
-            g.words[e + 3] = d.importance.to_u32() | (named << 16)
-            g.words[e + 4] = street
-            g.words[e + 5] = if is_street { next_house } else if numbers is .Some(n) { n.strings[d.number.to_u64()] } else { 0 }
-            g.words[e + 6] = d.houses | (area_at << 16)
+            entries.push(capillary.index.EntryRow {
+                standing: (c.standings[number] & ((1u64 << capillary.index.OWN_BITS) - 1)).to_u32(), lat: d.lat, lon: d.lon, importance: d.importance.to_u32(),
+                area: area_at, names: named,
+                street: if is_street { d.street } else if d.street == 0 { 0 } else { g.name_list(all, c.names, c.street_words[d.street.to_u64()], numbers) + 1 },
+                first_house: next_house, houses: d.houses, number: if is_street { 0 } else if numbers is .Some(n) { n.strings[d.number.to_u64()] } else { d.number },
+            })
             next_house += d.houses
         }
-        if g.words.len() % 2 == 1 { g.words.push(0) }
+        packed.clear()
+        capillary.index.pack_entries(entries, g.words.len(), mut packed)
+        for x in g.words { packed.push_u32_le(x) }
+        packed.push_bytes(g.letters)
+        while packed.len() % 8 != 0 { packed.push_byte(0) }
         rows.clear()
         points.clear()
         for number in first..end {
@@ -1321,9 +1339,9 @@ priv fn make_groups(c: Country, numbers: Option<view Numbers>, from: u64, to: u6
         details.clear()
         capillary.index.pack_details(rows, points, mut details)
         while details.len() % 8 != 0 { details.push_byte(0) }
-        sizes.push((g.words.len().to_u32(), g.words.len().to_u32() + (details.len() / 4).to_u32()))
+        sizes.push(((packed.len() / 4).to_u32(), ((packed.len() + details.len()) / 4).to_u32()))
         if numbers is .Some(_) {
-            for x in g.words { out.push_u32_le(x) }
+            out.push_bytes(packed)
             out.push_bytes(details)
         }
     }
@@ -1410,6 +1428,7 @@ priv fn glance(rows: capillary.dump.Rows, house_order: Vec<u32>, d: Draft, names
     let own = points | (d.kind.to_u32() << 11) | (letters << 15) | if d.village { capillary.index.VILLAGE } else { 0 }
             | if d.number != 0 { capillary.index.NUMBERED } else { 0 } | if capillary.search.is_long(tag) { capillary.index.LONG } else { 0 }
             | if d.kind == capillary.dump.KIND_CITY && std.bytes.eq(tag, b"place\0municipality") { capillary.index.MUNICIPALITY } else { 0 }
+            | if d.kind != capillary.dump.KIND_STREET && d.street != 0 { capillary.index.AT_STREET } else { 0 }
     Glance {
         standing: own.to_u64() | (words << capillary.index.OWN_BITS.to_u32()),
         kind: d.kind,
