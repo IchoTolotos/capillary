@@ -3,10 +3,15 @@
 namespace capillary.shorts
 
 /// Which words can stand for each other, already simplified like names.
-pub struct Shorts { priv pairs: Vec<(str, str)>, priv numbers: Vec<(str, str)> }
+pub struct Shorts {
+    priv pairs: Vec<(str, str)>,
+    priv numbers: Vec<(str, str)>,
+    /// Words that say what kind of street it is or on which side of it, but not which one.
+    priv ways: Vec<str>,
+}
 
 pub fn Shorts.new() -> Shorts {
-    let list: [(view str, view str); 110] = [
+    let list: [(view str, view str); 117] = [
         ("av", "avenue"), ("av", "avenida"), ("av", "avinguda"), ("ave", "avenue"), ("avda", "avenida"),
         ("bd", "boulevard"), ("blvd", "boulevard"), ("boul", "boulevard"), ("bd", "bulevardul"), ("bul", "bulevar"),
         ("rd", "road"), ("ln", "lane"), ("sq", "square"), ("dr", "drive"), ("dr", "doktor"), ("dr", "doutor"), ("dr", "docteur"),
@@ -15,11 +20,11 @@ pub fn Shorts.new() -> Shorts {
         ("ctra", "carretera"), ("pza", "plaza"), ("pza", "piazza"), ("pta", "piata"), ("cso", "corso"), ("vle", "viale"), ("v", "via"),
         ("r", "rua"), ("r", "rue"), ("che", "chemin"), ("ch", "chemin"), ("rte", "route"), ("fbg", "faubourg"), ("os", "osiedle"),
         ("al", "aleja"), ("al", "aleea"), ("nam", "namesti"), ("nam", "namestie"), ("tr", "trida"), ("u", "utca"), ("krt", "korut"),
-        ("cam", "caminho"), ("prof", "professor"), ("gen", "general"), ("st", "street"), ("st", "saint"), ("st", "sint"), ("sta", "santa"), ("nrw", "westfalen"),
+        ("cam", "caminho"), ("prof", "professor"), ("gen", "general"), ("st", "street"), ("st", "saint"), ("st", "sint"), ("sta", "santa"), ("ste", "sainte"), ("ste", "saint"), ("nrw", "westfalen"),
         ("cad", "caddesi"), ("cad", "cadde"), ("sk", "sokak"), ("sok", "sokak"), ("mah", "mahallesi"), ("blv", "bulvari"),
         ("бул", "булевард"), ("св", "свети"), ("св", "света"), ("sv", "sveti"), ("sv", "sveta"), ("sv", "svaty"), ("sv", "svateho"),
         ("n", "north"), ("s", "south"), ("e", "east"), ("w", "west"), ("ne", "northeast"), ("nw", "northwest"), ("se", "southeast"), ("sw", "southwest"),
-        ("cir", "circle"), ("ter", "terrace"), ("pkwy", "parkway"), ("hwy", "highway"), ("trl", "trail"), ("fwy", "freeway"), ("expy", "expressway"),
+        ("cir", "circle"), ("ter", "terrace"), ("pkwy", "parkway"), ("hwy", "highway"), ("trl", "trail"), ("fwy", "freeway"), ("expy", "expressway"), ("expwy", "expressway"), ("обл", "область"), ("бр", "бульвар"), ("ests", "estates"), ("est", "estate"),
         ("hts", "heights"), ("plz", "plaza"), ("cv", "cove"), ("aly", "alley"), ("mt", "mount"), ("ft", "fort"), ("pt", "point"),
         ("1st", "first"), ("2nd", "second"), ("3rd", "third"), ("4th", "fourth"), ("5th", "fifth"), ("6th", "sixth"), ("7th", "seventh"), ("8th", "eighth"),
         ("9th", "ninth"), ("10th", "tenth"),
@@ -30,7 +35,26 @@ pub fn Shorts.new() -> Shorts {
     for p in list { pairs.push((simple(p.0, mut tokens), simple(p.1, mut tokens))) }
     // "Str. Mihai Eminescu" outside Germany. For "Damstr. 5" see `straat` in the search.
     for long in ["strada", "straat", "street"] { pairs.push(("strasse", simple(long, mut tokens))) }
-    Shorts { pairs, numbers: roman() }
+    let kinds: [view str; 149] = [
+        "street", "st", "road", "rd", "avenue", "ave", "av", "lane", "ln", "drive", "dr", "court", "ct", "place", "pl", "way", "boulevard", "blvd", "circle", "cir",
+        "terrace", "ter", "square", "sq", "highway", "hwy", "route", "rte", "parkway", "pkwy", "expressway", "expy", "expwy", "freeway", "fwy", "estate", "estates", "est", "ests", "trail", "trl", "plaza", "plz", "crescent", "cres", "close", "walk", "row",
+        "loop", "north", "south", "east", "west", "n", "s", "e", "w", "ne", "nw", "se", "sw", "northeast", "northwest", "southeast", "southwest",
+        "straße", "weg", "platz", "allee", "gasse", "ring", "straat", "laan", "plein",
+        "rue", "bd", "chemin", "impasse", "quai", "cours", "calle", "avenida", "avda", "avinguda", "carrer", "paseo", "camino", "carretera", "ctra", "autopista",
+        "via", "viale", "piazza", "corso", "strada", "vicolo", "largo", "contrada", "rua", "travessa", "praça", "estrada", "rodovia", "alameda",
+        "ulica", "ul", "ulice", "aleja", "plac", "osiedle", "náměstí", "námestie", "třída", "utca", "út", "tér", "krt", "bulevar", "bulevardul", "calea", "aleea",
+        "улица", "ул", "проспект", "пр", "переулок", "пер", "бульвар", "бул", "шоссе", "площадь", "пл", "вулиця", "вул", "провулок", "вуліца", "көшесі",
+        "caddesi", "cad", "cadde", "sokak", "sok", "sk", "mahallesi", "mah", "bulvarı", "jalan", "jl", "ถนน",
+    ]
+    let ways: Vec<str> = []
+    for k in kinds { ways.push(simple(k, mut tokens)) }
+    Shorts { pairs, numbers: roman(), ways }
+}
+
+/// Whether a word alone says nothing about which street is meant.
+pub fn Shorts.is_way(s: Shorts, word: [u8]) -> bool {
+    for w in s.ways { if std.bytes.eq(std.bytes.of_str(w), word) { return true } }
+    false
 }
 
 priv fn roman() -> Vec<(str, str)> {
@@ -62,6 +86,40 @@ pub fn Shorts.dates(s: Shorts, word: [u8], next: [u8], mut out: Vec<str>) {
     }
 }
 
+/// Whether an unknown word is such a word with one mistake: "Aveue", "Raod".
+pub fn Shorts.is_nearly_way(s: Shorts, word: [u8]) -> bool {
+    if word.len() < 3 { return false }
+    for w in s.ways { if (w.len() > 3 || (w.len() == 3 && word.len() > 3)) && capillary.search.edits(std.bytes.of_str(w), word, 1) <= 1 { return true } }
+    false
+}
+
+/// Words that say what kind of town or region it is.
+pub fn is_region(word: [u8]) -> bool {
+    for w in ["city", "county", "state", "province", "district", "region", "republic", "municipality", "town", "township", "borough", "provincia", "departamento", "distrito",
+        "municipio", "republica", "republika", "kreis", "landkreis", "comune", "commune", "gmina", "powiat", "wojewodztwo", "woj", "stadt", "grad", "van", "город", "городской", "округ", "район", "область", "обл",
+        "край", "республика", "область", "район", "місто"] { if std.bytes.eq(word, w) { return true } }
+    false
+}
+
+/// "83rd" is also "83", and the other way round before a word for a street, see `Shorts.others`.
+pub fn ordinals(word: [u8], next: [u8], mut out: Vec<str>) {
+    let digits: u64 = 0
+    while digits < word.len() && word[digits] >= '0' && word[digits] <= '9' { digits += 1 }
+    if digits == 0 || digits > 3 { return }
+    let number = std.text.from_utf8_lossy(word[0..digits])
+    if digits + 2 == word.len() {
+        for end in ["st", "nd", "rd", "th"] { if std.bytes.eq(word[digits..word.len()], end) { out.push(number.clone()) } }
+        return
+    }
+    if digits != word.len() { return }
+    let way = false
+    for w in ["street", "st", "sankt", "avenue", "avenu", "ave", "road", "rd", "drive", "dr", "place", "lane", "ln", "court", "ct", "terrace", "ter"] { if std.bytes.eq(next, w) { way = true } }
+    if !way { return }
+    let last = word[digits - 1]
+    let teen = digits > 1 && word[digits - 2] == '1'
+    out.push("$number${if teen { "th" } else if last == '1' { "st" } else if last == '2' { "nd" } else if last == '3' { "rd" } else { "th" }}")
+}
+
 priv fn simple(word: view str, mut tokens: capillary.text.Tokens) -> str {
     tokens.clear()
     capillary.text.tokenize(std.bytes.of_str(word), mut tokens)
@@ -79,6 +137,15 @@ pub fn Shorts.others(s: Shorts, word: [u8], typed: [u8], mut out: Vec<str>) {
     }
     // A number becomes Roman only before a month, see `dates`.
     if word.len() > 1 { for p in s.numbers { if std.bytes.eq(word, std.bytes.of_str(p.1)) { out.push(p.0.clone()) } } }
+}
+
+test "numbered streets" {
+    let out: Vec<str> = []
+    ordinals(b"83", b"ave", mut out)
+    ordinals(b"12", b"street", mut out)
+    ordinals(b"30th", b"street", mut out)
+    ordinals(b"5", b"foch", mut out)
+    assert out.len() == 3 && out[0] == "83rd" && out[1] == "12th" && out[2] == "30"
 }
 
 test "short forms work both ways, in the simplified spelling" {

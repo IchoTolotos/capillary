@@ -462,6 +462,44 @@ test "a wrong postcode, a repeated word and words that belong elsewhere do not h
     }
 }
 
+test "an address with too much or wrong around it still leads to the street, else to its postcode or town" {
+    let dump = capillary.fixture.dump()
+    dump.push(capillary.fixture.place(90, "place", "town", "city", "0.5", "\"name\":{\"name\":\"Marburg\"},\"country_code\":\"de\"", "8.77", "50.80"))
+    dump.push(capillary.fixture.place(91, "place", "town", "city", "0.4", "\"name\":{\"name\":\"Gladenbach\"},\"country_code\":\"de\"", "8.58", "50.77"))
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let house: view str = "Königsberger Straße 6, Marburg"
+        for x in [
+            ("Zahnarztpraxis+Qwertz+und+Partner,+Hinterhaus+links,+K%C3%B6nigsberger+Str.+6,+35043+Marburg,+Hessen,+Deutschland", house),
+            ("K%C3%B6nigsberger+Str.+6,+35043+Marburg,+K%C3%B6nigsberger+Str.+6,+35043+Marburg", house),
+            ("K%C3%B6nigsberger+Str.+6,+Postfach+1234,+35043+Marburg", house),
+            // The street is there, but not in the town that was typed.
+            ("Neue+Str.+4,+35043+Gladenbach", "Neue Straße, Marburg"),
+            // There is no such street, and the word for street alone is none.
+            ("Qwertzgasse+12,+Marburg", "Marburg"), ("Qwertz+Stra%C3%9Fe+12,+Gladenbach", "Gladenbach"),
+        ] { assert ask_in(dump, x.0, "&limit=1")? == x.1 }
+        // A whole name is never cut.
+        assert ask_in(dump, "Qwertzgasse+Marburg", "&match=name")? == ""
+        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "m.geo")?
+        let d = std.sys.Fs.read("m.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        search(db, b"Qwertzgasse 12, 35075", Request { limit: 1 }, mut s)
+        assert s.hits.len() == 1 && s.hits[0].middle is .Some(_)
+        let out = std.bytes.Bytes.new()
+        capillary.reply.features(db, s.hits, 0, false, mut s.fetcher, mut out)
+        assert (out.to_str() ?? "").contains("\"osm_value\":\"postcode\"") && (out.to_str() ?? "").contains("35075")
+    }
+}
+
+test "a house number written as a word" {
+    let dump = capillary.fixture.dump()
+    let house = capillary.fixture.area("Marburg", "", "Marburg-Biedenkopf", "35043").replace("@", "Market Street").replace("\"de\"", "\"us\"")
+    dump.push(capillary.fixture.place(90, "building", "yes", "house", "0.0", "\"housenumber\":\"1\",$house", "8.78", "50.79"))
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        assert ask_in(dump, "One+Market+Street,+Marburg", "&limit=1")? == "Market Street 1, Marburg"
+    }
+}
+
 test "a street with the typed postcode shows the house on its next piece" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
         let dump = capillary.fixture.dump()

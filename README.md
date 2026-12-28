@@ -42,10 +42,12 @@ Replies are GeoJSON in the shape of Photon. Differences from Photon:
   The answer is a house with the typed number at the point in between, and `"estimated": true` says that nobody has seen this house: to check whether an address
   exists, do not take it. There is no estimate beyond the ends of a street, for numbers with letters, or in Japan.
 - Otherwise a street without the typed house number is shown at its house with the closest number, named in `closest_housenumber`.
+- What is not part of an address (flats, floors, post boxes, a company's name, everything typed twice) does not get in the way. If the street is not in the
+  typed town, it is looked for nearby; if there is no such street at all, the answer is the postcode (`"osm_value": "postcode"`) or the town.
 - `houses=1` puts two houses in place of a street that was typed without a number, for forms where only a house can be chosen.
 - `match=name` finds whole names only, for places named in a text. It never completes a beginning and allows no typos.
 - `"incomplete": true` in a reply means the search stopped early: the query was too broad, took longer than two seconds (only on a very slow
-  disk), or has more than twelve words.
+  disk), or has more than sixteen words.
 - Within a kilometre of the poles, `/reverse` may miss a place.
 
 ## Countries
@@ -62,7 +64,7 @@ crash does (`<name>.record`, `refused`); it stays on the host.
 
 ## Code
 
-- `src/`: the programs. `text` simplifies names, `dump` reads GraphHopper's Photon dump, `streets` joins houses to streets, `build` and `link`
+- `src/`: the programs. `text` simplifies names, `tidy` leaves out what is no address, `shorts` knows short forms, `dump` reads GraphHopper's Photon dump, `streets` joins houses to streets, `build` and `link`
   write the index, `index` reads it, `search` and `rank` find and order places, `reverse` finds what is near a point, `params`, `reply` and
   `server` are the HTTP side.
 - `container/`: the images of the compiler and of the server, and the script that keeps two server processes running.
@@ -78,6 +80,7 @@ crash does (`<name>.record`, `refused`); it stays on the host.
 | `node bench/forms.mjs <sample.jsonl> 1500 ours=<url> photon=<url>` | German addresses in seven ways |
 | `python3 -I tools/sample-registers.py <download folder> <out.tsv>`, then `bench/registers-all.sh <out.tsv> <out folder> ours=<url> photon=<url>` | Random addresses from official registers in 23 countries |
 | `node bench/geocoder-tester.mjs <checkout>/geocoder_tester/world ours=<url> photon=<url>` | Community test set, [geocoder-tester](https://github.com/geocoders/geocoder-tester) |
+| `node bench/messy.mjs <gold.jsonl> ours=<url> photon=<url>` | Addresses copied from websites, [MESSY STREETS](https://arxiv.org/abs/2609.01612) |
 | `python3 -I tools/check_fold.py <NormalizationTest.txt> ./run.sh /data/bin/capillary-tokens` | Accents against Unicode's own test file |
 | `bench/compare.sh eu bench/queries-eu.json <folder with photon_data>` | Speed against Photon |
 | `bench/server-faults.sh` | Crashes, hangs, damaged files |

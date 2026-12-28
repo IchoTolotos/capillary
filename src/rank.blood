@@ -112,8 +112,20 @@ pub const NEAR_POINTS: f64 = 500.0
 pub const NEAR_HALF_METRES: f64 = 20_000.0
 /// The postcode is not the one of the place. Maps and registers often differ there.
 pub const WRONG_CODE_PENALTY: u64 = 150
+/// If the postcode of the place is known, it depends on how much of the typed one it has: "HA2 8TE" is next to "HA2 8TF", but "E17 4AB" is not.
+pub const NEAR_CODE_PENALTY: u64 = 60
+pub const FAR_CODE_PENALTY: u64 = 400
+/// `same` of the `typed` letters and digits are the same, from the beginning.
+pub fn code_penalty(same: u64, typed: u64) -> u64 {
+    FAR_CODE_PENALTY - (FAR_CODE_PENALTY - NEAR_CODE_PENALTY) * std.num.min(same, typed) / std.num.max(typed, 1)
+}
+/// The street does not have the number, and the closest one it has is far away from it. For every doubling of the distance.
+pub const OTHER_HOUSE_PENALTY: u64 = 4
+pub const MOST_OTHER_HOUSE: u64 = 40
 /// Below this, an answer is poor enough to look for typos as well.
 pub const WEAK_ANSWER: i64 = 900
+/// Below this, hardly anything of it is right.
+pub const NO_ANSWER: i64 = 450
 
 /// Points for a name of `total` letters of which `typed` were typed. `growing` letters are missing only because the
 /// last word is unfinished.

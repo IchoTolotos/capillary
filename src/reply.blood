@@ -165,8 +165,29 @@ priv fn point(lat: i32, lon: i32, mut out: std.bytes.Bytes) {
     out.push_str("]}}")
 }
 
+/// The towns, regions and the postcode around a place.
+priv fn around(db: capillary.index.Db, area: u64, lang: u64, mut out: std.bytes.Bytes) {
+    field(mut out, "locality", db.text(db.area_part(area, capillary.dump.LOCALITY, lang)))
+    field(mut out, "district", db.text(db.area_part(area, capillary.dump.DISTRICT, lang)))
+    field(mut out, "city", db.text(db.area_part(area, capillary.dump.CITY, lang)))
+    field(mut out, "county", db.text(db.area_part(area, capillary.dump.COUNTY, lang)))
+    field(mut out, "state", db.text(db.area_part(area, capillary.dump.STATE, lang)))
+    field(mut out, "country", db.text(db.area_part(area, capillary.index.AREA_PART_COUNTRY, lang)))
+    field(mut out, "postcode", db.text(db.area_postcode(area)))
+    country_code(db.area_country(area), mut out)
+}
+
 priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mut out: std.bytes.Bytes) {
     let doc = db.doc(hit.doc)
+    if hit.middle is .Some(p) {
+        // Photon shows a postcode like this.
+        out.push_str("{\"type\":\"Feature\",\"properties\":{\"type\":\"other\"")
+        field(mut out, "name", db.text(db.area_postcode(doc.area)))
+        out.push_str(",\"osm_key\":\"place\",\"osm_value\":\"postcode\"")
+        around(db, doc.area, lang, mut out)
+        point(p.lat, p.lon, mut out)
+        return
+    }
     let is_street = doc.kind == capillary.dump.KIND_STREET
     let has_house = hit.house != capillary.search.NONE
     let osm = doc.osm
@@ -217,14 +238,7 @@ priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, mu
         out.push_str("\",\"osm_id\":")
         out.push_u64(osm & 0x3fff_ffff_ffff_ffff)
     }
-    field(mut out, "locality", db.text(db.area_part(doc.area, capillary.dump.LOCALITY, lang)))
-    field(mut out, "district", db.text(db.area_part(doc.area, capillary.dump.DISTRICT, lang)))
-    field(mut out, "city", db.text(db.area_part(doc.area, capillary.dump.CITY, lang)))
-    field(mut out, "county", db.text(db.area_part(doc.area, capillary.dump.COUNTY, lang)))
-    field(mut out, "state", db.text(db.area_part(doc.area, capillary.dump.STATE, lang)))
-    field(mut out, "country", db.text(db.area_part(doc.area, capillary.index.AREA_PART_COUNTRY, lang)))
-    field(mut out, "postcode", db.text(db.area_postcode(doc.area)))
-    country_code(db.area_country(doc.area), mut out)
+    around(db, doc.area, lang, mut out)
     if !has_house && hit.estimate is .None && (doc.west != doc.east || doc.north != doc.south) { extent(doc.west, doc.north, doc.east, doc.south, mut out) }
     point(lat, lon, mut out)
 }
