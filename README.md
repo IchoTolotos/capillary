@@ -103,7 +103,7 @@ the source. Builds use the Photon dumps that [GraphHopper](https://download1.gra
 
 OpenStreetMap lacks many house numbers, above all in Brazil, the USA, Japan, Mexico, Colombia, Spain, Italy, France, Portugal, Canada and Greece.
 `./fetch-addresses.sh <release> all` gets those of official registers in 48 countries and territories (without `all`: those of `countries.txt` that have
-one), and the next build adds them: HOUSES million houses to the 273 million of the map. A build without them has only the map.
+one), and the next build adds them: 239 million houses to the 273 million of the map. A build without them has only the map.
 
 Most come from [Overture Maps](https://docs.overturemaps.org/guides/addresses/). What it lacks comes from elsewhere:
 

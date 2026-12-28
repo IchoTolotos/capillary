@@ -905,11 +905,13 @@ priv fn can_miss(query: [u8], s: Searcher, i: u64) -> bool {
     if is_code(query, s, i) { return false }
     is_filler(s.tokens.token(i), i > 0 && s.words[i - 1].numeric) || is_initial(query, s, i)
         || (i + 1 < s.words.len() && is_ulica(s.tokens.token(i)))
+        // Estonian "tn", if a house number follows. Else it may be Tennessee.
+        || (i > 0 && i + 1 < s.words.len() && std.bytes.eq(s.tokens.token(i), b"tn") && s.words[i + 1].numeric && s.tokens.token(i + 1).len() < 4)
 }
 
-/// Slavic street names often leave out the word for street.
+/// Slavic and Estonian street names often leave out the word for street.
 priv fn is_ulica(t: [u8]) -> bool {
-    for w in ["ulica", "ul", "улица", "ул", "вулиця", "вул"] { if std.bytes.eq(t, w) { return true } }
+    for w in ["ulica", "ulice", "tanav", "ul", "улица", "ул", "вулиця", "вул"] { if std.bytes.eq(t, w) { return true } }
     false
 }
 

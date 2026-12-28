@@ -93,8 +93,8 @@ grid of the test (geohash; about 2,500, 20 and 0.6 km wide), with twice the stan
 
 | | Any answer | 2,500 km | 20 km | 0.6 km |
 |---|---|---|---|---|
-| Capillary, `/geocode` | 100.0 | 99.7 ± 0.3 | 96.6 ± 1.2 | 80.5 ± 3.2 |
-| Capillary, `/api` | 100.0 | 99.7 ± 0.3 | 96.5 ± 1.2 | 80.7 ± 3.2 |
+| Capillary, `/geocode` | 100.0 | 99.7 ± 0.3 | 96.6 ± 1.2 | 81.2 ± 2.9 |
+| Capillary, `/api` | 100.0 | 99.7 ± 0.3 | 96.5 ± 1.2 | 81.3 ± 2.9 |
 | [OpenGeocode](https://github.com/open-geocode-rs/open-geocode), by its own account | 100.0 | 99.4 ± 0.5 | 95.3 ± 2.2 | 79.6 ± 2.9 |
 
 ## The test addresses of OpenGeocode
@@ -109,22 +109,27 @@ One half was used to find missing abbreviations; these are the results for the o
 | Denmark | 99.9 | 99.8 |
 | France | 99.7 | 97.5 |
 | Latvia | 99.7 | 98.7 |
-| Belgium | 99.5 | 98.9 |
+| Belgium | 99.6 | 98.9 |
+| New Zealand | 99.5 | 94.5 |
 | Czechia | 99.1 | 96.9 |
-| Slovenia | 99.0 | 98.2 |
+| Slovenia | 99.1 | 98.2 |
 | Switzerland | 98.8 | 98.3 |
 | Luxembourg | 98.5 | 98.1 |
-| Australia | 97.9 | 98.0 |
-| New Zealand | 97.6 | 94.5 |
-| Austria | 96.5 | 96.1 |
-| Estonia | 96.4 | 97.8 |
-| Finland | 92.5 | 93.9 |
-| USA | 90.6 | 90.8 |
-| Canada | 87.9 | 95.0 |
-| Brazil | 82.5 | 73.1 |
+| Estonia | 98.4 | 97.8 |
+| Australia | 98.3 | 98.0 |
+| USA | 98.3 | 90.8 |
+| Austria | 96.7 | 96.1 |
+| Finland | 95.8 | 93.9 |
+| Canada | 93.7 | 95.0 |
+| Brazil | 82.7 | 73.1 |
 | South Korea | 43.6 | 94.1 |
 
-Capillary has no register of South Korea. In Canada, Finland and Estonia it lacks houses that the test asks for.
+Capillary has no register of South Korea: the official points need an application and may not leave the country. In Canada the test takes the points of the cities,
+and Capillary those of the map where it has the house; 98 of 100 answers are within 600 m of the test's point.
+
+What helped most is that the town as the register writes it also finds a house. Before that, it was 90.6 in the USA and 97.6 in New Zealand. On the unseen
+random addresses of registers above, 6,378 instead of 6,109 of 6,883 are found with postcode, 4,672 instead of 4,634 of 4,848 without, and 5,963 instead of 5,721
+of 6,667 with a typo.
 
 ## Confidence
 
@@ -193,7 +198,7 @@ invented numbers inside a street 12 % got one, beyond its ends none.
 
 | | Time | Memory | Index |
 |---|---|---|---|
-| Planet with registers, while it downloads | 13 to 15 min | 11 GB | 18.4 GB: 510 million houses |
+| Planet with registers, while it downloads | 13 to 15 min | 11 GB | 18.5 GB: 512 million houses |
 | Germany with registers, from a stored dump | 36 s | 3.3 GB | 0.9 GB |
 
 Version 0.12 packs the lists and the entries as well, and has names in all languages: the planet went from 27.3 to 18.4 GB. The same tests as before give the same

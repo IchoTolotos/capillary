@@ -1042,3 +1042,14 @@ test "a town that is spelled nearly like the one that was typed is less sure" {
         assert sure[0] >= sure[1] && sure[1] > sure[2] && sure[2] < 70
     }
 }
+
+test "the word for street may be missing on the map" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let dump = capillary.fixture.dump()
+        let area = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043")
+        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Rukki\"},${area.replace("\"street\":\"@\",", "")}", "8.79", "50.79"))
+        dump.push(capillary.fixture.place(91, "building", "yes", "house", "0.0", "\"housenumber\":\"4\",${area.replace("@", "Rukki")}", "8.79", "50.7901"))
+        let whole = "&layer=house&limit=1"
+        for typed in ["Rukki+t%C3%A4nav+4,+Marburg", "Rukki+tn+4,+Marburg", "Rukki+ulice+4,+Marburg"] { assert ask_in(dump, typed, whole)? == "Rukki 4, Marburg" }
+    }
+}
