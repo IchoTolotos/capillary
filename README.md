@@ -16,14 +16,20 @@ for [Photon](https://github.com/komoot/photon)'s `/api` and `/reverse`.
 
 ## Start
 
-You need Linux, Docker and Node.js (only for the comparisons).
+You need Linux, Docker and curl. The comparison scripts also use Node.js.
 
-1. Build the image with the pinned compiler, see `container/Dockerfile`.
-2. `./run.sh --net blood check` once, which fetches the packages. Then `./build-programs.sh`.
+1. Follow the [compiler image instructions](container/Dockerfile) to build `capillary-blood:0.0.23`.
+2. Run `./run.sh --net blood pkg fetch` once to download and verify the locked dependencies. Then run `./build-programs.sh` to check the code and build the programs offline.
 3. `./build-index.sh europe/luxemburg lux` builds a small index, `./build-index.sh planet world` that of the world.
-4. `bench/servers.sh ours lux` starts a server and prints its address. Ask it: `<address>/api?q=Rue de la Gare 5, Luxembourg`.
+4. Start a test server, look up an address and stop the server when finished.
 
-For real use, `./build-image.sh` packs the server alone into an image and shows how to run it.
+   ```sh
+   url=$(bench/servers.sh ours lux)
+   curl -fsSG "$url/api" --data-urlencode 'q=Rue de la Gare 5, Luxembourg'
+   docker stop capillary-ours
+   ```
+
+For deployment, `./build-image.sh` packages the server in a separate image. The [build script](build-image.sh) includes a sample Docker command.
 
 Downloads, programs and indexes live in `../capillary-data` (change with `CAPILLARY_DATA`), never in this repository.
 
