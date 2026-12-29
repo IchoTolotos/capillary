@@ -178,6 +178,32 @@ Milliseconds, p50 / p95. Photon had a heap of 14 GB; with 8 GB it refused reques
 With a limit of 512 MB for everything, 8 at once, no search repeated: 3.5 / 24 ms. With the index of the planet instead of Europe, searches take a little
 longer: 0.4 / 14 instead of 0.3 / 8 ms.
 
+### World index on Linux
+
+On 29 December 2026, Capillary 0.12.0 served an 18.5 GB world index with 512,044,887 house numbers.
+Two server processes shared a container limited to four CPUs and 4 GiB of memory. A client on the same host
+sent forward and reverse queries over loopback with at most eight requests in flight. It shuffled
+[Germany](../bench/queries-de.json) and [Europe](../bench/queries-eu.json) queries together and restarted the
+same sequence at each rate. Earlier requests had already warmed some pages.
+
+| Requests/s | Duration | Completed | Median | p95 | p99 |
+|---:|---:|---:|---:|---:|---:|
+| 20 | 30 s | 600 | 5.85 ms | 42.93 ms | 118.69 ms |
+| 50 | 21 s | 1,050 | 4.14 ms | 45.04 ms | 191.99 ms |
+
+All 1,650 requests completed without errors or incomplete results. At 50 requests/s, p95 over the last
+100 completions reached 298 ms. That exceeded the 100 ms stop threshold, so the test ended before the
+100 requests/s step. These short runs do not establish sustainable throughput.
+
+We sampled `/proc/<pid>/smaps_rollup` once a second. Each process mapped the same index four times.
+The two peak RSS readings of 4.65 and 4.25 GiB count shared pages repeatedly. Summing proportional set
+size (PSS) across the processes accounts for that sharing.
+
+- During traffic, combined PSS peaked at **2.37 GiB**, including 2.22 GiB of file-backed pages and
+  158 MiB of anonymous memory. Anonymous memory peaked separately at 191 MiB.
+- After 60 seconds without test traffic, combined PSS was **2.34 GiB**, including 158 MiB of anonymous memory.
+  Linux can reclaim clean index pages under memory pressure. The working set varies with the queries and available RAM.
+
 ### Hard searches
 
 Streets that do not exist in the town, common street names in big cities, towns typed by half, typos together with a wrong town: 28 December, made

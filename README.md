@@ -8,7 +8,8 @@ dumps and can add house numbers from public address registers.
 The server reads **one memory-mapped index file**. It needs no separate database or search service.
 A December 2026 world build with 512 million house numbers produced an **18.5 GB** file.
 Linux caches the pages it reads, so resident memory varies with traffic and the available RAM.
-See the [build and search measurements](docs/results.md) for the workloads and limitations.
+In a [short Linux load test](docs/results.md#world-index-on-linux), the two server processes together
+peaked at 2.37 GiB of proportional set size (PSS) under load. Most of it came from the mapped index.
 
 ## Quick start
 
