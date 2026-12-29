@@ -1,4 +1,7 @@
 .blood/
 *.o
-/container/blood-0.0.23-linux-x86_64.tar.gz
-/container/blood-0.0.23/
+/container/blood-*
+*.geo
+*.geo.lock
+*.record
+*.prom

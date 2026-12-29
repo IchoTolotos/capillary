@@ -4,8 +4,8 @@
 # and the sources in tools/openaddresses.tsv from OpenAddresses, for which OPENADDRESSES_TOKEN_FILE has to name a file with a
 # token. Usage: ./fetch-addresses.sh <release, like 2026-12-16.0> [countries, or all]
 # Leaves one file per country in <data folder>/addresses: latitude, longitude, number, street, postcode, town, district; the last
-# line says how many there are. Every source and its licence: README.md, "Map data".
-# Needs `duckdb` (https://duckdb.org), node, jq and unzip.
+# line says how many there are. Every source and its licence: docs/data.md.
+# Needs `duckdb` (https://duckdb.org), Node.js, curl, jq, unzip and zstd.
 set -euo pipefail
 cd "$(dirname "$0")"
 release=$1; countries=${2:-$(cat countries.txt)}

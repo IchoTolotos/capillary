@@ -8,6 +8,10 @@ cd "$(dirname "$0")"; data="$(realpath -m "${CAPILLARY_DATA:-../capillary-data}"
 [[ -z $(git status --porcelain) ]] || { echo "commit first: the image is named after the commit" >&2; exit 1; }
 commit=$(git rev-parse --short=10 HEAD); work=$(mktemp -d); trap 'rm -r "${work:?}"' EXIT
 ./build-programs.sh >&2
-cp "$data/bin/capillary-server" container/serve.sh "$work/"; cp container/server.Dockerfile "$work/Dockerfile"
+cp "$data/bin/capillary-server" container/serve.sh "$work/"
+cp container/server.Dockerfile "$work/Dockerfile"
+mkdir -p "$work/licenses/blood"
+cp LICENSE "$work/licenses/"
+./run.sh tar -C /opt/blood -cf - LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt | tar -xf - -C "$work/licenses/blood"
 docker build -q -t "capillary:$commit" "$work" >&2
 echo "capillary:$commit"

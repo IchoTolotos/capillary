@@ -1,7 +1,13 @@
-# Compared with Photon
+# Capillary benchmarks
 
-December 2026. Photon 1.3.0 and Capillary with map data of the same day, 19 December. The samples are random. Improvements were made with separate
-samples; of the ones counted here only totals were ever looked at. Numbers are right first answers.
+These measurements come from several builds in December 2026. The [build comparison](#builds)
+covers index sizes through 0.12.0. Earlier runs used different indexes, country filters and
+address sources. Read each table with its own workload and version.
+
+For the Photon comparisons, both servers used map data dated 19 December and Photon ran
+version 1.3.0. Unless specified, the tables count correct first results. Tests drawn from
+the same registers as the index measure lookup quality and do not establish independent coverage.
+See the [development guide](development.md#tests-and-benchmarks) for benchmark commands.
 
 ## Europe
 
@@ -33,8 +39,7 @@ within 150 m.
 **geocoder-tester**, the community's test set, mostly France: 7,298 to 7,095 of 13,539. Its cases were also used to improve the search, so this
 is no independent number. Photon is ahead for Italian user input (32 to 27 of 68).
 
-These are the numbers of 26 December. Later versions were compared with that one on the same samples and are as good or better, apart from
-single addresses.
+The Europe tables report the 26 December map-only run.
 
 ## The rest of the world
 
@@ -55,7 +60,7 @@ Weak: streets that are only numbers (Costa Rica, Japan), Arabic without its smal
 ## With the addresses of official registers
 
 The index of Europe with and without them (`fetch-addresses.sh`, Overture 2026-12-16.0 and Bavaria from basemap.de). Sizes and memory in the two tables of this
-section are from 27 December, before indexes were packed; see [Builds](#builds) for today's.
+section are from 27 December, before indexes were packed; see [Builds](#builds) for the later formats.
 
 | | Only the map | With registers |
 |---|---|---|
@@ -99,8 +104,11 @@ grid of the test (geohash; about 2,500, 20 and 0.6 km wide), with twice the stan
 
 ## The test addresses of OpenGeocode
 
-It publishes 4,000 addresses each from official registers, half of them written in full, half abbreviated and without postcode, and its own results for 19 of them.
-One half was used to find missing abbreviations; these are the results for the other half, 2,000 each. Percent of first answers in the right cell of 0.6 km:
+[OpenGeocode](https://github.com/open-geocode-rs/open-geocode) publishes 4,000 register addresses per country.
+Half use full spellings and half use abbreviations without postcodes. Capillary used 2,000 addresses
+per country for tuning and the other 2,000 for scoring. OpenGeocode reports results for all 4,000.
+The samples differ, so small gaps are inconclusive. The metric is the percentage of first results
+in the reference geohash cell (about 0.6 km wide).
 
 | | Capillary | OpenGeocode, all 4,000 |
 |---|---|---|
@@ -124,7 +132,7 @@ One half was used to find missing abbreviations; these are the results for the o
 | Brazil | 82.7 | 73.1 |
 | South Korea | 43.6 | 94.1 |
 
-Capillary has no register of South Korea: the official points need an application and may not leave the country. In Canada the test takes the points of the cities,
+This build includes no South Korean address register. In Canada the test takes the points of the cities,
 and Capillary those of the map where it has the house; 98 of 100 answers are within 600 m of the test's point.
 
 What helped most is that the town as the register writes it also finds a house. Before that, it was 90.6 in the USA and 97.6 in New Zealand. On the unseen
@@ -133,24 +141,28 @@ of 6,667 with a typo.
 
 ## Confidence
 
-The formula comes from 9,800 addresses, of websites and of registers. This is what it said about 4,999 others from websites, and how many answers were right,
-that is within a kilometre:
+Capillary 0.12.0 estimates the probability that a result is within 1 km of the reference point.
+The model was fitted on 9,800 website and register addresses. On 29 December we queried the world
+index with 4,999 separate MESSY STREETS silver addresses using `/geocode?limit=1`. Of those, 4,985
+returned a result and 14 returned none. The server marked 35 searches incomplete. We included their
+first result when present. The table groups results by reported confidence and measures great-circle
+distance to the reference point.
 
-| Said, on average | Answers | Right |
-|---|---|---|
-| 0.99 | 2,831 | 99 % |
-| 0.94 | 750 | 92 % |
-| 0.86 | 683 | 85 % |
-| 0.76 | 247 | 77 % |
-| 0.66 | 190 | 75 % |
-| 0.56 | 63 | 62 % |
-| 0.44 | 45 | 44 % |
-| 0.35 | 75 | 39 % |
-| under 0.3 | 96 | 26 % |
+| Score range | Mean score | Results | Within 1 km |
+| --- | ---: | ---: | ---: |
+| 0.99 | 0.990 | 2,960 | 98.9% |
+| 0.90–0.98 | 0.942 | 690 | 91.9% |
+| 0.80–0.89 | 0.859 | 662 | 87.0% |
+| 0.70–0.79 | 0.747 | 227 | 76.2% |
+| 0.60–0.69 | 0.654 | 174 | 71.8% |
+| 0.50–0.59 | 0.559 | 61 | 68.9% |
+| 0.40–0.49 | 0.438 | 48 | 45.8% |
+| 0.30–0.39 | 0.352 | 76 | 39.5% |
+| Below 0.30 | 0.124 | 87 | 31.0% |
 
 ## Speed and size
 
-1,000 different requests from all of Europe, only one of the two servers running, on a server with 12 threads that also did other work.
+1,000 requests sampled across Europe, only one of the two servers running, on a server with 12 threads that also did other work.
 Milliseconds, p50 / p95. Photon had a heap of 14 GB; with 8 GB it refused requests.
 
 | | Capillary | Photon |
@@ -221,5 +233,7 @@ The index is the same byte by byte with two processor cores and with all.
 
 ## Checks
 
-110 tests, also under the memory checker and the race checker; crashes, hangs and damaged files (17 cases); the fast search against one that looks at
-everything, thousands of random searches without a difference; 80,000 random and damaged requests, none breaking a connection; 1.7 million requests in 5 minutes with a limit of 2 GB, none wrong.
+On 29 December the 0.12.0 release build passed 113 tests. On a fresh Luxembourg index,
+all 3,000 randomly generated searches completed and their scores matched exhaustive search.
+This comparison covers Luxembourg only. Earlier runs also exercised process restarts, invalid inputs
+and damaged files.

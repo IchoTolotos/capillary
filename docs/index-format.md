@@ -1,6 +1,6 @@
 # Index file
 
-One read-only file per index. The builder writes it, the server maps it into memory and never changes it.
+Capillary 0.12.0 uses index format 12. Each index is one read-only file. The builder writes it, the server maps it into memory and never changes it.
 All numbers are little-endian. `src/index.blood` is the source of truth; raise `VERSION` there with every
 change, or an old file opens and breaks in the middle of a search.
 
@@ -25,7 +25,7 @@ Every country begins with a new group of 64 entries, so the last group of the co
 word says how many entries it has (`Db.has`). The numbers in between belong to no entry, and no list names them. Texts
 have no numbers at all: two are the same if their hash is (`text_key`). Streets have numbers that are only good for telling two of one country apart.
 
-Two marks that need a word:
+Additional terms used in the layout
 
 - **Region** (kind 9): islands and regions such as the Allgäu. The dump calls them "other", and so do our answers.
 - **Village** (a mark in the standing): houses numbered in their village, like "Berg 47",
