@@ -10,13 +10,31 @@ Version 0.13.0 adds a [house-number lookup](docs/index-format.md#house-numbers-i
 broad address searches and returns freed search buffers to Linux immediately (`MALLOC_MMAP_THRESHOLD_=131072`).
 **Rebuild older indexes** with the matching importer before upgrading the server.
 
-In the [audited December 2026 worldwide benchmark](bench/world-20261230/REPORT.md) (4 dedicated vCPUs, full OSM planet, no swap, vs Photon 1.3.0, OpenGeocode 1.1.1, and GeoRS):
+## Benchmarks (Full Worldwide OSM Planet)
 
-- **Throughput:** `200 req/s` sustainable (`p99 < 1 s`, verified over 3 min at `3.8 ms` p50) and `331 req/s` peak saturation — `4×`–`8×` faster sustainable throughput than Photon (`50/s`) and OpenGeocode (`25/s`).
-- **Low-RAM operation:** `1.5 MiB` idle / `17.8 MiB` median process RAM (Anon RSS); serves the full planet in **`512 MiB`** RAM at `10 req/s` sustainable (`59 req/s` peak8) and **`4 GiB`** RAM at `50 req/s` (`167 req/s` peak8).
-- **Disk footprint:** `15.7 GB` map-only OSM planet (`19.1 GB` with 512M register house numbers) — ~`6×` smaller than Photon (`98.6 GB`) and GeoRS (`87.5 GB`).
+**[Full Report (Tables 1–4)](bench/world-20261230/REPORT.md)** · **[Methodology](bench/world-20261230/METHODOLOGY.md)** · **[Raw Verified Data (85 trials, SHA-256)](bench/world-20261230/README.md)** · **[Earlier Results](docs/results.md)**
 
-See the [full report](bench/world-20261230/REPORT.md), [methodology](bench/world-20261230/METHODOLOGY.md), [raw verified data](bench/world-20261230/README.md), and [historical results](docs/results.md).
+Measured on a dedicated Hetzner Cloud CCX33 (4 dedicated AMD EPYC Milan vCPUs per engine, 4 for the Go load generator, local NVMe SSD, **zero swap**, verified cold starts via `mincore == 0`). All engines serve the full worldwide OpenStreetMap planet against the exact same frozen 90+-country corpora.
+
+| Metric (4 dedicated vCPUs, full OSM planet) | Capillary 0.13.0 (OSM) | Photon 1.3.0 | OpenGeocode 1.1.1 | GeoRS (`d47fdc1`) |
+|---|---:|---:|---:|---:|
+| **Sustainable open-loop throughput** *(≥99% ok, p99 < 1 s)* | **200 req/s** | 50 req/s | 25 req/s | < 1 req/s *(5/s <2 s)*¹ |
+| **Closed-loop peak saturation** *(16 concurrent)* | **330.9 req/s** | 60.4 req/s | 49.0 req/s | 24.1 req/s |
+| **Forward latency p50** *(@25 req/s)* | **3.1 ms** | 16.6 ms | 31.9 ms | — *(15.9 ms @1/s)* |
+| **Reverse latency p50 / p99** *(6,000 world pts)* | **1.5 / 4.5 ms** | 7.9 / 51.1 ms | 1.6 / 5.7 ms | 3.2 / 28.8 ms |
+| **Cold start to ready** | **0.79 s** | 6.39 s | 22.57 s | 2.56 s |
+| **Process RAM (Anon RSS: idle / median)** | **1.5 / 17.8 MiB** | 419 / 990 MiB | 311 / 470 MiB | 622 / 667 MiB |
+| **Min RAM cap sustaining ≥5 req/s** *(zero swap)* | **512 MiB** | 1 GiB | 4 GiB | — |
+| **Peak throughput in 512 MiB / 4 GiB RAM** *(peak8, zero swap)* | **59 / 167 req/s** | 4 / 16 req/s | 4 / 45 req/s | — / 19 req/s |
+| **World serving index size on disk** | 15.7 GB | 98.6 GB | **15.5 GB** *(pack.ogp)* | 87.5 GB |
+| **Full address house #1** *(normalized, ≤100 m)* | 97.13% | **97.36%** | 94.13% | 97.09% |
+| **Autocomplete prefix house Top-5** | **66.67%** | 56.49% | 56.43% | 48.59% |
+| **Typo tolerance Top-5** *(1 deleted char)* | **76.43%** | 53.13% | 63.44% | 66.60% |
+| **Town / city #1** *(≤5 km)* | **77.58%** | 70.50% | 73.35% | 65.99% |
+
+- **Low-RAM highlight:** Serving the full planet in **`512 MiB` RAM** (zero swap), Capillary reaches **`59 req/s`** (`peak8`) — faster than both Photon (**`40 req/s`**) and OpenGeocode (**`46 req/s`**) in **`16 GiB` RAM** (32× more RAM).
+- **With open national address registers:** Capillary (+ registers, `512M` house numbers, `19.1 GB` index) sustains `100 req/s` (`320.7 req/s` peak16) and is reported in its own column in the [full report](bench/world-20261230/REPORT.md).
+- ¹ *GeoRS is fast at the median (`15.9 ms` on `0.14` CPU cores at `1/s`), but `3.3%–4.4%` of unscoped global town/typo/prefix queries fan out across its 218 partitions with `1.0–9.4 s` service times even at idle, preventing `p99 < 1 s`. See [Fairness & Audit Notes](bench/world-20261230/REPORT.md#fairness--audit-notes).*
 
 ## Quick start
 
