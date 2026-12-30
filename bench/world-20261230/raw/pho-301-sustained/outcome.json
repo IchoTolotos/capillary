@@ -1,0 +1,19 @@
+{
+  "tag": "pho-301-sustained",
+  "engine": "pho",
+  "seed": "301",
+  "mode": "sustained",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 6.355140764004318,
+  "idle_anon_bytes": 430362624,
+  "idle_file_bytes": 236044288,
+  "idle_current_bytes": 675295232,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 31947354112
+}

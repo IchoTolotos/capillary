@@ -1,0 +1,19 @@
+{
+  "tag": "geo-301-houses",
+  "engine": "geo",
+  "seed": "301",
+  "mode": "houses",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 2.5508313220052514,
+  "idle_anon_bytes": 652369920,
+  "idle_file_bytes": 135098368,
+  "idle_current_bytes": 799604736,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 1247604736
+}

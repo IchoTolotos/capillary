@@ -1,0 +1,19 @@
+{
+  "tag": "og-312-memcap-16g",
+  "engine": "og",
+  "seed": "312",
+  "mode": "memcap",
+  "memcap": "16g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 32.65487890999066,
+  "idle_anon_bytes": 311169024,
+  "idle_file_bytes": 1376600064,
+  "idle_current_bytes": 1723777024,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 5795606528
+}

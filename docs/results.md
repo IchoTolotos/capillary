@@ -1,5 +1,31 @@
 # Capillary benchmarks
 
+## Audited worldwide benchmark (30 December 2026 · Capillary 0.13.0)
+
+Full worldwide OpenStreetMap planet comparison on a dedicated Hetzner Cloud CCX33 (4 dedicated AMD EPYC Milan vCPUs pinned to each engine, 4 to the Go load generator, local NVMe SSD, zero swap, `mincore == 0` verified before every start) comparing **Capillary 0.13.0 (OSM & + registers)**, **Photon 1.3.0**, **OpenGeocode 1.1.1**, and **GeoRS (`d47fdc1`)**:
+
+- **Full results (Tables 1–4 & Fairness Notes):** [`bench/world-20261230/REPORT.md`](../bench/world-20261230/REPORT.md)
+- **Methodology & experimental design:** [`bench/world-20261230/METHODOLOGY.md`](../bench/world-20261230/METHODOLOGY.md)
+- **Interactive chart, CSV, JSON & 85 SHA-256-verified raw trials:** [`bench/world-20261230/README.md`](../bench/world-20261230/README.md)
+
+| Metric (4 dedicated vCPUs, full planet) | Capillary (OSM) | Capillary (+ reg) | Photon 1.3.0 | OpenGeocode 1.1.1 | GeoRS |
+|---|---:|---:|---:|---:|---:|
+| **Max sustainable open-loop (≥99% ok, p99 < 1 s)** | **200 req/s** | **100 req/s** | **50 req/s** | **25 req/s** | **< 1 req/s** *(5/s <2 s)* |
+| **Closed-loop peak saturation (16c)** | **330.9 req/s** | **320.7 req/s** | **60.4 req/s** | **49.0 req/s** | **24.1 req/s** |
+| **Forward latency p50 / p99 (@25 req/s)** | 3.1 / 321.0 ms | 3.7 / 383.3 ms | 16.6 / 174.4 ms | 31.9 / 576.3 ms | — |
+| **Reverse latency p50 / p99 (6,000 pts)** | 1.5 / 4.5 ms | 1.4 / 4.7 ms | 7.9 / 51.1 ms | 1.6 / 5.7 ms | 3.2 / 28.8 ms |
+| **Process RAM (Anon RSS: idle / med)** | 1.5 / 17.8 MiB | 2.1 / 18.8 MiB | 419 / 990 MiB | 311 / 470 MiB | 622 / 667 MiB |
+| **Min RAM sustaining ≥5 req/s (p99 < 1 s)** | **512 MiB** | **1 GiB** | **1 GiB** | **4 GiB** | — |
+| **Isolated `peak8` in 1 GiB / 4 GiB RAM** | **93 / 167 req/s** | **73 / 154 req/s** | **8 / 16 req/s** | **16 / 45 req/s** | **3 / 19 req/s** |
+| **World serving index size on disk** | 15.7 GB | 19.1 GB | 98.6 GB | 15.5 GB | 87.5 GB |
+| **Autocomplete prefix house Top-5** | **66.67%** | 62.27% | 56.49% | 56.43% | 48.59% |
+| **Typo tolerance Top-5 (1 deleted char)** | **76.43%** | **76.43%** | 53.13% | 63.44% | 66.60% |
+| **Town / city #1 (≤5 km)** | **77.58%** | **77.58%** | 70.50% | 73.35% | 65.99% |
+
+---
+
+## Earlier December 2026 measurements
+
 These measurements come from several builds in December 2026. The [build comparison](#builds)
 covers index sizes through 0.12.0. Earlier runs used different indexes, country filters and
 address sources. Read each table with its own workload and version.

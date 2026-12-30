@@ -1,0 +1,19 @@
+{
+  "tag": "pho-301-memcap-4g",
+  "engine": "pho",
+  "seed": "301",
+  "mode": "memcap",
+  "memcap": "4g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 6.134522691994789,
+  "idle_anon_bytes": 436994048,
+  "idle_file_bytes": 235921408,
+  "idle_current_bytes": 681877504,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 4294975488
+}

@@ -1,0 +1,19 @@
+{
+  "tag": "og-311-peak8-16g",
+  "engine": "og",
+  "seed": "311",
+  "mode": "peak8",
+  "memcap": "16g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 32.08754387400404,
+  "idle_anon_bytes": 299180032,
+  "idle_file_bytes": 1376600064,
+  "idle_current_bytes": 1710100480,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 4851290112
+}

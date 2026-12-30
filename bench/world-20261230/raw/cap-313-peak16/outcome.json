@@ -1,0 +1,19 @@
+{
+  "tag": "cap-313-peak16",
+  "engine": "cap",
+  "seed": "313",
+  "mode": "peak16",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.7543146079988219,
+  "idle_anon_bytes": 1576960,
+  "idle_file_bytes": 645591040,
+  "idle_current_bytes": 651128832,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 10955612160
+}

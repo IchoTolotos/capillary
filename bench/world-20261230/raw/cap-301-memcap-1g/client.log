@@ -1,0 +1,6 @@
+epoch_ns 1798643926019290532
+warmup first_ns 225429 elapsed_ns 13263157321 requests 200 errors 0 drops 0 incomplete 2 drained 0 p99_ns 2131880013 lag99_ns 0 pass false
+step5 first_ns 13273420650 elapsed_ns 29808395712 requests 150 errors 0 drops 0 incomplete 0 drained 0 p99_ns 485293589 lag99_ns 1105511 pass true
+step10 first_ns 43091875472 elapsed_ns 29943217851 requests 300 errors 0 drops 0 incomplete 0 drained 0 p99_ns 1150531289 lag99_ns 3088039 pass true
+step25 first_ns 73045173362 elapsed_ns 30444171461 requests 750 errors 2 drops 0 incomplete 0 drained 4 p99_ns 1852851876 lag99_ns 2793213 pass false
+peak8 first_ns 105490002877 elapsed_ns 31566559581 requests 1719 errors 0 drops 0 incomplete 5 drained 0 p99_ns 2006259471 lag99_ns 0 pass true

@@ -1,0 +1,19 @@
+{
+  "tag": "geo-301-memcap-1g",
+  "engine": "geo",
+  "seed": "301",
+  "mode": "memcap",
+  "memcap": "1g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 2.516096463004942,
+  "idle_anon_bytes": 652345344,
+  "idle_file_bytes": 135098368,
+  "idle_current_bytes": 799789056,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 1073750016
+}

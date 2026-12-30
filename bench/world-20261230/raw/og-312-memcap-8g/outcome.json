@@ -1,0 +1,19 @@
+{
+  "tag": "og-312-memcap-8g",
+  "engine": "og",
+  "seed": "312",
+  "mode": "memcap",
+  "memcap": "8g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 31.499684929003706,
+  "idle_anon_bytes": 310079488,
+  "idle_file_bytes": 1376600064,
+  "idle_current_bytes": 1720991744,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 5643145216
+}

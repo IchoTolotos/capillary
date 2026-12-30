@@ -1,0 +1,19 @@
+{
+  "tag": "og-301-sustained",
+  "engine": "og",
+  "seed": "301",
+  "mode": "sustained",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 23.398822864997783,
+  "idle_anon_bytes": 326262784,
+  "idle_file_bytes": 15505715200,
+  "idle_current_bytes": 15902150656,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 16309927936
+}

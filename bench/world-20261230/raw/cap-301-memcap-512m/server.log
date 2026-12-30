@@ -1,0 +1,2 @@
+server b: /index/world.geo on port 2322, 2 loops
+server a: /index/world.geo on port 2322, 2 loops

@@ -1,0 +1,19 @@
+{
+  "tag": "plus-312-peak16",
+  "engine": "plus",
+  "seed": "312",
+  "mode": "peak16",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.7972936839942122,
+  "idle_anon_bytes": 2162688,
+  "idle_file_bytes": 748630016,
+  "idle_current_bytes": 758935552,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 11459342336
+}

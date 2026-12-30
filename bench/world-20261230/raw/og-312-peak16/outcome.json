@@ -1,0 +1,19 @@
+{
+  "tag": "og-312-peak16",
+  "engine": "og",
+  "seed": "312",
+  "mode": "peak16",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 21.967087843004265,
+  "idle_anon_bytes": 326238208,
+  "idle_file_bytes": 15505715200,
+  "idle_current_bytes": 15902298112,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 16528138240
+}

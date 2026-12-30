@@ -1,0 +1,19 @@
+{
+  "tag": "og-313-peak16",
+  "engine": "og",
+  "seed": "313",
+  "mode": "peak16",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 21.985444592006388,
+  "idle_anon_bytes": 324153344,
+  "idle_file_bytes": 15505715200,
+  "idle_current_bytes": 15900286976,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 16509919232
+}

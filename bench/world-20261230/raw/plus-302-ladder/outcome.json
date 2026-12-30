@@ -1,0 +1,19 @@
+{
+  "tag": "plus-302-ladder",
+  "engine": "plus",
+  "seed": "302",
+  "mode": "ladder",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.8397767650021706,
+  "idle_anon_bytes": 2166784,
+  "idle_file_bytes": 748630016,
+  "idle_current_bytes": 758767616,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 14911410176
+}

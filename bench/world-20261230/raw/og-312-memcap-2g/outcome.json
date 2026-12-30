@@ -1,0 +1,19 @@
+{
+  "tag": "og-312-memcap-2g",
+  "engine": "og",
+  "seed": "312",
+  "mode": "memcap",
+  "memcap": "2g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 2.1451314479927532,
+  "idle_anon_bytes": 310996992,
+  "idle_file_bytes": 235671552,
+  "idle_current_bytes": 577871872,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 2147487744
+}

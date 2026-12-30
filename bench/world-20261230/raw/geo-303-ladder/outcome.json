@@ -1,0 +1,19 @@
+{
+  "tag": "geo-303-ladder",
+  "engine": "geo",
+  "seed": "303",
+  "mode": "ladder",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 2.5598589239962166,
+  "idle_anon_bytes": 652337152,
+  "idle_file_bytes": 135098368,
+  "idle_current_bytes": 799563776,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 5510189056
+}

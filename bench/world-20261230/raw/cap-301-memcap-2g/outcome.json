@@ -1,0 +1,19 @@
+{
+  "tag": "cap-301-memcap-2g",
+  "engine": "cap",
+  "seed": "301",
+  "mode": "memcap",
+  "memcap": "2g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.75805610298994,
+  "idle_anon_bytes": 1581056,
+  "idle_file_bytes": 645591040,
+  "idle_current_bytes": 650903552,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 2147487744
+}

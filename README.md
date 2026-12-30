@@ -6,10 +6,17 @@ nearby addresses from a point. It reads OpenStreetMap data from [Photon](https:/
 dumps and can add house numbers from public address registers.
 
 The server reads **one memory-mapped index file**. It needs no separate database or search service.
-A December 2026 world build with 512 million house numbers produced an **18.5 GB** file.
-Linux caches the pages it reads, so resident memory varies with traffic and the available RAM.
-In a [short Linux load test](docs/results.md#world-index-on-linux), the two server processes together
-peaked at 2.37 GiB of proportional set size (PSS) under load. Most of it came from the mapped index.
+Version 0.13.0 adds a [house-number lookup](docs/index-format.md#house-numbers-in-broad-searches) for
+broad address searches and returns freed search buffers to Linux immediately (`MALLOC_MMAP_THRESHOLD_=131072`).
+**Rebuild older indexes** with the matching importer before upgrading the server.
+
+In the [audited December 2026 worldwide benchmark](bench/world-20261230/REPORT.md) (4 dedicated vCPUs, full OSM planet, no swap, vs Photon 1.3.0, OpenGeocode 1.1.1, and GeoRS):
+
+- **Throughput:** `200 req/s` sustainable (`p99 < 1 s`, verified over 3 min at `3.8 ms` p50) and `331 req/s` peak saturation — `4×`–`8×` faster sustainable throughput than Photon (`50/s`) and OpenGeocode (`25/s`).
+- **Low-RAM operation:** `1.5 MiB` idle / `17.8 MiB` median process RAM (Anon RSS); serves the full planet in **`512 MiB`** RAM at `10 req/s` sustainable (`59 req/s` peak8) and **`4 GiB`** RAM at `50 req/s` (`167 req/s` peak8).
+- **Disk footprint:** `15.7 GB` map-only OSM planet (`19.1 GB` with 512M register house numbers) — ~`6×` smaller than Photon (`98.6 GB`) and GeoRS (`87.5 GB`).
+
+See the [full report](bench/world-20261230/REPORT.md), [methodology](bench/world-20261230/METHODOLOGY.md), [raw verified data](bench/world-20261230/README.md), and [historical results](docs/results.md).
 
 ## Quick start
 

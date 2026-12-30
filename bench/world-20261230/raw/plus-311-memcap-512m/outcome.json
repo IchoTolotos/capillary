@@ -1,0 +1,19 @@
+{
+  "tag": "plus-311-memcap-512m",
+  "engine": "plus",
+  "seed": "311",
+  "mode": "memcap",
+  "memcap": "512m",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 1.0391654529958032,
+  "idle_anon_bytes": 2166784,
+  "idle_file_bytes": 526286848,
+  "idle_current_bytes": 536395776,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 536875008
+}

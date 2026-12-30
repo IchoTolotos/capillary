@@ -1,0 +1,2 @@
+epoch_ns 1798639038675055251
+quality first_ns 25558894 elapsed_ns 42371789648 requests 12000 errors 0 drops 0 incomplete 1 drained 0 p99_ns 240769214 lag99_ns 0 pass false

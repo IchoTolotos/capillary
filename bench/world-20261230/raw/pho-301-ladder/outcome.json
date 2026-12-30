@@ -1,0 +1,19 @@
+{
+  "tag": "pho-301-ladder",
+  "engine": "pho",
+  "seed": "301",
+  "mode": "ladder",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 6.596924943005433,
+  "idle_anon_bytes": 433561600,
+  "idle_file_bytes": 236036096,
+  "idle_current_bytes": 678318080,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 31846166528
+}

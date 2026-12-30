@@ -1,0 +1,19 @@
+{
+  "tag": "pho-311-peak16",
+  "engine": "pho",
+  "seed": "311",
+  "mode": "peak16",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 6.404483432997949,
+  "idle_anon_bytes": 441696256,
+  "idle_file_bytes": 236023808,
+  "idle_current_bytes": 686608384,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 30717464576
+}

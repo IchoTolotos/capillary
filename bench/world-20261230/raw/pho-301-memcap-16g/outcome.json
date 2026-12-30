@@ -1,0 +1,19 @@
+{
+  "tag": "pho-301-memcap-16g",
+  "engine": "pho",
+  "seed": "301",
+  "mode": "memcap",
+  "memcap": "16g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 6.381324664995191,
+  "idle_anon_bytes": 442597376,
+  "idle_file_bytes": 236175360,
+  "idle_current_bytes": 687886336,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 17179877376
+}

@@ -1,0 +1,19 @@
+{
+  "tag": "pho-311-peak8-16g",
+  "engine": "pho",
+  "seed": "311",
+  "mode": "peak8",
+  "memcap": "16g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 6.555399147997377,
+  "idle_anon_bytes": 483708928,
+  "idle_file_bytes": 236040192,
+  "idle_current_bytes": 728834048,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 17179873280
+}

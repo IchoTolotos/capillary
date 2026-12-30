@@ -1,0 +1,19 @@
+{
+  "tag": "plus-311-houses",
+  "engine": "plus",
+  "seed": "311",
+  "mode": "houses",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.7575074509950355,
+  "idle_anon_bytes": 2166784,
+  "idle_file_bytes": 748630016,
+  "idle_current_bytes": 758657024,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 1310015488
+}

@@ -1,0 +1,19 @@
+{
+  "tag": "og-301-ladder",
+  "engine": "og",
+  "seed": "301",
+  "mode": "ladder",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 25.086430898998515,
+  "idle_anon_bytes": 326270976,
+  "idle_file_bytes": 15505715200,
+  "idle_current_bytes": 15904391168,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 16458002432
+}

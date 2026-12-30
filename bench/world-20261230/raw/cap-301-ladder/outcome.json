@@ -1,0 +1,19 @@
+{
+  "tag": "cap-301-ladder",
+  "engine": "cap",
+  "seed": "301",
+  "mode": "ladder",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.7910473770025419,
+  "idle_anon_bytes": 1581056,
+  "idle_file_bytes": 645591040,
+  "idle_current_bytes": 651096064,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 13145145344
+}

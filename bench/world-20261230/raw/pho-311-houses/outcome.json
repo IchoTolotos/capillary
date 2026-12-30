@@ -1,0 +1,19 @@
+{
+  "tag": "pho-311-houses",
+  "engine": "pho",
+  "seed": "311",
+  "mode": "houses",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 6.356582470005378,
+  "idle_anon_bytes": 450727936,
+  "idle_file_bytes": 236040192,
+  "idle_current_bytes": 695713792,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 6384562176
+}

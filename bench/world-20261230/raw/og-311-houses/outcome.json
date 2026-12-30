@@ -1,0 +1,19 @@
+{
+  "tag": "og-311-houses",
+  "engine": "og",
+  "seed": "311",
+  "mode": "houses",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 21.314881801998126,
+  "idle_anon_bytes": 324177920,
+  "idle_file_bytes": 15505715200,
+  "idle_current_bytes": 15902306304,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 15938064384
+}

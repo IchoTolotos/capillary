@@ -1,0 +1,19 @@
+{
+  "tag": "cap-311-peak8-4g",
+  "engine": "cap",
+  "seed": "311",
+  "mode": "peak8",
+  "memcap": "4g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.8435407939978177,
+  "idle_anon_bytes": 1585152,
+  "idle_file_bytes": 645591040,
+  "idle_current_bytes": 651161600,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 4294971392
+}

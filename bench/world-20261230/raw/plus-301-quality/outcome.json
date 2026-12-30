@@ -1,0 +1,19 @@
+{
+  "tag": "plus-301-quality",
+  "engine": "plus",
+  "seed": "301",
+  "mode": "quality",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.8004618840059265,
+  "idle_anon_bytes": 2162688,
+  "idle_file_bytes": 748666880,
+  "idle_current_bytes": 758779904,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 12899549184
+}

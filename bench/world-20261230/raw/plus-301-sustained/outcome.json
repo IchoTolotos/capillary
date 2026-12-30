@@ -1,0 +1,19 @@
+{
+  "tag": "plus-301-sustained",
+  "engine": "plus",
+  "seed": "301",
+  "mode": "sustained",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.7957819630100857,
+  "idle_anon_bytes": 2162688,
+  "idle_file_bytes": 748630016,
+  "idle_current_bytes": 758743040,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 14050811904
+}

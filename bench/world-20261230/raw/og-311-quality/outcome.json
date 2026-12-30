@@ -1,0 +1,19 @@
+{
+  "tag": "og-311-quality",
+  "engine": "og",
+  "seed": "311",
+  "mode": "quality",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 22.800643503011088,
+  "idle_anon_bytes": 326275072,
+  "idle_file_bytes": 15505715200,
+  "idle_current_bytes": 15904579584,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 16219226112
+}
