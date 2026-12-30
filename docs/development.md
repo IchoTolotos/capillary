@@ -9,7 +9,7 @@ binaries and indexes. For the benchmarks, install Node.js and Python 3. The regi
 The [Blood modules](../src) cover four main tasks.
 
 - **Import** — `dump` reads Photon data. `registers` and `streets` join house numbers to streets.
-- **Storage** — `build` and `link` write the [index](index-format.md). `index` and `paging` read it.
+- **Storage** — `build`, `house_numbers` and `link` write the [index](index-format.md). `index` and `paging` read it.
 - **Search** — `text`, `tidy` and `shorts` normalise input. `search` and `rank` select and order results.
   `reverse` finds nearby features. `trust` estimates confidence.
 - **HTTP** — `server`, `params`, `batch` and `reply` handle requests and responses.

@@ -2,13 +2,12 @@
 
 Capillary is a self-hosted geocoder built with [Blood](https://github.com/anomalyco/blood).
 It turns addresses and place names into coordinates, suggests matches as you type, and finds
-nearby addresses from a point. It reads OpenStreetMap data from [Photon](https://github.com/komoot/photon)
-dumps and can add house numbers from public address registers.
+nearby addresses from a point.
 
-The server reads **one memory-mapped index file**. It needs no separate database or search service.
-Version 0.13.0 adds a [house-number lookup](docs/index-format.md#house-numbers-in-broad-searches) for
-broad address searches and returns freed search buffers to Linux immediately (`MALLOC_MMAP_THRESHOLD_=131072`).
-**Rebuild older indexes** with the matching importer before upgrading the server.
+The server reads **one memory-mapped index file** — zero runtime dependency on Photon, Java, OpenSearch,
+or any external database. At build time, the importer reads OpenStreetMap data from GraphHopper's
+[Photon JSONL dumps](https://download1.graphhopper.com/public/) and can merge house numbers from
+public address registers.
 
 ## Benchmarks (Full Worldwide OSM Planet)
 
@@ -85,14 +84,32 @@ The [API reference](docs/api.md) includes curl examples, filters, confidence sco
 
 ## Run your own service
 
-Use `./build-index.sh planet world` to build a global index. The December build used about
-11 GB of RAM during indexing. Allow additional disk space for temporary files and optional register downloads.
-See [map and address data](docs/data.md) for regional builds, coverage and attribution.
+Use `./build-index.sh planet world` to build a global index. Expect ~10–12 GB of RAM (~35 min) for
+a map-only planet build (`15.7 GB` final index) and up to ~18–22 GB of RAM when merging all 41
+optional address registers (`19.1 GB` final index; `build-index.sh` caps the builder container at
+22 GB). Allow extra temporary disk space during indexing. See [map and address data](docs/data.md)
+for regional builds, coverage and attribution.
 
-From a clean Git checkout, `./build-image.sh` builds a server image tagged with the commit ID.
-The [script](build-image.sh) includes a Docker example. Mount the index read-only and give UID 10001
-a private writable state directory. Crash recovery files can contain raw queries. Keep that directory
-out of public downloads and logs. See [operating the server](docs/api.md#operations).
+> [!NOTE]
+> Version 0.13.0 uses index format 13 (adding a [house-number lookup](docs/index-format.md#house-numbers-in-broad-searches)
+> for broad address searches). **Rebuild older indexes** with the matching importer before upgrading the server.
+
+From a clean Git checkout, `./build-image.sh` builds a minimal server image tagged with the commit ID
+(with `MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072` baked in so freed search
+buffers return immediately to Linux). Run it with the index mounted read-only and a private state
+directory writable by UID `10001` (`serve.sh` starts 2 processes × `<loops>` workers — e.g. `2` for
+4 vCPUs):
+
+```sh
+docker run -d --restart unless-stopped -p 127.0.0.1:2322:2322 \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  --memory 4g --memory-swap 4g \
+  -v "$PWD/index:/index:ro" -v "$PWD/state:/state" \
+  capillary:<commit> /index/world.geo 2
+```
+
+Crash recovery files in `/state` can contain raw queries; keep that directory out of public downloads
+and logs. See [operating the server](docs/api.md#operations).
 
 ## Development
 
