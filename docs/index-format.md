@@ -1,6 +1,6 @@
 # Index file
 
-Capillary 0.12.0 uses index format 12. Each index is one read-only file. The builder writes it, the server maps it into memory and never changes it.
+Capillary 0.13.0 uses index format 13. Rebuild older indexes with the matching importer before switching servers. Each index is one read-only file. The builder writes it, the server maps it into memory and never changes it.
 All numbers are little-endian. `src/index.blood` is the source of truth; raise `VERSION` there with every
 change, or an old file opens and breaks in the middle of a search.
 
@@ -98,6 +98,22 @@ The rest stays on the disk:
 | `STANDINGS` | packed groups of 64 | The standing of every entry, and where in the box of its group it lies, in at most 8 bits each way |
 | `OWN_STREETS` | 2 × u32 | House and street, where the address writes the street differently than the map ("Hauptstr." for "Hauptstraße" does not count) |
 | `CELLS`, `DOC_CELLS` | bundles of 32 cells | Numbers of houses, and of named places, by grid cell of 0.002 degrees |
+| `NUMBER_AT` | u64 | Byte offsets into `NUMBER_DOCS` for 16,384 lists, followed by the end offset |
+| `NUMBER_DOCS` | variable | Increasing entry IDs per number, stored as unsigned base-128 gaps from zero, low seven bits first |
+
+## House numbers in broad searches
+
+A short prefix such as `9024. So` can match millions of streets. Capillary combines the word matches
+for `9024` with the entries listed under that number. This covers numbers used in street names, addresses
+and districts. If the number is absent, a street can still rank as a missing-house result. The search lowers
+its maximum score before fetching the street record. It keeps the usual postcode rules.
+
+Values from 0 through 9,999 have individual lists. Larger values share the remaining 6,384 lists by
+remainder. Suffixes, multiple entrances and collisions may give the same entry ID. Each list stores it
+once. The final address check still reads the actual number. Street parts use the same numeric values
+as the house records, including both numbers of a Czech or Slovak address. Named places use the first
+run of digits after ignoring blanks and dots, matching the text comparison. The shortcut only runs when
+one value covers every interpretation of the number.
 
 ## How it is built
 
@@ -106,13 +122,14 @@ except for a few small lists (step 1), and the memory goes to the largest countr
 
 1. **Prepare.** While one thread reads a country, others take the next text apart. When the country is complete, a thread joins
    its houses to streets, sorts everything and finds out how much room it takes. What the last step needs goes to a small
-   **part** file: postings, standings, grid cells of named places. Several countries can be prepared at once (`prepare`).
+   **part** file: postings, standings, house-number lists and grid cells. Several countries can be prepared at once (`prepare`).
 2. **Book.** One country after another, in the order of the dump, gets its place in the file and the next free numbers of
    entries, houses, areas, terms and texts from the **ledger** (`Prepared.book`). This takes a moment. It makes the file the
    same every time, however many threads there are.
 3. **Finish.** The country writes entries, details and houses to that place, where they stay (`finish`).
 4. After the last country, `link.blood` puts all terms in alphabetical order and writes the sections: all that goes across
-   countries.
+   countries. For each house-number list the linker adjusts the first gap of every country to the global
+   entry order and copies its remaining gaps unchanged.
 
 A house joins only streets of its own country.
 

@@ -20,7 +20,7 @@ priv const MOST_REFUSED: u64 = RECORD / 8 - 1
 priv const HANGS_NS: u64 = 10_000_000_000
 /// So long a loop may take to end when the server stops.
 priv const STOPS_NS: u64 = 5_000_000_000
-priv const VERSION: str = "capillary 0.12.0"
+priv const VERSION: str = "capillary 0.13.0"
 
 /// Counters of one loop, eight bytes each. Only that loop writes them.
 priv const COUNTERS: u64 = 512

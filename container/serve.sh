@@ -2,6 +2,8 @@
 # Two server processes on one port, each restarted when it ends. For tests; on a real host the
 # service manager does this. Usage: serve.sh INDEX LOOPS [extra server arguments]
 index=$1; loops=$2; shift 2; server=${SERVER:-/data/bin/capillary-server}
+export MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_:-131072}
+export MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-131072}
 state=${STATE_DIR:-/tmp/capillary-state}; mkdir -p "$state"; rm -f "$state/stop"
 run() {
   while [[ ! -e $state/stop ]]; do

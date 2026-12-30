@@ -100,6 +100,7 @@ pub fn write_rest(mut w: Writer, mut parts: Vec<Part>, move ledger: Ledger, date
     }
     w.end(capillary.index.OWN_STREETS)?
     put_standings(mut w, parts, maps, docs)?
+    join_numbers(mut w, parts, maps)?
     let once = put_cells(mut w, sources(parts, P_HOUSE_CELLS) { p => p.house_cells }, parts, maps, capillary.index.CELL_GUIDE, capillary.index.CELLS)?
     let _ = put_cells(mut w, sources(parts, P_DOC_CELLS) { p => p.doc_cells }, parts, maps, capillary.index.DOC_CELL_GUIDE, capillary.index.DOC_CELLS)?
     say("sorted the grids (${seconds(clock)} s)")

@@ -8,7 +8,7 @@ priv fn packed(docs: Vec<u32>) -> Vec<u32> {
     for d in docs { blocks.add(d, Glance { standing: d.to_u64() * 0x101 & 0xff_ffff_ffff, kind: 1, west: x_of(d) - 3, south: 7, east: x_of(d) + 9, north: 30_000, x: x_of(d), y: 7 }, d.to_u64() % 60) }
     blocks.close()
     blocks.data.push_u64_le(0)
-    let spans: [capillary.index.Span; 23] = [capillary.index.Span { at: 0, len: 0 }; 23]
+    let spans: [capillary.index.Span; 25] = [capillary.index.Span { at: 0, len: 0 }; 25]
     spans[capillary.index.BLOCKS] = capillary.index.Span { at: 0, len: blocks.bytes.len() }
     spans[capillary.index.POSTINGS] = capillary.index.Span { at: blocks.bytes.len(), len: blocks.data.len() }
     let file = std.bytes.Bytes.new()
@@ -115,5 +115,27 @@ test "a dump that is cut off, not sorted by country or without its header is ref
             let report: Option<Report> = try build_from_text(std.bytes.of_str(bad), "bad.geo")
             assert report is .None && !std.sys.Fs.exists("bad.geo")? && !std.sys.Fs.exists("bad.geo.parts")?
         }
+    }
+}
+
+test "the reader rejects a stale format and inconsistent house-number offsets" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let _ = build_from_text(std.bytes.of_str(capillary.fixture.dump()), "test.geo")?
+        let d = std.sys.Fs.read("test.geo")?
+        let layout = capillary.index.read_layout(d)?
+        let offsets = layout.spans[capillary.index.NUMBER_AT].at
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(d)
+        bytes.put_u32_le(8, 12)
+        let stale: Option<capillary.index.Layout> = try capillary.index.read_layout(bytes)
+        assert stale is .None
+        bytes.put_u32_le(8, capillary.index.VERSION)
+        bytes.put_u64_le(offsets + 8, layout.spans[capillary.index.NUMBER_DOCS].len + 1)
+        let backwards: Option<capillary.index.Layout> = try capillary.index.read_layout(bytes)
+        assert backwards is .None
+        bytes.put_u64_le(offsets + 8, std.bytes.load_u64_le(d, offsets + 8))
+        bytes.put_u64_le(offsets + capillary.index.NUMBER_LISTS * 8, 0)
+        let short: Option<capillary.index.Layout> = try capillary.index.read_layout(bytes)
+        assert short is .None
     }
 }

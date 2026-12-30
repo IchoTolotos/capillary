@@ -1,0 +1,82 @@
+/// Inverted house-number lists for broad street searches.
+namespace capillary.build
+
+/// Keep the ends separate until the country has its final entry numbers.
+priv struct NumberList {
+    first: u32 = 0xffff_ffff,
+    last: u32 = 0xffff_ffff,
+    gaps: std.bytes.Bytes,
+}
+
+priv fn gap(mut out: std.bytes.Bytes, distance: u32) {
+    let n = distance
+    while n >= 128 {
+        out.push_byte((128 | (n & 127)).to_u8())
+        n = n >> 7
+    }
+    out.push_byte(n.to_u8())
+}
+
+priv fn NumberList.add(mut list: NumberList, id: u32) {
+    if list.last == id { return }
+    if list.first == 0xffff_ffff { list.first = id }
+    else { gap(mut list.gaps, id - list.last) }
+    list.last = id
+}
+
+/// One country at a time, in the same order and by the same values as make_houses.
+/// Multiple entrances, suffixes and repeated values only cost one entry per list.
+priv fn write_numbers(mut w: Writer, c: Country) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lists: Vec<NumberList> = [NumberList { gaps: std.bytes.Bytes.new() } for _i in 0..capillary.index.NUMBER_LISTS]
+    for id in 0..c.sorted.len() {
+        let d = c.drafts[c.sorted[id] & 0xffff_ffff]
+        if d.kind != capillary.dump.KIND_STREET && d.number != 0 {
+            let value = capillary.index.named_value(short_text(c.rows.strings, d.number))
+            lists[capillary.index.number_list(value)].add(id.to_u32())
+        }
+        for i in d.houses_at..d.houses_at + d.houses.to_u64() {
+            let value = listed_value(c.rows, c.house_order[i])
+            lists[capillary.index.number_list(value)].add(id.to_u32())
+        }
+    }
+    w.begin(P_NUMBERS)?
+    let at = (lists.len() + 1) * 8
+    for list in lists {
+        w.u64(at)?
+        if list.first != 0xffff_ffff { at += 8 + list.gaps.len() }
+    }
+    w.u64(at)?
+    for list in lists {
+        if list.first == 0xffff_ffff { continue }
+        w.u32(list.first)?
+        w.u32(list.last)?
+        w.bytes(list.gaps)?
+    }
+    w.end(P_NUMBERS)?
+}
+
+/// Only the first gap of each country changes when lists are concatenated.
+priv fn join_numbers(mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let offsets: Vec<u64> = []
+    w.begin(capillary.index.NUMBER_DOCS)?
+    for i in 0..capillary.index.NUMBER_LISTS {
+        offsets.push(w.at + w.pending.len() - w.open_at)
+        let previous: u32 = 0
+        for p in 0..parts.len() {
+            let d = maps[p].view_of()
+            let span = parts[p].spans[P_NUMBERS]
+            let a = span.at + long_of(d, span, i)
+            let b = span.at + long_of(d, span, i + 1)
+            if a == b { continue }
+            let base = parts[p].doc.to_u32()
+            gap(mut w.pending, base + std.bytes.load_u32_le(d, a) - previous)
+            previous = base + std.bytes.load_u32_le(d, a + 4)
+            w.bytes(d[a + 8..b])?
+        }
+    }
+    offsets.push(w.at + w.pending.len() - w.open_at)
+    w.end(capillary.index.NUMBER_DOCS)?
+    w.begin(capillary.index.NUMBER_AT)?
+    for x in offsets { w.u64(x)? }
+    w.end(capillary.index.NUMBER_AT)?
+}

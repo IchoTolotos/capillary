@@ -797,7 +797,7 @@ test "packed places read back about as they were" {
         pack_places(xs, ys, n, mut bits, mut out)
         bits.end(mut out)
         out.push_u64_le(0)
-        let spans: [Span; 23] = [Span { at: 0, len: 0 }; 23]
+        let spans: [Span; 25] = [Span { at: 0, len: 0 }; 25]
         // The group is at the beginning, and so says the zero behind it.
         spans[STANDINGS_AT] = Span { at: out.len() - 8, len: 8 }
         let db = Db { d: out.view_of(), l: Layout { spans, docs: n, terms: 0, houses: 0, term_bits: 0, beginnings: 0 } }

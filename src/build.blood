@@ -129,6 +129,7 @@ priv const P_GLANCES: u64 = 5
 /// Named places and houses by grid cell, in the form of the index but in several runs, see `CellRuns`.
 priv const P_DOC_CELLS: u64 = 6
 priv const P_HOUSE_CELLS: u64 = 7
+priv const P_NUMBERS: u64 = 8
 
 priv const GLANCE_SIZE: u64 = 20
 priv const SUM_WORDS: u64 = 5
@@ -1087,6 +1088,7 @@ priv fn write_sections(
         w.bytes(g.1)?
     }
     w.end(P_GLANCES)?
+    write_numbers(mut w, c)?
 
     write_cells(mut w, c, P_DOC_CELLS, mut doc_cells)?
     write_cells(mut w, c, P_HOUSE_CELLS, mut house_cells)?

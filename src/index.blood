@@ -6,7 +6,7 @@
 namespace capillary.index
 
 pub const MAGIC: u64 = 0x3158_4449_4f45_4753 // "SGEOIDX1"
-pub const VERSION: u32 = 12
+pub const VERSION: u32 = 13
 pub const HEADER: u64 = 4096
 /// Where the date of the map data is in the header.
 pub const DATE_AT: u64 = 1024
@@ -58,7 +58,37 @@ pub const OWN_STREETS: u64 = 20
 /// Houses and named places by grid cell.
 pub const CELLS: u64 = 21
 pub const DOC_CELLS: u64 = 22
-pub const SECTIONS: u64 = 23
+/// Street IDs by numeric house value, with byte offsets into the delta lists.
+pub const NUMBER_AT: u64 = 23
+pub const NUMBER_DOCS: u64 = 24
+pub const SECTIONS: u64 = 25
+
+/// Keep ordinary numbers separate. Larger values share lists, so a hit
+/// always needs checking.
+pub const NUMBER_LISTS: u64 = 16_384
+
+pub fn number_list(value: u32) -> u64 {
+    if value < 10_000 { value.to_u64() } else { 10_000 + (value.to_u64() - 10_000) % (NUMBER_LISTS - 10_000) }
+}
+
+/// Named places compare the number as text. Like same_number, ignore
+/// dots and blanks even between digits ("1.2" and "12").
+pub fn named_value(text: [u8]) -> u32 {
+    let n: u32 = 0
+    let digits = false
+    for b in text {
+        if b == '.' || b == ' ' { continue }
+        if b < '0' || b > '9' {
+            if digits { break }
+            continue
+        }
+        digits = true
+        if n > 1_000_000 { break }
+        n = n * 10 + (b - '0').to_u32()
+    }
+    n
+}
+
 /// Sections before this one are guides.
 pub const GUIDES: u64 = 15
 
@@ -135,7 +165,7 @@ pub struct Span { pub at: u64, pub len: u64 }
 
 @derive(Copy)
 pub struct Layout {
-    pub spans: [Span; 23],
+    pub spans: [Span; 25],
     pub docs: u64,
     pub terms: u64,
     pub houses: u64,
@@ -169,7 +199,7 @@ pub fn read_layout(d: [u8]) -> Layout fails { BadIndex } {
     // The end carries the mark again: a copy that stopped half way may still have the full length.
     if std.bytes.load_u64_le(d, d.len() - 8) != MAGIC { fail BadIndex.Header }
     if total != d.len() { fail BadIndex.Size { expected: total, found: d.len() } }
-    let spans: [Span; 23] = [Span { at: 0, len: 0 }; 23]
+    let spans: [Span; 25] = [Span { at: 0, len: 0 }; 25]
     for i in 0..SECTIONS {
         let at = std.bytes.load_u64_le(d, 64 + i * 16)
         let len = std.bytes.load_u64_le(d, 72 + i * 16)
@@ -189,6 +219,15 @@ pub fn read_layout(d: [u8]) -> Layout fails { BadIndex } {
         && spans[ENTRIES_AT].len == groups * 8 && spans[FIRST_HOUSE].len == (groups + 1) * 4 && spans[STANDINGS_AT].len == (groups + 1) * 4
         && spans[TYPOS_AT].len == (TYPO_BUCKETS + 1) * 4
     if !ok { fail BadIndex.Header }
+    let offsets = spans[NUMBER_AT]
+    if offsets.len != (NUMBER_LISTS + 1) * 8 { fail BadIndex.Header }
+    let previous: u64 = 0
+    for i in 0..NUMBER_LISTS + 1 {
+        let at = std.bytes.load_u64_le(d, offsets.at + i * 8)
+        if at < previous || (i == 0 && at != 0) { fail BadIndex.Header }
+        previous = at
+    }
+    if previous != spans[NUMBER_DOCS].len { fail BadIndex.Header }
     let blocks: u64 = 0
     for k in 0..countries {
         let row = d[spans[COUNTRIES].at + k * row_size..spans[COUNTRIES].at + (k + 1) * row_size]

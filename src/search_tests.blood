@@ -1053,3 +1053,135 @@ test "the word for street may be missing on the map" {
         for typed in ["Rukki+t%C3%A4nav+4,+Marburg", "Rukki+tn+4,+Marburg", "Rukki+ulice+4,+Marburg"] { assert ask_in(dump, typed, whole)? == "Rukki 4, Marburg" }
     }
 }
+
+test "discarding part of a street in one search does not hide places in the next" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let dump = capillary.fixture.dump()
+        let city = capillary.fixture.area("Hamburg", "", "", "20095").replace("\"street\":\"@\",", "")
+        dump.push(capillary.fixture.place(90, "amenity", "cafe", "house", "0.1", "\"name\":{\"name\":\"Café Hamburg\"},$city", "10.0", "53.55"))
+        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
+        let d = std.sys.Fs.read("test.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        search(db, b"Hamburg", Request {}, mut s)
+        assert s.hits.len() == 2
+        let second = s.hits[1].doc
+        search(db, b"Hamburg Nonesuch", Request {}, mut s)
+        search(db, b"Hamburg", Request {}, mut s)
+        assert s.hits.len() == 2
+        assert s.hits[1].doc == second
+    }
+}
+
+test "area membership keeps adjacent bits across 64-entry boundaries" {
+    let bits = Vec.filled(4, 0u64)
+    mark_range(0, 1, mut bits)
+    mark_range(63, 193, mut bits)
+    mark_range(194, 194, mut bits)
+    mark_range(255, 256, mut bits)
+    assert bits[0] == ((1u64 << 63) | 1)
+    assert bits[1] == std.u64.MAX && bits[2] == std.u64.MAX
+    assert bits[3] == ((1u64 << 63) | 1)
+}
+
+test "a prefix may match an entry through its name, its street or its town" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let dump = capillary.fixture.dump()
+        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
+        let d = std.sys.Fs.read("test.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        search(db, b"Cafe", Request {}, mut s)
+        let cafe = s.hits[0].doc.to_u64()
+        let bit = 1u64 << (cafe % 64).to_u32()
+        for query in ["Caf", "Königsber", "Marbur", "Hambur"] {
+            s.tokens.clear()
+            let text = std.bytes.of_str(query)
+            capillary.text.tokenize(text, mut s.tokens)
+            read_words(db, text, true, mut s)
+            mark_matches(db, Request {}, s.words[0], true, true, mut s)
+            assert (s.matches[cafe / 64] & bit != 0) == (query != "Hambur")
+            mark_matches(db, Request {}, s.words[0], true, false, mut s)
+            assert (s.matches[cafe / 64] & bit != 0) == (query == "Caf")
+        }
+    }
+}
+
+test "number lists cover country boundaries, suffixes, named places and second numbers" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let dump = capillary.fixture.dump()
+        // More than one byte between entries in different countries.
+        let area = capillary.fixture.area("Aachen", "", "", "52062").replace("\"street\":\"@\",", "")
+        for i in 0..180 {
+            dump.push(capillary.fixture.place(500 + i, "place", "village", "city", "0.4", "\"name\":{\"name\":\"Ort $i\"},$area", "6.1", "50.7"))
+        }
+        let czech = capillary.fixture.area("Praha", "", "Praha", "11000").replace("\"de\"", "\"cz\"").replace("@", "Dlouhá")
+        for pair in [(701u64, "727/39"), (702u64, "6"), (703u64, "6a"), (704u64, "0"), (705u64, "16384")] {
+            dump.push(capillary.fixture.place(pair.0, "building", "yes", "house", "0.0", "\"housenumber\":\"${pair.1}\",$czech", "14.4", "50.0801"))
+        }
+        dump.push(capillary.fixture.place(706, "amenity", "cafe", "house", "0.0", "\"name\":{\"name\":\"Bistro\"},\"housenumber\":\"1.2\",$czech", "14.4", "50.0801"))
+        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
+        let d = std.sys.Fs.read("test.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        assert db.l.docs > 180
+        for value in [0u32, 3u32, 6u32, 12u32, 39u32, 727u32, 16384u32, 9999u32] {
+            s.second = Vec.filled((db.l.docs + 63) / 64, 0u64)
+            mark_numbers(db, capillary.index.number_list(value), mut s)
+            let hits: u64 = 0
+            for i in 0..db.l.docs {
+                let marked = s.second[i / 64] & (1u64 << (i % 64).to_u32()) != 0
+                if !db.has(i.to_u32()) {
+                    assert !marked
+                    continue
+                }
+                let doc = db.entry(i.to_u32())
+                let expected = false
+                for h in doc.first_house..doc.first_house + doc.houses {
+                    if db.house_value(h) == value { expected = true }
+                }
+                if doc.number != 0 {
+                    let text = db.string(doc.number)
+                    if (value == 3 && std.bytes.eq(text, b"3")) || (value == 12 && std.bytes.eq(text, b"1.2")) { expected = true }
+                }
+                assert expected == marked
+                if marked { hits += 1 }
+            }
+            if value == 6 { assert hits == 3 }
+            else if value == 9999 { assert hits == 0 }
+            else { assert hits > 0 }
+        }
+        assert capillary.index.number_list(16384) == capillary.index.number_list(10000)
+    }
+}
+
+test "long address, split postcode and unit prefix keep their distinct readings" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let _ = capillary.build.build_from_text(std.bytes.of_str(capillary.fixture.dump()), "test.geo")?
+        let d = std.sys.Fs.read("test.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        search(db, std.bytes.of_str("Praça Antonio Fogaça Bloco 5, Barcelos, Vila Boa e Vila Frescainha (São Martinho e São Pedro), Portugal"), Request {}, mut s)
+        assert !s.cut_short
+        assert s.words.len() == 17
+        search(db, b"one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty a b c d e f g h i j k l", Request {}, mut s)
+        assert s.cut_short
+        for query in ["calle 53B S-73 Cr 87, Bogotá", "HD8 8JG", "206/53. S", "11 Rua 25 de "] {
+            s.tokens.clear()
+            let text = std.bytes.of_str(query)
+            capillary.text.tokenize(text, mut s.tokens)
+            read_words(db, text, true, mut s)
+            assert (typed_codes(s).0 != 0) == (query == "HD8 8JG")
+        }
+        let from: Vec<u64> = [0x1111u64, 0x2222, 0x4444]
+        let to: Vec<u64> = [0u64, 0, 0]
+        copy_bit_ranges([Range { from: 60, to: 130 }], from, mut to)
+        assert to[0] == 0x1111 && to[1] == 0x2222 && to[2] == 0x4444
+        s.matches = Vec.filled(64, 1u64)
+        s.addresses = Vec.filled(64, 1u64)
+        s.primary = Vec.filled(64, 1u64)
+        s.second = Vec.filled(64, 1u64)
+        s.tidy()
+        assert s.matches.cap() == 0 && s.addresses.cap() == 0 && s.primary.cap() == 0 && s.second.cap() == 0
+    }
+}
