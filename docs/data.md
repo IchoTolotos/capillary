@@ -10,6 +10,9 @@ Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright
 The two benchmark files [queries-de.json](../bench/queries-de.json) and [queries-eu.json](../bench/queries-eu.json)
 are derived from those dumps and distributed under ODbL 1.0. The [generator](../bench/make-queries.mjs)
 samples names, addresses and coordinates and creates prefixes, misspellings and alternate address formats.
+The worldwide benchmark corpora in [bench/world-20261230/inputs/](../bench/world-20261230/inputs/)
+(`queries.jsonl` and `reverse.jsonl`) are derived from OpenStreetMap (ODbL 1.0) and
+[GeoNames](https://www.geonames.org/) (`cities500`, CC BY 4.0).
 
 When serving results, credit OpenStreetMap and the sources you include.
 Before sharing an index or offering a public service, review the ODbL provisions on attribution,
