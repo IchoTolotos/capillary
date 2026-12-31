@@ -1,26 +1,16 @@
 namespace capillary.index
 
 priv fn check_fixed_le<T: FixedLe + std.Eq>(x: T) -> bool {
-    let out = std.bytes.Bytes.new()
-    out.push_byte(0xaa)
-    x.write_le(mut out)
+    let out = std.bytes.Bytes.new(); out.push_byte(0xaa); x.write_le(mut out)
     out.len() == 1 + FixedLe.fixed_size<T>() && FixedLe.read_le<T>(out, 1) == x
 }
 
 test "verify FixedLe wire structs round-trip with exact v14 sizes" {
-    assert Span.fixed_size() == 16
-    assert CountryRow.fixed_size() == 32
-    assert BlockWire.fixed_size() == 24
-    assert BeginningRow.fixed_size() == 16
-    assert EntryHead.fixed_size() == 36
-    assert GlanceWire.fixed_size() == 20
+    assert Span.fixed_size() == 16 && CountryRow.fixed_size() == 32 && BlockWire.fixed_size() == 24
+    assert BeginningRow.fixed_size() == 16 && EntryHead.fixed_size() == 36 && GlanceWire.fixed_size() == 20
     verify.property(seed: 101, trials: 200) { mut t =>
-        let sp: Span = t.draw()
-        let cr: CountryRow = t.draw()
-        let bw: BlockWire = t.draw()
-        let br: BeginningRow = t.draw()
-        let eh: EntryHead = t.draw()
-        let gw: GlanceWire = t.draw()
+        let (sp, cr, bw): (Span, CountryRow, BlockWire) = (t.draw(), t.draw(), t.draw())
+        let (br, eh, gw): (BeginningRow, EntryHead, GlanceWire) = (t.draw(), t.draw(), t.draw())
         check_fixed_le(sp) && check_fixed_le(cr) && check_fixed_le(bw)
             && check_fixed_le(br) && check_fixed_le(eh) && check_fixed_le(gw)
     }
@@ -28,34 +18,21 @@ test "verify FixedLe wire structs round-trip with exact v14 sizes" {
 
 test "verify packed houses round-trip and match coord decoders" {
     verify.property(seed: 11, trials: 200) { mut t =>
-        let n = 1 + t.pick(64)
-        let wide = if t.pick(10) == 0 { 1_790_000_000u64 } else { 1 + t.pick(100_000) }
-        let rows: Vec<HouseRow> = []
-        let all_zero_osm = t.pick(4) == 0
-        let big_val = t.pick(7) == 0
+        let (n, wide) = (1 + t.pick(64), if t.pick(10) == 0 { 1_790_000_000u64 } else { 1 + t.pick(100_000) })
+        let (rows, zero_osm, big_val): (Vec<HouseRow>, bool, bool) = ([], t.pick(4) == 0, t.pick(7) == 0)
         let own_flag = t.pick(3) == 0
         for _i in 0..n {
-            let (y, x) = (t.pick(wide / 2 + 1), t.pick(wide))
-            let side = if t.bool() { -1i64 } else { 1 }
+            let (y, x, side) = (t.pick(wide / 2 + 1), t.pick(wide), if t.bool() { -1i64 } else { 1 })
             let value = t.pick(if big_val { 2_000_000 } else { 300 }).to_u32()
             let plain = value < PLAIN_NUMBERS && t.pick(4) != 0
-            rows.push(HouseRow {
-                lat: (side * y.to_i64()).to_i32(), lon: (side * x.to_i64()).to_i32(), value,
-                number: if plain { PLAIN } else { t.pick(5).to_u32() * 9 | if own_flag { OWN_STREET } else { SECOND_NUMBER } },
-                osm: if all_zero_osm || t.pick(3) == 0 { 0 } else { ((1 + t.pick(3)) << 62) | (t.pick(1_000_000) * 9) },
-            })
+            let num = if plain { PLAIN } else { t.pick(5).to_u32() * 9 | if own_flag { OWN_STREET } else { SECOND_NUMBER } }
+            let osm = if zero_osm || t.pick(3) == 0 { 0 } else { ((1 + t.pick(3)) << 62) | (t.pick(1_000_000) * 9) }
+            rows.push(HouseRow { lat: (side * y.to_i64()).to_i32(), lon: (side * x.to_i64()).to_i32(), value, number: num, osm })
         }
-        let out = std.bytes.Bytes.new()
-        out.push_byte(1)
-        pack_houses(rows, mut out)
-        out.push_u64_le(0)
-        let lats: [i32; 64] = [0i32; 64]
-        let lons: [i32; 64] = [0i32; 64]
-        house_coords_block(out, 1, mut lats, mut lons)
-        let ok = true
+        let out = std.bytes.Bytes.new(); out.push_byte(1); pack_houses(rows, mut out); out.push_u64_le(0)
+        let (lats, lons): ([i32; 64], [i32; 64]) = ([0i32; 64], [0i32; 64]); house_coords_block(out, 1, mut lats, mut lons)
         for k in 0..n {
-            let (r, h) = (rows[k], house_in(out, 1, k))
-            let no_osm = decode_house(out, 1, k, false)
+            let (r, h, no_osm) = (rows[k], house_in(out, 1, k), decode_house(out, 1, k, false))
             let (clat, clon) = house_coord_at(out, 1, k)
             let want_num = if r.number == PLAIN { plain_string(r.value) } else { r.number & ~(OWN_STREET | SECOND_NUMBER) }
             let want_own = r.number != PLAIN && r.number & OWN_STREET != 0
@@ -63,96 +40,60 @@ test "verify packed houses round-trip and match coord decoders" {
                 || h.value != r.value || h.osm != r.osm || h.number != want_num || h.own_street != want_own
                 || no_osm.lat != h.lat || no_osm.lon != h.lon || no_osm.value != h.value
                 || no_osm.number != h.number || no_osm.own_street != h.own_street || no_osm.osm != 0
-                || clat != h.lat || clon != h.lon || lats[k] != h.lat || lons[k] != h.lon
-            {
-                ok = false
-                break
-            }
+                || clat != h.lat || clon != h.lon || lats[k] != h.lat || lons[k] != h.lon { return false }
         }
-        ok
+        true
     }
 }
 
 test "every plain number has its place" {
     let at: u32 = 2
-    for v in 0..PLAIN_NUMBERS {
-        assert plain_string(v) == at
-        at += 2 + "$v".len().to_u32()
-    }
-    assert is_plain(b"0", 0) && is_plain(b"17", 17) && !is_plain(b"017", 17) && !is_plain(b"17a", 17) && !is_plain(b"", 0) && !is_plain(b"100000", 100_000)
+    for v in 0..PLAIN_NUMBERS { assert plain_string(v) == at; at += 2 + "$v".len().to_u32() }
+    assert is_plain(b"0", 0) && is_plain(b"17", 17) && !is_plain(b"017", 17)
+    assert !is_plain(b"17a", 17) && !is_plain(b"", 0) && !is_plain(b"100000", 100_000)
 }
 
 test "verify packed cells round-trip and range-filter" {
     verify.property(seed: 5, trials: 30) { mut t =>
-        let items: Vec<u64> = []
-        let dense = t.bool()
-        let count = t.pick(800)
+        let (items, dense, count): (Vec<u64>, bool, u64) = ([], t.bool(), t.pick(800))
         for _i in 0..count {
-            let cell = t.pick(if dense { 300 } else { 1 << 31 }) * 8
-            items.push((cell << CELL_NUMBER_BITS) | (t.pick(1 << 20) & CELL_NUMBERS))
+            items.push(((t.pick(if dense { 300 } else { 1 << 31 }) * 8) << CELL_NUMBER_BITS) | (t.pick(1 << 20) & CELL_NUMBERS))
         }
-        items.sort_u64()
-        items.dedup()
-        let out = std.bytes.Bytes.new()
-        out.push_bytes(b"abc")
-        let guide: Vec<u64> = []
-        pack_cells(items, 0, mut out, mut guide)
-        out.push_u64_le(0)
-        let back: Vec<u64> = []
+        items.sort_u64(); items.dedup()
+        let (out, guide, back): (std.bytes.Bytes, Vec<u64>, Vec<u64>) = (std.bytes.Bytes.new(), [], [])
+        out.push_bytes(b"abc"); pack_cells(items, 0, mut out, mut guide); out.push_u64_le(0)
         for word in guide { unpack_cells(out, 0, word, 0, std.u64.MAX, mut back) }
-        if back != items { return false }
-        if items.len() < 4 { return true }
+        if back != items { return false }; if items.len() < 4 { return true }
         let (from, to) = (items[items.len() / 4] >> CELL_NUMBER_BITS, items[items.len() / 2] >> CELL_NUMBER_BITS)
-        back.clear()
-        for word in guide { unpack_cells(out, 0, word, from, to, mut back) }
-        let wanted: Vec<u64> = [x for x in items if x >> CELL_NUMBER_BITS >= from && x >> CELL_NUMBER_BITS < to]
-        back == wanted
+        back.clear(); for word in guide { unpack_cells(out, 0, word, from, to, mut back) }
+        back == [x for x in items if x >> CELL_NUMBER_BITS >= from && x >> CELL_NUMBER_BITS < to]
     }
 }
 
 test "verify packed fine cells round-trip" {
     verify.property(seed: 7, trials: 25) { mut t =>
-        let items: Vec<(u64, u32)> = []
-        let dense = t.bool()
-        let count = t.pick(600)
-        for _i in 0..count {
-            items.push((t.pick(if dense { 400 } else { 1 << 36 }), t.pick(100_000).to_u32()))
-        }
+        let (items, dense, count): (Vec<(u64, u32)>, bool, u64) = ([], t.bool(), t.pick(600))
+        for _i in 0..count { items.push((t.pick(if dense { 400 } else { 1 << 36 }), t.pick(100_000).to_u32())) }
         items.sort_unstable_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
         let deduped: Vec<(u64, u32)> = []
         for x in items {
-            if deduped.is_empty() || deduped[deduped.len() - 1].0 != x.0 || deduped[deduped.len() - 1].1 != x.1 { deduped.push(x) }
+            let n = deduped.len()
+            if n == 0 || deduped[n - 1].0 != x.0 || deduped[n - 1].1 != x.1 { deduped.push(x) }
         }
-        let out = std.bytes.Bytes.new()
-        let guide: Vec<u64> = []
-        pack_fine_cells(deduped, 0, mut out, mut guide)
-        out.push_u64_le(0)
-        let back: Vec<(u64, u32)> = []
-        for b in 0..guide.len() / 2 {
-            unpack_fine_cells_pairs(out, 0, guide[b * 2], guide[b * 2 + 1], 0, std.u64.MAX, 0, mut back)
-        }
+        let (out, guide, back): (std.bytes.Bytes, Vec<u64>, Vec<(u64, u32)>) = (std.bytes.Bytes.new(), [], [])
+        pack_fine_cells(deduped, 0, mut out, mut guide); out.push_u64_le(0)
+        for b in 0..guide.len() / 2 { unpack_fine_cells_pairs(out, 0, guide[b * 2], guide[b * 2 + 1], 0, std.u64.MAX, 0, mut back) }
         if back.len() != deduped.len() { return false }
-        for i in 0..deduped.len() { if back[i].0 != deduped[i].0 || back[i].1 != deduped[i].1 { return false } }
-        true
+        for i in 0..deduped.len() { if back[i].0 != deduped[i].0 || back[i].1 != deduped[i].1 { return false } }; true
     }
 }
 
 test "verify packed places stay within grid tolerance" {
     verify.property(seed: 4, trials: 200) { mut t =>
-        let (xs, ys): ([u16; 64], [u16; 64]) = ([0u16; 64], [0u16; 64])
-        let wide = 1u64 << t.pick(17).to_u32()
-        for i in 0..64 {
-            xs[i] = (65_535 - t.pick(wide)).to_u16()
-            ys[i] = t.pick(200).to_u16()
-        }
-        let n = 1 + t.pick(64)
-        let out = std.bytes.Bytes.new()
-        let bits = Bits.new()
-        pack_places(xs, ys, n, mut bits, mut out)
-        bits.end(mut out)
-        out.push_u64_le(0)
-        let st = PlaceBoxes.none()
-        st.open(out, 0)
+        let (xs, ys, wide): ([u16; 64], [u16; 64], u64) = ([0u16; 64], [0u16; 64], 1u64 << t.pick(17).to_u32())
+        for i in 0..64 { xs[i] = (65_535 - t.pick(wide)).to_u16(); ys[i] = t.pick(200).to_u16() }
+        let (n, out, bits, st) = (1 + t.pick(64), std.bytes.Bytes.new(), Bits.new(), PlaceBoxes.none())
+        pack_places(xs, ys, n, mut bits, mut out); bits.end(mut out); out.push_u64_le(0); st.open(out, 0)
         for i in 0..n {
             let p = st.place(out, i)
             if !(p[0] <= xs[i] && xs[i] <= p[2] && p[2] - p[0] < 256 && p[1] == ys[i] && p[3] == ys[i]) { return false }

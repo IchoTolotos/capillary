@@ -1,13 +1,18 @@
-/// States that people write with two or three letters: "New York, NY 10118". The map has both spellings, too.
+/// State codes and nicknames ("New York, NY", "USA", "UK", "UAE").
 namespace capillary.states
 
-/// Code and name of the state of a country with this code ("NY") or name ("New York").
 pub fn find(country: [u8], text: [u8]) -> Option<(str, str)> {
     if text.len() < 2 { return .None }
-    let list: view str = if std.bytes.eq(country, b"us") { states_us() } else if std.bytes.eq(country, b"ca") { states_ca() } else if std.bytes.eq(country, b"au") { states_au() }
-        else if std.bytes.eq(country, b"br") { states_br() } else { return .None }
-    let all = std.bytes.of_str(list).view_of()
-    let from: u64 = 0
+    let list: view str = if std.bytes.eq(country, b"us") {
+        "AL=Alabama,AK=Alaska,AZ=Arizona,AR=Arkansas,CA=California,CO=Colorado,CT=Connecticut,DE=Delaware,DC=District of Columbia,FL=Florida,GA=Georgia,HI=Hawaii,ID=Idaho,IL=Illinois,IN=Indiana,IA=Iowa,KS=Kansas,KY=Kentucky,LA=Louisiana,ME=Maine,MD=Maryland,MA=Massachusetts,MI=Michigan,MN=Minnesota,MS=Mississippi,MO=Missouri,MT=Montana,NE=Nebraska,NV=Nevada,NH=New Hampshire,NJ=New Jersey,NM=New Mexico,NY=New York,NC=North Carolina,ND=North Dakota,OH=Ohio,OK=Oklahoma,OR=Oregon,PA=Pennsylvania,RI=Rhode Island,SC=South Carolina,SD=South Dakota,TN=Tennessee,TX=Texas,UT=Utah,VT=Vermont,VA=Virginia,WA=Washington,WV=West Virginia,WI=Wisconsin,WY=Wyoming"
+    } else if std.bytes.eq(country, b"ca") {
+        "AB=Alberta,BC=British Columbia,MB=Manitoba,NB=New Brunswick,NL=Newfoundland and Labrador,NS=Nova Scotia,ON=Ontario,PE=Prince Edward Island,QC=Québec,SK=Saskatchewan,YT=Yukon,NT=Northwest Territories,NU=Nunavut"
+    } else if std.bytes.eq(country, b"au") {
+        "NSW=New South Wales,VIC=Victoria,QLD=Queensland,WA=Western Australia,SA=South Australia,TAS=Tasmania,ACT=Australian Capital Territory,NT=Northern Territory"
+    } else if std.bytes.eq(country, b"br") {
+        "AC=Acre,AL=Alagoas,AP=Amapá,AM=Amazonas,BA=Bahia,CE=Ceará,DF=Distrito Federal,ES=Espírito Santo,GO=Goiás,MA=Maranhão,MT=Mato Grosso,MS=Mato Grosso do Sul,MG=Minas Gerais,PA=Pará,PB=Paraíba,PR=Paraná,PE=Pernambuco,PI=Piauí,RJ=Rio de Janeiro,RN=Rio Grande do Norte,RS=Rio Grande do Sul,RO=Rondônia,RR=Roraima,SC=Santa Catarina,SP=São Paulo,SE=Sergipe,TO=Tocantins"
+    } else { return .None }
+    let (all, from) = (std.bytes.of_str(list).view_of(), 0u64)
     while from < all.len() {
         let to = all.find_byte(from, all.len(), ',')
         let cut = all.find_byte(from, to, '=')
@@ -18,28 +23,13 @@ pub fn find(country: [u8], text: [u8]) -> Option<(str, str)> {
     .None
 }
 
-
-priv fn states_us() -> view str { "AL=Alabama,AK=Alaska,AZ=Arizona,AR=Arkansas,CA=California,CO=Colorado,CT=Connecticut,DE=Delaware,DC=District of Columbia,FL=Florida,GA=Georgia,HI=Hawaii,ID=Idaho,IL=Illinois,IN=Indiana,IA=Iowa,KS=Kansas,KY=Kentucky,LA=Louisiana,ME=Maine,MD=Maryland,MA=Massachusetts,MI=Michigan,MN=Minnesota,MS=Mississippi,MO=Missouri,MT=Montana,NE=Nebraska,NV=Nevada,NH=New Hampshire,NJ=New Jersey,NM=New Mexico,NY=New York,NC=North Carolina,ND=North Dakota,OH=Ohio,OK=Oklahoma,OR=Oregon,PA=Pennsylvania,RI=Rhode Island,SC=South Carolina,SD=South Dakota,TN=Tennessee,TX=Texas,UT=Utah,VT=Vermont,VA=Virginia,WA=Washington,WV=West Virginia,WI=Wisconsin,WY=Wyoming" }
-
-priv fn states_ca() -> view str { "AB=Alberta,BC=British Columbia,MB=Manitoba,NB=New Brunswick,NL=Newfoundland and Labrador,NS=Nova Scotia,ON=Ontario,PE=Prince Edward Island,QC=Québec,SK=Saskatchewan,YT=Yukon,NT=Northwest Territories,NU=Nunavut" }
-
-priv fn states_au() -> view str { "NSW=New South Wales,VIC=Victoria,QLD=Queensland,WA=Western Australia,SA=South Australia,TAS=Tasmania,ACT=Australian Capital Territory,NT=Northern Territory" }
-
-priv fn states_br() -> view str { "AC=Acre,AL=Alagoas,AP=Amapá,AM=Amazonas,BA=Bahia,CE=Ceará,DF=Distrito Federal,ES=Espírito Santo,GO=Goiás,MA=Maranhão,MT=Mato Grosso,MS=Mato Grosso do Sul,MG=Minas Gerais,PA=Pará,PB=Paraíba,PR=Paraná,PE=Pernambuco,PI=Piauí,RJ=Rio de Janeiro,RN=Rio Grande do Norte,RS=Rio Grande do Sul,RO=Rondônia,RR=Roraima,SC=Santa Catarina,SP=São Paulo,SE=Sergipe,TO=Tocantins" }
-
-/// What people call a country besides its name and its code.
 pub fn nickname(country: [u8]) -> [u8] {
-    if std.bytes.eq(country, b"us") { return "USA" }
-    if std.bytes.eq(country, b"gb") { return "UK" }
-    if std.bytes.eq(country, b"ae") { return "UAE" }
-    ""
+    if std.bytes.eq(country, b"us") { "USA" } else if std.bytes.eq(country, b"gb") { "UK" } else if std.bytes.eq(country, b"ae") { "UAE" } else { "" }
 }
 
 test "states are found by code and by name, each in its country" {
-    for x in [("us", "NY", "NY=New York"), ("au", "Western Australia", "WA=Western Australia"), ("us", "WY", "WY=Wyoming"), ("br", "São Paulo", "SP=São Paulo"),
-        ("de", "NY", ""), ("us", "New", ""), ("us", "", "")] {
+    for x in [("us", "NY", "NY=New York"), ("au", "Western Australia", "WA=Western Australia"), ("us", "WY", "WY=Wyoming"), ("br", "São Paulo", "SP=São Paulo"), ("de", "NY", ""), ("us", "New", ""), ("us", "", "")] {
         let found = find(std.bytes.of_str(x.0), std.bytes.of_str(x.1))
-        let text = if found is .Some(f) { "${f.0}=${f.1}" } else { "" }
-        assert text == x.2
+        assert (if found is .Some(f) { "${f.0}=${f.1}" } else { "" }) == x.2
     }
 }

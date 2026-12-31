@@ -1,878 +1,406 @@
-/// Finds and ranks entries for a query.
-///
-/// 1. The query becomes words. The last word may still be unfinished ("Ham").
-/// 2. Every word must fit: in the name, in the area around it, or as the house number. At least
-///    one word must fit in the name. Connecting words ("in", "am", "der") may be missing.
-/// 3. Only if the answer is poor, words may have a typo; and only then may one word fit nowhere.
-///
-/// The index sums up every 64 postings: the best importance, the shortest name, the kinds and the box
-/// around them. The most promising blocks are looked at first, and the search ends when no other
-/// block can hold anything better than what is already found.
+/// Finds and ranks entries for a query: tokenizes, collects matching posting blocks (best-first with
+/// 64-entry block summaries), judges candidates, and retries with rewrites/typos only when answers are poor.
 namespace capillary.search
 
 pub const NONE: u32 = 0xffff_ffff
-priv const MAX_WORDS: u64 = 31
-/// Room for a few more than wanted: a better entry may push out several that repeat it.
-priv const SPARE: u64 = 10
-/// The most entries one request may look at, over all its attempts. It keeps a query full of very common
-/// words from blocking everybody else. The reply then says that it may be incomplete.
 pub const MOST_WORK: u64 = 250_000
-
-pub struct TagFilter {
-    pub key: str,
-    pub val: str,
-    pub negate: bool,
-}
-
-/// Whether an OSM tag ("key\0value", or empty for bare houses) satisfies Photon `osm_tag` filters.
-/// Multiple positive filters are OR'd; negative filters are AND'd.
-pub fn tag_matches(tag: [u8], filters: Vec<TagFilter>) -> bool {
-    if filters.is_empty() { return true }
-    let cut = tag.find_byte(0, tag.len(), 0)
-    let tkey = if cut < tag.len() { tag[0..cut] } else { tag[0..0] }
-    let tval = if cut < tag.len() { tag[cut + 1..tag.len()] } else { tag[0..0] }
-    let has_pos = false
-    let hit_pos = false
-    for f in filters {
-        let k_ok = f.key.is_empty() || std.bytes.eq(tkey, f.key)
-        let v_ok = f.val.is_empty() || std.bytes.eq(tval, f.val)
-        let matched = k_ok && v_ok && (cut < tag.len())
-        if f.negate {
-            if matched { return false }
-        } else {
-            has_pos = true
-            if matched { hit_pos = true }
-        }
-    }
-    !has_pos || hit_pos
-}
-
-priv fn clone_tags(src: Vec<TagFilter>) -> Vec<TagFilter> {
-    if src.is_empty() { return [] }
-    [TagFilter { key: f.key.clone(), val: f.val.clone(), negate: f.negate } for f in src]
-}
-
-@derive(Copy)
-priv struct NearCurve { far_pts: f64, far_half: f64, close_pts: f64, close_half: f64 }
-
-priv fn near_curve(request: Request) -> NearCurve {
-    let scale = std.num.clamp(request.bias_scale, 0.0, 10.0)
-    if request.zoom is .Some(z) {
-        let shift = std.num.clamp(z.to_u64(), 0, 20)
-        let view_m = 40_000_000.0 / (1u64 << shift.to_u32()).to_f64()
-        let far_half = std.num.clamp(view_m * 3.0, 12_000.0, 200_000.0)
-        let close_half = std.num.clamp(view_m * 1.0, 2_500.0, 20_000.0)
-        let close_pts = (if z >= 10 { 550.0 } else { 550.0 * (z.to_f64() / 10.0) }) * scale
-        NearCurve { far_pts: capillary.rank.NEAR_POINTS * scale, far_half, close_pts, close_half }
-    } else {
-        NearCurve { far_pts: capillary.rank.NEAR_POINTS * scale, far_half: capillary.rank.NEAR_HALF_METRES, close_pts: 500.0 * scale, close_half: 2_500.0 }
-    }
-}
-
-pub struct Request {
-    pub limit: u64 = 15,
-    pub lang: u64 = 0,
-    /// Bit `kind` is set for every wanted kind; 0 means all.
-    pub kinds: u32 = 0,
-    /// Two lower-case letters each, packed; empty means all.
-    pub countries: Vec<u32> = [],
-    pub box: Option<capillary.dump.Bounds> = Option.None,
-    pub near: Option<Point> = Option.None,
-    /// Optional map zoom level (Photon `zoom`, 0..=24) controlling proximity radius.
-    pub zoom: Option<u8> = Option.None,
-    /// Multiplier on location bias (Photon `location_bias_scale`, default 1.0).
-    pub bias_scale: f64 = 1.0,
-    /// Deduplicate identical-reading hits (Photon `dedupe`, default true).
-    pub dedupe: bool = true,
-    /// Include debug scoring metadata in GeoJSON properties (Photon `debug`).
-    pub debug: bool = false,
-    /// Reverse search radius in metres (Photon `radius` km * 1000, default 1000 m).
-    pub radius_m: f64 = 1_000.0,
-    /// Reverse sort by distance (Photon `distance_sort`, default true).
-    pub distance_sort: bool = true,
-    /// Photon `osm_tag` / `query_string_filter` tag filters.
-    pub osm_tags: Vec<TagFilter> = [],
-    /// A whole address: the last word is no beginning of a longer one.
-    pub finished: bool = false,
-    /// Whole names only: for places named in a search, never for typing.
-    pub whole_name: bool = false,
-    /// Show houses in place of a street that was typed without a number.
-    pub houses: bool = false,
-    /// Look at every entry that has the words, without any shortcut. Only for checking the shortcuts.
-    pub full_scan: bool = false,
-    /// So much work until a search that finds nothing good tries another way. Only checks set it.
-    pub first_try: u64 = 2_000,
-    /// After this time the reply holds what was found so far and says that it may be incomplete. Only reached if
-    /// the index is not in memory and the disk is slow: then even an allowed amount of work can take many seconds.
-    pub patience_ns: u64 = 2_000_000_000,
-}
-
-@derive(Copy)
-pub struct Point { pub lat: i32, pub lon: i32 }
-
-@derive(Copy)
-pub struct Hit {
-    pub score: i64,
-    pub doc: u32,
-    pub house: u32,
-    /// String number of the name that matched.
-    pub name: u32,
-    /// The last word fits only as the beginning of a longer one.
-    pub begun: bool = false,
-    /// The name is what was typed, no more and no less.
-    pub whole: bool = false,
-    /// A house number was typed that the street does not have.
-    pub missed: bool = false,
-    /// The house with the closest number, if the street does not have the typed one.
-    pub closest: u32 = NONE,
-    /// The typed number and where it must be, between two known ones. Only if houses are wanted.
-    pub estimate: Option<Estimate> = .None,
-    /// No entry but the middle of a postcode: `doc` lies next to it.
-    pub middle: Option<Point> = .None,
-    /// Only a house with a similar number was found.
-    pub loose: bool = false,
-    /// Points it lost because words were left out, misspelled or do not fit.
-    pub lost: i64 = 0,
-    /// Points more than the best hit somewhere else, at most `CLEAR_LEAD`.
-    pub lead: i64 = 0,
-    /// What tells this entry from one that would read the same.
-    pub place: Place = Place {},
-}
-
-@derive(Copy)
-pub struct Estimate { pub number: u32, pub at: Point }
-
-@derive(Copy)
-pub struct Place {
-    pub kind: u8 = 0,
-    pub country: u32 = 0,
-    pub town: u32 = 0,
-    pub postcode: u32 = 0,
-    pub street: u32 = 0,
-    pub number: u32 = 0,
-    pub lat: i32 = 0,
-    pub lon: i32 = 0,
-    /// Roads, railways, borders and the like come in many pieces.
-    pub long: bool = false,
-    /// Only for towns: a municipality is often mapped a second time as a town or village.
-    pub municipality: bool = false,
-    pub county: u32 = 0,
-    pub importance: u16 = 0,
-}
-
-/// One word of the query and the terms that satisfy it.
-@derive(Copy)
-priv struct Word {
-    /// The term itself, or `NONE`.
-    exact: u32,
-    /// Terms that begin with the word; empty unless it may be unfinished.
-    from: u32,
-    to: u32,
-    /// The ready-made list of all entries with such a term, if there are many.
-    list: u32,
-    list_end: u32,
-    /// Further terms in `Searcher.also`.
-    also_at: u32,
-    also: u32,
-    len: u32,
-    numeric: bool,
-    /// "in", "am", "der": may be missing, and never decides anything alone.
-    filler: bool = false,
-    /// What it costs if the name does not have a filler.
-    price: i64 = 0,
-    /// The "straße" of a word typed as one, like "Weststraße".
-    joined: bool = false,
-    /// Part of what is a postcode in some countries, as bits of `code_shape`.
-    code: u8 = 0,
-    /// Which token of the query it is.
-    at: u32 = 0,
-    /// See `capillary.index.mark`; all of them if any could be.
-    mark: u64 = capillary.index.ALL_MARKS,
-    /// The same word came before, as word number `twin - 1`.
-    twin: u32 = 0,
-    /// The term that is this word and the next one together, see `straat`.
-    with_next: u32 = NONE,
-    /// A comma stands before it.
-    after_comma: bool = false,
-    /// "Street", "rue", "North": says nothing about which street is meant.
-    way: bool = false,
-    /// "City", "county", "район": says nothing about which one is meant.
-    official: bool = false,
-    /// Cached cumulative index spans for the word's own term range (eliminates repeated `TERMS` walks).
-    spans: capillary.index.TermSpans = capillary.index.TermSpans.empty(),
-}
-
-/// Which words can be read as one house number.
-@derive(Copy)
-priv struct Number {
-    first: u64,
-    words: u64,
-    value: u32,
-    from: u32,
-    to: u32,
-    /// The upper end of "7-9"; 0 if it is no such range.
-    last: u32,
-    /// Begins with a letter, like "D44", or is Balkan "bb", without a number: only that very house will do.
-    exact: bool = false,
-    /// Five digits: mostly a postcode, but in America also a house. If no house has it, it is no missing one.
-    five: bool = false,
-    /// "100 S": in America that is a direction, which belongs to the street.
-    direction: bool = false,
-}
-
-@derive(Copy)
-priv struct Also { term: u32, len: u32, typo: bool, edits: u8 = 0, best: u32 = 0, mark: u64 = capillary.index.ALL_MARKS, spans: capillary.index.TermSpans = capillary.index.TermSpans.empty() }
-
-/// Postings side by side, and the most an entry among them can score, in all and for its distance.
-@derive(Copy)
-priv struct Part { most: i64, near: i64, at: u32, end: u32 }
-
-/// The most points the words can bring to an entry, by the letters of its shortest name.
-@derive(Copy)
-priv struct Limit { points: [i64; 64] }
-
-/// Buffers for one search at a time, reused between searches.
-pub struct Searcher {
-    priv tokens: capillary.text.Tokens,
-    priv words: Vec<Word>,
-    priv shorts: capillary.shorts.Shorts,
-    priv forms: Vec<str>,
-    priv also: Vec<Also>,
-    priv numbers: Vec<Number>,
-    /// Entries of the area or the countries wanted, in order and without overlap.
-    priv ranges: Vec<Range>,
-    priv lands: Vec<Range>,
-    priv code_lands: Vec<Range>,
-    /// Sparse two-level bitsets over entry IDs, allocated only for broad searches. See mark_matches.
-    priv matches: BitSet,
-    priv addresses: BitSet,
-    priv primary: BitSet,
-    priv second: BitSet,
-    priv second_lists: Vec<u64>,
-    priv addr_mask: u32,
-    priv addr_done: u32,
-    priv addr_last: bool,
-    priv match_word: u32,
-    priv match_done: u32,
-    priv match_around: bool,
-    priv primary_lists: Vec<u64>,
-    priv primary_flags: u8,
-    priv only_typos_word: u32,
-    /// Minimum entry standing required in this pass (e.g. `FAMOUS` during `is_obscure` typo checks).
-    priv min_standing: u16,
-    priv parts: Vec<Part>,
-    priv noted: Vec<Part>,
-    priv sorting: Vec<u64>,
-    priv sorting2: Vec<u64>,
-    priv spare: std.bytes.Bytes,
-    /// The unfinished last word as a beginning of a term.
-    priv begun: std.bytes.Bytes,
-    pub hits: Vec<Hit>,
-    /// Hits that repeat a better one, each with the entry number of that better hit.
-    priv hidden: Vec<(Hit, u32)>,
-    priv moving: Vec<Hit>,
-    /// The area looked at last and which words fit it. Neighbouring entries share areas.
-    priv area: u64,
-    priv area_fits: u32,
-    /// The words of these that are exactly the town, district or postcode.
-    priv area_near: u32,
-    /// Those that fit it only as a typo.
-    priv area_typos: u32,
-    /// Cached `part_of_name` result for `area` and `area_part_mask`.
-    priv area_part_mask: u32,
-    priv area_part_val: bool,
-    priv penalty: i64,
-    /// For a name spelled exactly as typed.
-    priv spelling: u64,
-    /// Accents were typed.
-    priv accents: bool,
-    /// The last word must be in the name, not only in the area.
-    priv last_in_name: bool,
-    /// The typed postcode is ignored, so the town must fit.
-    priv needs_town: bool,
-    /// A word is left out already, so the typed postcode must be right.
-    priv sure_code: bool,
-    /// Some words were left out, because nothing has them all.
-    priv left_out: bool,
-    /// Among them were some of the street.
-    priv lost_street: bool,
-    /// Where `narrow` looks for a word: `EVERYWHERE` or another of these.
-    priv places: u8,
-    /// Words that are a postcode; `IN_AREAS` finds them as names as well, because some postcodes are only entries of their own.
-    priv codes: u32,
-    /// All entries with the typed postcode have been looked at, so it is wrong for all others.
-    priv wrong_code: bool,
-    /// Five digits may be a house, as in America, and not only a postcode.
-    priv five_digits: bool,
-    /// Only houses near this point: the next piece of a street.
-    priv close_to: Option<Point>,
-    /// How many hits to keep.
-    priv room: u64,
-    /// Entries looked at, for the debug view and for tests.
-    pub looked_at: u64,
-    /// The search used up its work and may have missed something.
-    pub cut_short: bool,
-    priv work: u64,
-    priv started: u64,
-    /// The block of postings unpacked last, by its number.
-    priv block: [u32; 64],
-    /// For every word of the query, 1-letter and 2-letter bloom masks an entry must match if the word is in its name.
-    priv marks1: Vec<u64>,
-    priv marks2: Vec<u64>,
-    /// Reusable scratch for viewport DOC_CELLS bar seeding and area tokenization.
-    priv seed_items: Vec<u64>,
-    priv seed_docs: Vec<u32>,
-    priv tmp_tokens: capillary.text.Tokens,
-    /// For every word the entries in areas that have it: up to how many areas it was tried, and whether they were not more.
-    priv around: Vec<Around>,
-    /// `limit` for every set of words that are not in the name, as far as it was needed.
-    priv limits: Vec<(u32, Limit)>,
-    priv block_at: u64,
-    /// The same for a group of entries in `PLACES`.
-    priv group_places: capillary.index.PlaceBoxes,
-    priv group_at: u64,
-    /// Entries that may be good enough. The most promising are judged first, many at once, so that the disk can
-    /// load them together.
-    priv waiting: Vec<Waiting>,
-    /// Entries from the lists with what their hints say they can reach. Their standings are only read when it is their turn.
-    priv rough: Vec<Waiting>,
-    priv ready: Vec<Waiting>,
-    priv turned: Vec<Waiting>,
-    priv common: Vec<Range>,
-    /// For the last bits of a term: which words may be that term or have it as another spelling. Most terms are none of them.
-    priv sieve: [u32; 1024],
-    priv sieve_used: Vec<u16>,
-    /// The words that stand for all terms that begin with them.
-    priv open_ended: u32,
-    /// The unfinished word, if there is one, as a bit. It says exactly a town or district only for the entries in `s.exactly`.
-    priv unsure: u32,
-    priv exactly: Vec<Range>,
-    /// Entries in Germany, Austria and Switzerland, see `at_home`.
-    priv home: Vec<Range>,
-    /// How much work this attempt may do.
-    priv allowed: u64,
-    /// Blocks of a long list that have to be read.
-    priv blocks: Vec<u32>,
-    priv near_scale: f64,
-    priv near_curve: NearCurve,
-    priv cleaned: std.bytes.Bytes,
-    priv typed_tokens: capillary.text.Tokens,
-    priv w_all: u32,
-    priv w_last: u32,
-    priv w_fillers: u32,
-    priv w_real: u64,
-    priv w_ways: u32,
-    priv w_telling: u32,
-    priv typo_hashes: Vec<u64>,
-    priv saved_hits: Vec<Hit>,
-    priv blooms: capillary.index.Blooms,
-    priv bloom_terms: u64,
-    priv bloom_docs: u64,
-    pub fetcher: capillary.paging.Fetcher,
-}
-
-@derive(Copy)
-priv struct Waiting { id: u32, skip: bool = false, num_absent: bool = false, only_street: bool = false, loss: i32 = 0, most: i64, near: i64 }
-
-/// So many entries are loaded and judged together. More would mean more that a better answer makes needless.
+pub const CLEAR_LEAD: i64 = 400
+priv const MAX_WORDS: u64 = 31
+priv const SPARE: u64 = 10
+priv const MUCH_LOST: i64 = 600
+priv const ELSEWHERE_METRES: f64 = 1000.0
 priv const TOGETHER: u64 = 48
-/// If the first ones do not settle it, the next round takes twice as many: waiting often costs more than reading.
 priv const MOST_TOGETHER: u64 = 192
-
-priv struct Around { asked: u64 = 0, known: bool = false, ranges: Vec<Range> = [] }
-
-@derive(Copy)
-priv struct Range {
-    from: u32,
-    to: u32,
-}
-
-/// Two-level sparse bitset over entry IDs (1,024 docs = 16 u64 words = 128 B per chunk).
-/// Empty chunks cost 0 bytes, full area chunks use `CHUNK_FULL` (0 bytes), and `reset()`
-/// only touches active chunks in O(#used) instead of zeroing 12+ MiB per query.
+priv const MOST_KEPT: u64 = 8_192
 priv const CHUNK_SHIFT: u32 = 10
 priv const CHUNK_DOCS: u64 = 1024
 priv const CHUNK_WORDS: u64 = 16
 priv const CHUNK_FULL: u32 = 0xffff_ffff
-/// Keep up to 1 MiB of chunk pool per bitset across searches; release rare larger spikes in `tidy()`.
 priv const BITSET_KEEP_WORDS: u64 = 131_072
 
-pub struct BitSet {
-    pub dir: Vec<u32>,
-    pub used: Vec<u32>,
-    pub chunks: Vec<u64>,
-    pub docs: u64,
+pub struct TagFilter { pub key: str, pub val: str, pub negate: bool }
+/// Whether an OSM tag ("key\0value", or empty for bare houses) satisfies Photon `osm_tag` filters (OR pos, AND neg).
+pub fn tag_matches(tag: [u8], filters: Vec<TagFilter>) -> bool {
+    if filters.is_empty() { return true }
+    let cut = tag.find_byte(0, tag.len(), 0)
+    let (tkey, tval) = if cut < tag.len() { (tag[0..cut], tag[cut + 1..tag.len()]) } else { (tag[0..0], tag[0..0]) }
+    let (has_pos, hit_pos) = (false, false)
+    for f in filters {
+        let m = cut < tag.len() && (f.key.is_empty() || std.bytes.eq(tkey, f.key)) && (f.val.is_empty() || std.bytes.eq(tval, f.val))
+        if f.negate { if m { return false } } else { has_pos = true; if m { hit_pos = true } }
+    }
+    !has_pos || hit_pos
+}
+priv fn clone_req(r: Request) -> Request {
+    let tags = if r.osm_tags.is_empty() { [] }
+        else { [TagFilter { key: f.key.clone(), val: f.val.clone(), negate: f.negate } for f in r.osm_tags] }
+    Request { countries: r.countries.clone(), osm_tags: tags, ..r }
 }
 
-pub fn BitSet.new() -> BitSet { BitSet { dir: [], used: [], chunks: [], docs: 0 } }
+@derive(Copy) priv struct NearCurve { far_pts: f64, far_half: f64, close_pts: f64, close_half: f64 }
+priv fn near_curve(request: Request) -> NearCurve {
+    let scale = std.num.clamp(request.bias_scale, 0.0, 10.0); let far_pts = capillary.rank.NEAR_POINTS * scale
+    let .Some(z) = request.zoom else {
+        return NearCurve { far_pts, far_half: capillary.rank.NEAR_HALF_METRES, close_pts: 500.0 * scale, close_half: 2_500.0 }
+    }
+    let view_m = 40_000_000.0 / (1u64 << std.num.clamp(z.to_u64(), 0, 20).to_u32()).to_f64()
+    let close_pts = (if z >= 10 { 550.0 } else { 550.0 * (z.to_f64() / 10.0) }) * scale
+    NearCurve {
+        far_pts, far_half: std.num.clamp(view_m * 3.0, 12_000.0, 200_000.0),
+        close_pts, close_half: std.num.clamp(view_m, 2_500.0, 20_000.0),
+    }
+}
 
+pub struct Request {
+    pub limit: u64 = 15, pub lang: u64 = 0, pub kinds: u32 = 0, pub countries: Vec<u32> = [],
+    pub box: Option<capillary.dump.Bounds> = .None, pub near: Option<Point> = .None, pub zoom: Option<u8> = .None,
+    pub bias_scale: f64 = 1.0, pub dedupe: bool = true, pub debug: bool = false,
+    pub radius_m: f64 = 1_000.0, pub distance_sort: bool = true, pub osm_tags: Vec<TagFilter> = [],
+    pub finished: bool = false, pub whole_name: bool = false, pub houses: bool = false, pub full_scan: bool = false,
+    pub first_try: u64 = 2_000, pub patience_ns: u64 = 2_000_000_000,
+}
+@derive(Copy) pub struct Point { pub lat: i32, pub lon: i32 }
+@derive(Copy) pub struct Estimate { pub number: u32, pub at: Point }
+@derive(Copy) pub struct Hit {
+    pub score: i64, pub doc: u32, pub house: u32, pub name: u32, pub begun: bool = false, pub whole: bool = false,
+    pub missed: bool = false, pub closest: u32 = NONE, pub estimate: Option<Estimate> = .None, pub middle: Option<Point> = .None,
+    pub loose: bool = false, pub lost: i64 = 0, pub lead: i64 = 0, pub place: Place = Place {},
+}
+@derive(Copy) pub struct Place {
+    pub kind: u8 = 0, pub country: u32 = 0, pub town: u32 = 0, pub postcode: u32 = 0, pub street: u32 = 0,
+    pub number: u32 = 0, pub lat: i32 = 0, pub lon: i32 = 0, pub long: bool = false,
+    pub municipality: bool = false, pub county: u32 = 0, pub importance: u16 = 0,
+}
+@derive(Copy) priv struct Word {
+    exact: u32 = NONE, from: u32 = 0, to: u32 = 0, list: u32 = 0, list_end: u32 = 0, also_at: u32 = 0, also: u32 = 0,
+    len: u32 = 0, numeric: bool = false, filler: bool = false, price: i64 = 0, joined: bool = false, code: u8 = 0,
+    at: u32 = 0, mark: u64 = capillary.index.ALL_MARKS, twin: u32 = 0, with_next: u32 = NONE, after_comma: bool = false,
+    way: bool = false, official: bool = false, spans: capillary.index.TermSpans = capillary.index.TermSpans.empty(),
+}
+@derive(Copy) priv struct Number {
+    first: u64, words: u64, value: u32, from: u32, to: u32, last: u32 = 0,
+    exact: bool = false, five: bool = false, direction: bool = false,
+}
+@derive(Copy) priv struct Also {
+    term: u32, len: u32, typo: bool, edits: u8 = 0, best: u32 = 0,
+    mark: u64 = capillary.index.ALL_MARKS, spans: capillary.index.TermSpans = capillary.index.TermSpans.empty(),
+}
+@derive(Copy) priv struct Part { most: i64, near: i64, at: u32, end: u32 }
+@derive(Copy) priv struct Limit { points: [i64; 64] }
+@derive(Copy) priv struct Range { from: u32, to: u32 }
+@derive(Copy) priv struct Waiting {
+    id: u32, skip: bool = false, num_absent: bool = false, only_street: bool = false, loss: i32 = 0, most: i64, near: i64,
+}
+priv struct Around { asked: u64 = 0, known: bool = false, ranges: Vec<Range> = [] }
+
+/// Two-level sparse bitset over entry IDs (1,024 docs = 16 u64 words per chunk; `CHUNK_FULL` marks a full chunk in 0 B).
+pub struct BitSet { pub dir: Vec<u32> = [], pub used: Vec<u32> = [], pub chunks: Vec<u64> = [], pub docs: u64 = 0 }
+pub fn BitSet.new() -> BitSet { BitSet {} }
 pub fn BitSet.ready_for(b: BitSet, docs: u64) -> bool { b.docs == docs && !b.dir.is_empty() }
-
 pub fn BitSet.reset(mut b: BitSet, docs: u64) {
     let need = (docs + CHUNK_DOCS - 1) >> CHUNK_SHIFT
-    if b.dir.len() != need {
-        b.dir = Vec.filled(need, 0u32)
-        b.used.clear()
-        b.chunks.clear()
-        b.docs = docs
-        return
-    }
-    for c in b.used { b.dir[c.to_u64()] = 0 }
-    b.used.clear()
-    b.chunks.clear()
+    if b.dir.len() != need { b.dir = Vec.filled(need, 0u32); b.docs = docs } else { for c in b.used { b.dir[c.to_u64()] = 0 } }
+    b.used.clear(); b.chunks.clear()
 }
-
 pub fn BitSet.tidy(mut b: BitSet) {
-    for c in b.used { b.dir[c.to_u64()] = 0 }
-    b.used.clear()
+    for c in b.used { b.dir[c.to_u64()] = 0 }; b.used.clear()
     if b.chunks.cap() > BITSET_KEEP_WORDS { b.chunks = [] } else { b.chunks.clear() }
     if b.used.cap() > 32_768 { b.used = [] }
 }
-
-@inline
-priv fn BitSet.alloc_chunk(mut b: BitSet, c: u64) -> u64 {
-    let base = b.chunks.len()
-    let slot = (base / CHUNK_WORDS + 1).to_u32()
-    b.dir[c] = slot
-    b.used.push(c.to_u32())
-    for _k in 0..CHUNK_WORDS { b.chunks.push(0u64) }
-    base
+@inline priv fn BitSet.chunk_base(mut b: BitSet, c: u64, slot: u32) -> u64 {
+    if slot != 0 { return (slot.to_u64() - 1) * CHUNK_WORDS }
+    let base = b.chunks.len(); b.dir[c] = (base / CHUNK_WORDS + 1).to_u32(); b.used.push(c.to_u32())
+    for _k in 0..CHUNK_WORDS { b.chunks.push(0u64) }; base
 }
-
-@inline
-@overflow(wrap)
-pub fn BitSet.set(mut b: BitSet, doc: u64) {
-    let c = doc >> CHUNK_SHIFT
-    let slot = b.dir[c]
-    if slot == CHUNK_FULL { return }
-    let base = if slot == 0 { b.alloc_chunk(c) } else { (slot.to_u64() - 1) * CHUNK_WORDS }
-    b.chunks[base + ((doc >> 6) & 15)] |= 1u64 << (doc & 63).to_u32()
+@inline @overflow(wrap) pub fn BitSet.set(mut b: BitSet, doc: u64) {
+    let c = doc >> CHUNK_SHIFT; let slot = b.dir[c]; if slot == CHUNK_FULL { return }
+    let base = b.chunk_base(c, slot); b.chunks[base + ((doc >> 6) & 15)] |= 1u64 << (doc & 63).to_u32()
 }
-
-@inline
-@overflow(wrap)
-pub fn BitSet.has(b: BitSet, doc: u64) -> bool {
+@inline @overflow(wrap) pub fn BitSet.has(b: BitSet, doc: u64) -> bool {
     let slot = b.dir[doc >> CHUNK_SHIFT]
-    if slot == 0 { return false }
-    if slot == CHUNK_FULL { return true }
-    (b.chunks[(slot.to_u64() - 1) * CHUNK_WORDS + ((doc >> 6) & 15)] >> (doc & 63).to_u32()) & 1 != 0
+    if slot == 0 { false } else if slot == CHUNK_FULL { true }
+    else { (b.chunks[(slot.to_u64() - 1) * CHUNK_WORDS + ((doc >> 6) & 15)] >> (doc & 63).to_u32()) & 1 != 0 }
 }
-
-@overflow(wrap)
-pub fn BitSet.mark_range(mut b: BitSet, a: u32, end: u32) {
+@overflow(wrap) pub fn BitSet.mark_range(mut b: BitSet, a: u32, end: u32) {
     if a >= end { return }
-    let lo = a.to_u64()
-    let hi = end.to_u64()
-    let c_start = lo >> CHUNK_SHIFT
-    let c_end = (hi - 1) >> CHUNK_SHIFT
-    for c in c_start..c_end + 1 {
-        let slot = b.dir[c]
-        if slot == CHUNK_FULL { continue }
-        let chunk_lo = c << CHUNK_SHIFT
-        let chunk_hi = chunk_lo + CHUNK_DOCS
-        let r_lo = std.num.max(lo, chunk_lo) - chunk_lo
-        let r_hi = std.num.min(hi, chunk_hi) - chunk_lo
-        if r_lo == 0 && r_hi == CHUNK_DOCS {
-            if slot == 0 { b.used.push(c.to_u32()) }
-            b.dir[c] = CHUNK_FULL
-            continue
-        }
-        let base = if slot == 0 { b.alloc_chunk(c) } else { (slot.to_u64() - 1) * CHUNK_WORDS }
-        let w_start = r_lo >> 6
-        let w_last = (r_hi - 1) >> 6
-        let left = std.u64.MAX << (r_lo & 63).to_u32()
-        let right = std.u64.MAX >> (63 - ((r_hi - 1) & 63)).to_u32()
-        if w_start == w_last { b.chunks[base + w_start] |= left & right }
-        else {
-            b.chunks[base + w_start] |= left
-            for m in w_start + 1..w_last { b.chunks[base + m] = std.u64.MAX }
-            b.chunks[base + w_last] |= right
+    let (lo, hi) = (a.to_u64(), end.to_u64())
+    for c in (lo >> CHUNK_SHIFT)..((hi - 1) >> CHUNK_SHIFT) + 1 {
+        let slot = b.dir[c]; if slot == CHUNK_FULL { continue }; let chunk_lo = c << CHUNK_SHIFT
+        let (r_lo, r_hi) = (std.num.max(lo, chunk_lo) - chunk_lo, std.num.min(hi, chunk_lo + CHUNK_DOCS) - chunk_lo)
+        if r_lo == 0 && r_hi == CHUNK_DOCS { if slot == 0 { b.used.push(c.to_u32()) }; b.dir[c] = CHUNK_FULL; continue }
+        let (base, ws, wl) = (b.chunk_base(c, slot), r_lo >> 6, (r_hi - 1) >> 6)
+        let (left, right) = (std.u64.MAX << (r_lo & 63).to_u32(), std.u64.MAX >> (63 - ((r_hi - 1) & 63)).to_u32())
+        if ws == wl { b.chunks[base + ws] |= left & right } else {
+            b.chunks[base + ws] |= left; for m in ws + 1..wl { b.chunks[base + m] = std.u64.MAX }; b.chunks[base + wl] |= right
         }
     }
 }
-
-@overflow(wrap)
-priv fn copy_bit_ranges(ranges: Vec<Range>, from: BitSet, mut to: BitSet) {
+@overflow(wrap) priv fn copy_bit_ranges(ranges: Vec<Range>, from: BitSet, mut to: BitSet) {
     if from.dir.is_empty() { return }
     for r in ranges {
-        if r.from >= r.to { continue }
-        let lo = r.from.to_u64()
-        let hi = r.to.to_u64()
-        let c_start = lo >> CHUNK_SHIFT
-        let c_end = (hi - 1) >> CHUNK_SHIFT
-        for c in c_start..c_end + 1 {
+        if r.from >= r.to { continue }; let (lo, hi) = (r.from.to_u64(), r.to.to_u64())
+        for c in (lo >> CHUNK_SHIFT)..((hi - 1) >> CHUNK_SHIFT) + 1 {
             if c >= from.dir.len() { break }
-            let fslot = from.dir[c]
-            if fslot == 0 { continue }
-            let tslot = to.dir[c]
-            if tslot == CHUNK_FULL { continue }
+            let (fslot, tslot) = (from.dir[c], to.dir[c]); if fslot == 0 || tslot == CHUNK_FULL { continue }
             let chunk_lo = c << CHUNK_SHIFT
-            let r_lo = std.num.max(lo, chunk_lo) - chunk_lo
-            let r_hi = std.num.min(hi, chunk_lo + CHUNK_DOCS) - chunk_lo
-            if fslot == CHUNK_FULL {
-                to.mark_range((chunk_lo + r_lo).to_u32(), (chunk_lo + r_hi).to_u32())
-                continue
-            }
-            let fbase = (fslot.to_u64() - 1) * CHUNK_WORDS
-            let w_start = r_lo >> 6
-            let w_last = (r_hi - 1) >> 6
-            let any = for m in w_start..w_last + 1 { if from.chunks[fbase + m] != 0 { break true } } else { false }
-            if !any { continue }
-            let tbase = if tslot == 0 { to.alloc_chunk(c) } else { (tslot.to_u64() - 1) * CHUNK_WORDS }
-            for m in w_start..w_last + 1 { to.chunks[tbase + m] |= from.chunks[fbase + m] }
+            let (r_lo, r_hi) = (std.num.max(lo, chunk_lo) - chunk_lo, std.num.min(hi, chunk_lo + CHUNK_DOCS) - chunk_lo)
+            if fslot == CHUNK_FULL { to.mark_range((chunk_lo + r_lo).to_u32(), (chunk_lo + r_hi).to_u32()); continue }
+            let (fbase, ws, wl) = ((fslot.to_u64() - 1) * CHUNK_WORDS, r_lo >> 6, (r_hi - 1) >> 6)
+            if !for m in ws..wl + 1 { if from.chunks[fbase + m] != 0 { break true } } else { false } { continue }
+            let tbase = to.chunk_base(c, tslot); for m in ws..wl + 1 { to.chunks[tbase + m] |= from.chunks[fbase + m] }
         }
     }
 }
-
-@overflow(wrap)
-priv fn collect_chunk_word(chunk_lo: u64, w: u64, bits: u64, ranges: Vec<Range>, inside: bool, cap: u64, mut out: Vec<u32>) -> bool {
-    let word = bits
-    while word != 0 {
-        let doc = (chunk_lo + (w << 6) + word.trailing_zeros()).to_u32()
-        word &= word - 1
-        if inside && !in_ranges(ranges, doc) { continue }
-        if out.len() >= cap { return false }
-        out.push(doc)
-    }
-    true
-}
-
-/// Collects all entry IDs set in `src` (optionally intersected with `req` and `ranges`) up to `cap`.
-/// Returns `true` if every matching entry was collected, `false` if truncated or a full chunk could not be expanded cheaply.
-@overflow(wrap)
-priv fn collect_bitset_docs(src: BitSet, req: BitSet, use_req: bool, ranges: Vec<Range>, inside: bool, cap: u64, mut out: Vec<u32>) -> bool {
-    if src.dir.is_empty() { return true }
-    if use_req && req.dir.is_empty() { return true }
+@overflow(wrap) priv fn collect_bitset_docs(
+    src: BitSet, req: BitSet, use_req: bool, ranges: Vec<Range>, inside: bool, cap: u64, mut out: Vec<u32>,
+) -> bool {
+    if src.dir.is_empty() || (use_req && req.dir.is_empty()) { return true }
     for cu in src.used {
-        let c = cu.to_u64()
-        let sslot = src.dir[c]
-        if sslot == 0 { continue }
-        let chunk_lo = c << CHUNK_SHIFT
-        if sslot == CHUNK_FULL {
-            if !use_req { return false }
-            let mslot = req.dir[c]
-            if mslot == 0 { continue }
-            if mslot == CHUNK_FULL { return false }
-            let mbase = (mslot.to_u64() - 1) * CHUNK_WORDS
-            for w in 0..CHUNK_WORDS {
-                if !collect_chunk_word(chunk_lo, w, req.chunks[mbase + w], ranges, inside, cap, mut out) { return false }
-            }
-            continue
-        }
-        let sbase = (sslot.to_u64() - 1) * CHUNK_WORDS
-        let mslot = if use_req { req.dir[c] } else { CHUNK_FULL }
-        if mslot == 0 { continue }
+        let c = cu.to_u64(); let sslot = src.dir[c]; if sslot == 0 { continue }
+        let mslot = if use_req { req.dir[c] } else { CHUNK_FULL }; if mslot == 0 { continue }
+        if sslot == CHUNK_FULL && (!use_req || mslot == CHUNK_FULL) { return false }
+        let (chunk_lo, sbase) = (c << CHUNK_SHIFT, if sslot != CHUNK_FULL { (sslot.to_u64() - 1) * CHUNK_WORDS } else { 0 })
         let mbase = if use_req && mslot != CHUNK_FULL { (mslot.to_u64() - 1) * CHUNK_WORDS } else { 0 }
         for w in 0..CHUNK_WORDS {
-            let word = src.chunks[sbase + w]
-            if use_req && mslot != CHUNK_FULL { word &= req.chunks[mbase + w] }
-            if !collect_chunk_word(chunk_lo, w, word, ranges, inside, cap, mut out) { return false }
+            let word = if sslot == CHUNK_FULL { req.chunks[mbase + w] }
+                else if use_req && mslot != CHUNK_FULL { src.chunks[sbase + w] & req.chunks[mbase + w] } else { src.chunks[sbase + w] }
+            while word != 0 {
+                let doc = (chunk_lo + (w << 6) + word.trailing_zeros()).to_u32(); word &= word - 1
+                if inside && !in_ranges(ranges, doc) { continue }
+                if out.len() >= cap { return false }; out.push(doc)
+            }
         }
     }
     true
 }
 
-/// Zero-overhead sort for small/medium u64 vectors; avoids stdlib radix's 4096-bucket stack zeroing on small arrays.
-@inline
-priv fn sort_u64_fast(mut v: Vec<u64>) {
+/// Reusable per-worker search buffers.
+pub struct Searcher {
+    priv tokens: capillary.text.Tokens = capillary.text.Tokens.new(), priv words: Vec<Word> = Vec.with_capacity(32),
+    priv shorts: capillary.shorts.Shorts = capillary.shorts.Shorts.new(), priv forms: Vec<str> = Vec.with_capacity(16),
+    priv also: Vec<Also> = Vec.with_capacity(64), priv numbers: Vec<Number> = Vec.with_capacity(8),
+    priv ranges: Vec<Range> = Vec.with_capacity(64), priv lands: Vec<Range> = Vec.with_capacity(8),
+    priv code_lands: Vec<Range> = Vec.with_capacity(8), priv matches: BitSet = BitSet.new(),
+    priv addresses: BitSet = BitSet.new(), priv primary: BitSet = BitSet.new(), priv second: BitSet = BitSet.new(),
+    priv second_lists: Vec<u64> = Vec.with_capacity(16), priv addr_mask: u32 = 0, priv addr_done: u32 = 0,
+    priv addr_last: bool = false, priv match_word: u32 = NONE, priv match_done: u32 = 0, priv match_around: bool = false,
+    priv primary_lists: Vec<u64> = Vec.with_capacity(16), priv primary_flags: u8 = 0, priv only_typos_word: u32 = NONE,
+    priv min_standing: u16 = 0, priv parts: Vec<Part> = Vec.with_capacity(256), priv noted: Vec<Part> = Vec.with_capacity(256),
+    priv sorting: Vec<u64> = Vec.with_capacity(256), priv sorting2: Vec<u64> = Vec.with_capacity(256),
+    priv spare: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128), priv begun: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128),
+    pub hits: Vec<Hit> = Vec.with_capacity(32), priv hidden: Vec<(Hit, u32)> = Vec.with_capacity(32),
+    priv moving: Vec<Hit> = Vec.with_capacity(32), priv area: u64 = std.u64.MAX, priv area_fits: u32 = 0,
+    priv area_near: u32 = 0, priv area_typos: u32 = 0, priv area_part_mask: u32 = 0, priv area_part_val: bool = false,
+    priv penalty: i64 = 0, priv spelling: u64 = 0, priv accents: bool = false, priv last_in_name: bool = false,
+    priv needs_town: bool = false, priv sure_code: bool = false, priv left_out: bool = false, priv lost_street: bool = false,
+    priv places: u8 = EVERYWHERE, priv codes: u32 = 0, priv wrong_code: bool = false, priv five_digits: bool = false,
+    priv close_to: Option<Point> = .None, priv room: u64 = 0, pub looked_at: u64 = 0, pub cut_short: bool = false,
+    priv work: u64 = 0, priv started: u64 = 0, priv block: [u32; 64] = [0u32; 64],
+    priv marks1: Vec<u64> = Vec.with_capacity(32), priv marks2: Vec<u64> = Vec.with_capacity(32),
+    priv seed_items: Vec<u64> = Vec.with_capacity(256), priv seed_docs: Vec<u32> = Vec.with_capacity(128),
+    priv tmp_tokens: capillary.text.Tokens = capillary.text.Tokens.new(), priv around: Vec<Around> = Vec.with_capacity(32),
+    priv limits: Vec<(u32, Limit)> = Vec.with_capacity(64), priv block_at: u64 = std.u64.MAX,
+    priv group_places: capillary.index.PlaceBoxes = capillary.index.PlaceBoxes.none(), priv group_at: u64 = std.u64.MAX,
+    priv waiting: Vec<Waiting> = Vec.with_capacity(256), priv rough: Vec<Waiting> = Vec.with_capacity(512),
+    priv ready: Vec<Waiting> = Vec.with_capacity(256), priv turned: Vec<Waiting> = Vec.with_capacity(256),
+    priv common: Vec<Range> = Vec.with_capacity(256), priv blocks: Vec<u32> = Vec.with_capacity(128),
+    priv sieve: [u32; 1024] = [0u32; 1024], priv sieve_used: Vec<u16> = Vec.with_capacity(64), priv open_ended: u32 = 0,
+    priv unsure: u32 = 0, priv exactly: Vec<Range> = Vec.with_capacity(32), priv home: Vec<Range> = Vec.with_capacity(8),
+    priv allowed: u64 = MOST_WORK, priv near_scale: f64 = 0.0,
+    priv near_curve: NearCurve = NearCurve { far_pts: 500.0, far_half: 20_000.0, close_pts: 450.0, close_half: 1_500.0 },
+    priv cleaned: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128),
+    priv typed_tokens: capillary.text.Tokens = capillary.text.Tokens.new(), priv w_all: u32 = 0, priv w_last: u32 = 0,
+    priv w_fillers: u32 = 0, priv w_real: u64 = 0, priv w_ways: u32 = 0, priv w_telling: u32 = 0,
+    priv typo_hashes: Vec<u64> = Vec.with_capacity(32), priv saved_hits: Vec<Hit> = Vec.with_capacity(32),
+    priv blooms: capillary.index.Blooms = capillary.index.Blooms.empty(), priv bloom_terms: u64 = std.u64.MAX,
+    priv bloom_docs: u64 = std.u64.MAX, pub fetcher: capillary.paging.Fetcher = capillary.paging.Fetcher.new(),
+}
+pub fn Searcher.new() -> Searcher { Searcher {} }
+priv fn trim_vec<T>(mut v: Vec<T>) { if v.cap() > MOST_KEPT { v = [] } }
+priv fn invalidate_filters(mut s: Searcher) { s.addr_mask = 0; s.match_word = NONE; s.primary_lists.clear() }
+pub fn Searcher.tidy(mut s: Searcher) {
+    s.matches.tidy(); s.addresses.tidy(); s.primary.tidy(); s.second.tidy(); s.second_lists.clear(); invalidate_filters(mut s)
+    for i in 0..s.around.len() { trim_vec(mut s.around[i].ranges) }
+    trim_vec(mut s.sorting); trim_vec(mut s.sorting2); trim_vec(mut s.parts); trim_vec(mut s.noted); trim_vec(mut s.waiting)
+    trim_vec(mut s.rough); trim_vec(mut s.ready); trim_vec(mut s.turned); trim_vec(mut s.common); trim_vec(mut s.blocks)
+    trim_vec(mut s.ranges); trim_vec(mut s.seed_items); trim_vec(mut s.seed_docs)
+}
+
+@inline priv fn sort_u64_fast(mut v: Vec<u64>) {
     if v.len() <= 256 { capillary.index.sort_small(mut v) { a, b => a > b } } else { v.sort_u64() }
 }
-
-/// An entry as a range in `sorting`.
-@inline
-priv fn only(doc: u32) -> u64 { (doc.to_u64() << 32) | (doc.to_u64() + 1) }
-
-/// Longer lists are given back after a search. They are rare, but every worker would keep its longest for good.
-priv const MOST_KEPT: u64 = 8_192
-
-/// Call this after every search, when its answer is written.
-pub fn Searcher.tidy(mut s: Searcher) {
-    s.matches.tidy()
-    s.addresses.tidy()
-    s.primary.tidy()
-    s.second.tidy()
-    s.tidy_common()
+@inline priv fn only(doc: u32) -> u64 { (doc.to_u64() << 32) | (doc.to_u64() + 1) }
+@inline @overflow(wrap) priv fn bsearch(from: u64, to: u64, less: u64 -> bool) -> u64 {
+    let (lo, hi) = (from, to); while lo < hi { let mid = (lo + hi) / 2; if less(mid) { lo = mid + 1 } else { hi = mid } }; lo
 }
-
-priv fn Searcher.tidy_common(mut s: Searcher) {
-    s.second_lists.clear()
-    s.addr_mask = 0
-    s.match_word = NONE
-    s.primary_lists.clear()
-    for i in 0..s.around.len() {
-        if s.around[i].ranges.cap() > MOST_KEPT { s.around[i].ranges = [] }
-    }
-    if s.sorting.cap() > MOST_KEPT { s.sorting = [] }
-    if s.sorting2.cap() > MOST_KEPT { s.sorting2 = [] }
-    if s.parts.cap() > MOST_KEPT { s.parts = [] }
-    if s.noted.cap() > MOST_KEPT { s.noted = [] }
-    if s.waiting.cap() > MOST_KEPT { s.waiting = [] }
-    if s.rough.cap() > MOST_KEPT { s.rough = [] }
-    if s.ready.cap() > MOST_KEPT { s.ready = [] }
-    if s.turned.cap() > MOST_KEPT { s.turned = [] }
-    if s.common.cap() > MOST_KEPT { s.common = [] }
-    if s.blocks.cap() > MOST_KEPT { s.blocks = [] }
-    if s.ranges.cap() > MOST_KEPT { s.ranges = [] }
-    if s.seed_items.cap() > MOST_KEPT { s.seed_items = [] }
-    if s.seed_docs.cap() > MOST_KEPT { s.seed_docs = [] }
-}
-
-pub fn Searcher.new() -> Searcher {
-    Searcher {
-        tokens: capillary.text.Tokens.new(), words: Vec.with_capacity(32), shorts: capillary.shorts.Shorts.new(), forms: Vec.with_capacity(16), also: Vec.with_capacity(64), numbers: Vec.with_capacity(8), ranges: Vec.with_capacity(64), lands: Vec.with_capacity(8), code_lands: Vec.with_capacity(8), matches: BitSet.new(), addresses: BitSet.new(), primary: BitSet.new(), second: BitSet.new(), second_lists: Vec.with_capacity(16), addr_mask: 0, addr_done: 0, addr_last: false, match_word: NONE, match_done: 0, match_around: false, primary_lists: Vec.with_capacity(16), primary_flags: 0, only_typos_word: NONE, min_standing: 0, parts: Vec.with_capacity(256), noted: Vec.with_capacity(256), sorting: Vec.with_capacity(256), sorting2: Vec.with_capacity(256),
-        spare: std.bytes.Bytes.with_capacity(128), begun: std.bytes.Bytes.with_capacity(128), hits: Vec.with_capacity(32), hidden: Vec.with_capacity(32), moving: Vec.with_capacity(32), area: std.u64.MAX, area_fits: 0, area_near: 0, area_typos: 0, area_part_mask: 0, area_part_val: false,
-        penalty: 0, spelling: 0, accents: false, last_in_name: false, needs_town: false, sure_code: false, left_out: false, lost_street: false, places: EVERYWHERE, codes: 0, wrong_code: false, five_digits: false, close_to: Option.None, room: 0, looked_at: 0, cut_short: false, work: 0, started: 0,
-        block: [0u32; 64], marks1: Vec.with_capacity(32), marks2: Vec.with_capacity(32), seed_items: Vec.with_capacity(256), seed_docs: Vec.with_capacity(128), tmp_tokens: capillary.text.Tokens.new(), around: Vec.with_capacity(32), limits: Vec.with_capacity(64), block_at: std.u64.MAX, group_places: capillary.index.PlaceBoxes.none(), group_at: std.u64.MAX, waiting: Vec.with_capacity(256), rough: Vec.with_capacity(512), ready: Vec.with_capacity(256), turned: Vec.with_capacity(256), common: Vec.with_capacity(256), blocks: Vec.with_capacity(128), sieve: [0u32; 1024], sieve_used: Vec.with_capacity(64), open_ended: 0, unsure: 0, exactly: Vec.with_capacity(32), home: Vec.with_capacity(8), allowed: MOST_WORK, near_scale: 0.0, near_curve: NearCurve { far_pts: 500.0, far_half: 20_000.0, close_pts: 450.0, close_half: 1_500.0 }, cleaned: std.bytes.Bytes.with_capacity(128), typed_tokens: capillary.text.Tokens.new(),
-        w_all: 0, w_last: 0, w_fillers: 0, w_real: 0, w_ways: 0, w_telling: 0, typo_hashes: Vec.with_capacity(32), saved_hits: Vec.with_capacity(32), blooms: capillary.index.Blooms.empty(), bloom_terms: std.u64.MAX, bloom_docs: std.u64.MAX,
-        fetcher: capillary.paging.Fetcher.new(),
+priv fn merge_sorted_ranges(pairs: Vec<u64>, mut out: Vec<Range>) {
+    for pair in pairs {
+        let (from, to, n) = ((pair >> 32).to_u32(), (pair & 0xffff_ffff).to_u32(), out.len())
+        if n > 0 && from <= out[n - 1].to { out[n - 1].to = std.num.max(out[n - 1].to, to) } else { out.push(Range { from, to }) }
     }
 }
-
-/// So many points lost mean that something important does not fit.
-priv const MUCH_LOST: i64 = 600
+priv fn collect_code_lands(db: capillary.index.Db, codes: u8, filter: Vec<Range>, mut out: Vec<Range>) {
+    for i in 0..db.l.spans[capillary.index.COUNTRIES].len / (capillary.index.COUNTRY_WORDS * 4) {
+        let row = i * capillary.index.COUNTRY_WORDS
+        if code_shape(db.u32_at(capillary.index.COUNTRIES, row)) & codes == 0 { continue }
+        let land = Range { from: db.u32_at(capillary.index.COUNTRIES, row + 1), to: db.u32_at(capillary.index.COUNTRIES, row + 2) }
+        if filter.is_empty() || in_ranges(filter, land.from) { out.push(land) }
+    }
+    out.sort_unstable_by { (a: Range, b: Range) -> Ordering => a.from.cmp(b.from) }
+}
+priv fn retokenize_words(
+    db: capillary.index.Db, blooms: capillary.index.Blooms, text: [u8], unfinished: bool, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    s.tokens.clear(); capillary.text.tokenize(text, mut s.tokens); read_words(db, blooms, text, unfinished, mut s)
+}
 
 /// Leaves the best entries in `s.hits`, best first. Uses pre-loaded shared Bloom filters when supplied.
-pub fn search_with_blooms(db: capillary.index.Db, blooms: capillary.index.Blooms, asked: [u8], wish: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
+pub fn search_with_blooms(
+    db: capillary.index.Db, blooms: capillary.index.Blooms, asked: [u8], wish: Request, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
     answer(db, blooms, asked, wish, mut s)
-    // The last word of a whole address may be cut short, too. If little fits, it is worth a try.
     if !wish.finished || (!s.hits.is_empty() && s.hits[0].lost <= MUCH_LOST) { return }
-    let before = s.hits.clone()
-    let cut_short = s.cut_short
-    let looked_at = s.looked_at
-    answer(db, blooms, asked, Request { countries: wish.countries.clone(), osm_tags: clone_tags(wish.osm_tags), finished: false, ..wish }, mut s)
-    s.looked_at += looked_at
-    if !before.is_empty() && (s.hits.is_empty() || s.hits[0].lost >= before[0].lost) {
-        s.hits = move before
-        s.cut_short = cut_short
-    }
+    let (before, cut_short, looked_at) = (s.hits.clone(), s.cut_short, s.looked_at)
+    answer(db, blooms, asked, Request { finished: false, ..clone_req(wish) }, mut s); s.looked_at += looked_at
+    if !before.is_empty() && (s.hits.is_empty() || s.hits[0].lost >= before[0].lost) { s.hits = move before; s.cut_short = cut_short }
 }
-
 /// Leaves the best entries in `s.hits`, best first (lazily caches Bloom filters on `s`).
 pub fn search(db: capillary.index.Db, asked: [u8], wish: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
     if s.bloom_terms != db.l.terms || s.bloom_docs != db.l.docs {
-        s.bloom_terms = db.l.terms
-        s.bloom_docs = db.l.docs
-        s.blooms = capillary.index.Blooms.from_db(db)
+        s.bloom_terms = db.l.terms; s.bloom_docs = db.l.docs; s.blooms = capillary.index.Blooms.from_db(db)
     }
     let blooms = std.mem.replace(mut s.blooms, capillary.index.Blooms.empty())
-    search_with_blooms(db, blooms, asked, wish, mut s)
-    s.blooms = move blooms
+    search_with_blooms(db, blooms, asked, wish, mut s); s.blooms = move blooms
 }
 
-priv fn reset_answer(wish: Request, mut s: Searcher) {
-    s.cleaned.clear()
-    s.near_scale = if wish.near is .Some(p) { capillary.geo.lon_scale(p.lat) } else { 0.0 }
-    s.near_curve = near_curve(wish)
-    s.block_at = std.u64.MAX
-    s.group_at = std.u64.MAX
-    s.only_typos_word = NONE
-    s.min_standing = 0
-    s.second_lists.clear()
-    s.addr_mask = 0
-    s.match_word = NONE
-    s.primary_lists.clear()
-    s.hits.clear()
-    s.hidden.clear()
-    s.looked_at = 0
-    s.work = 0
-    s.started = std.perf.now_ns()
-    s.waiting.clear()
-    s.fetcher.begin(s.started)
-    s.cut_short = false
-    s.five_digits = false
-    s.penalty = 0
-    s.room = wish.limit + std.num.min(wish.limit + 2, SPARE)
-}
-
-priv fn try_unfinished(db: capillary.index.Db, blooms: capillary.index.Blooms, query: [u8], request: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
-    let last = s.words.len() - 1
-    if s.words[last].filler && s.tokens.len() == s.words.len() {
-        let price = s.words[last].price
-        s.words[last].filler = false
-        s.words[last].price = 0
-        s.last_in_name = true
-        collect(db, query, request, mut s)
-        s.last_in_name = false
-        s.words[last].filler = true
-        s.words[last].price = price
-    }
-    try_street_ending(db, blooms, query, request, mut s)
-    try_whole_word(db, query, request, mut s)
-}
-
-priv fn try_five_digit_house(db: capillary.index.Db, blooms: capillary.index.Blooms, query: [u8], request: Request, unfinished: bool, mut s: Searcher) needs { capillary.paging.Ahead } {
-    if request.whole_name || !has_five_digit(s) { return }
-    if !s.hits.is_empty() && s.hits[0].house != NONE { return }
-    // "15402 Admiral Baker Circle", "12408 18th Street, Oelwein 50662", "East 14th Place 13675, Aurora", "Sideroad 18 19000, Township of Brock"
-    let before_five = s.hits.clone()
-    s.five_digits = true
-    read_words(db, blooms, query, unfinished, mut s)
-    collect(db, query, request, mut s)
-    if s.hits.is_empty() && !s.numbers.is_empty() && s.numbers[0].first > 0 {
-        // In front of the street it would be the house, but here it may be a postcode.
-        if !before_five.is_empty() { s.hits = move before_five }
-        s.five_digits = false
-        read_words(db, blooms, query, unfinished, mut s)
-    }
-}
-
-priv fn try_mended_street(db: capillary.index.Db, blooms: capillary.index.Blooms, query: [u8], request: Request, unfinished: bool, mut s: Searcher) needs { capillary.paging.Ahead } {
-    if !poor(s) { return }
-    let mended = std.bytes.Bytes.new()
-    if !mend_street(db, query, mut s.tmp_tokens, mut mended) { return }
-    s.tokens.clear()
-    capillary.text.tokenize(mended, mut s.tokens)
-    read_words(db, blooms, mended, unfinished, mut s)
-    s.penalty = capillary.rank.TYPO_PENALTY.to_i64()
-    collect(db, mended, request, mut s)
-    if poor(s) { try_typos(db, blooms, mended, request, mut s) }
-    if s.hits.is_empty() { try_most_words(db, mended, request, mut s) }
-    s.penalty = 0
-    s.tokens.clear()
-    capillary.text.tokenize(query, mut s.tokens)
-    read_words(db, blooms, query, unfinished, mut s)
-}
-
-priv fn try_begun_or_obscure_typos(db: capillary.index.Db, blooms: capillary.index.Blooms, query: [u8], request: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
-    // Require >= 6 letters and a famous place so short town prefixes ("Ashai", "Avar", "Gièv", "Sandav")
-    // are not overridden by unrelated whole-word typos.
-    let last_letters = capillary.text.letters(s.tokens.token(s.words.len() - 1))
-    let begun = only_begun(s.hits) && s.tokens.len() == s.words.len() && last_letters >= 6
-        && !(request.near is .Some(_) && !s.hits.is_empty() && s.hits[0].score >= 1400)
-    let obscure = is_obscure(db, request, s)
-    if !begun && !obscure { return }
-    let first_word = if obscure { 0 } else { s.words.len() - 1 }
-    let famous_only = !request.full_scan
-    if !add_typos_ex(db, blooms, query, first_word, false, famous_only, mut s) { return }
-    s.saved_hits.clear()
-    for h in s.hits { s.saved_hits.push(h) }
-    if begun && !obscure && !s.cut_short && !request.full_scan { s.only_typos_word = first_word.to_u32() }
-    if famous_only { s.min_standing = capillary.rank.importance_points(capillary.rank.FAMOUS).to_u16() }
-    collect(db, query, request, mut s)
-    s.only_typos_word = NONE
-    s.min_standing = 0
-    if s.hits.is_empty() || db.entry(s.hits[0].doc).importance < capillary.rank.FAMOUS {
-        std.mem.swap(mut s.hits, mut s.saved_hits)
-    }
-}
-
-priv fn try_fuzzy_fallbacks(db: capillary.index.Db, blooms: capillary.index.Blooms, query: [u8], request: Request, unfinished: bool, mut s: Searcher) needs { capillary.paging.Ahead } {
+priv fn try_fuzzy_fallbacks(
+    db: capillary.index.Db, blooms: capillary.index.Blooms, query: [u8], request: Request, unfinished: bool, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
     if s.hits.is_empty() || s.hits[0].missed || s.hits[0].loose { try_other_code(db, query, request, mut s) }
-    try_mended_street(db, blooms, query, request, unfinished, mut s)
+    if poor(s) {
+        let mended = std.bytes.Bytes.new()
+        if mend_street(db, query, mut s.tmp_tokens, mut mended) {
+            retokenize_words(db, blooms, mended, unfinished, mut s); s.penalty = capillary.rank.TYPO_PENALTY.to_i64()
+            collect(db, mended, request, mut s)
+            if poor(s) { try_typos(db, blooms, mended, request, mut s) }
+            if s.hits.is_empty() { try_most_words(db, mended, request, mut s) }
+            s.penalty = 0; retokenize_words(db, blooms, query, unfinished, mut s)
+        }
+    }
     let with_typos = poor(s)
-    if with_typos {
-        try_typos(db, blooms, query, request, mut s)
-    } else {
-        try_begun_or_obscure_typos(db, blooms, query, request, mut s)
+    if with_typos { try_typos(db, blooms, query, request, mut s) } else {
+        let begun = only_begun(s.hits) && s.tokens.len() == s.words.len()
+            && capillary.text.letters(s.tokens.token(s.words.len() - 1)) >= 6
+            && !(request.near is .Some(_) && !s.hits.is_empty() && s.hits[0].score >= 1400)
+        let obscure = is_obscure(db, request, s)
+        let (first_word, famous_only) = (if obscure { 0 } else { s.words.len() - 1 }, !request.full_scan)
+        if (begun || obscure) && add_typos_ex(db, blooms, query, first_word, false, famous_only, mut s) {
+            s.saved_hits.clear(); for h in s.hits { s.saved_hits.push(h) }
+            if begun && !obscure && !s.cut_short && !request.full_scan { s.only_typos_word = first_word.to_u32() }
+            if famous_only { s.min_standing = capillary.rank.importance_points(capillary.rank.FAMOUS).to_u16() }
+            collect(db, query, request, mut s); s.only_typos_word = NONE; s.min_standing = 0
+            if s.hits.is_empty() || db.entry(s.hits[0].doc).importance < capillary.rank.FAMOUS {
+                std.mem.swap(mut s.hits, mut s.saved_hits)
+            }
+        }
     }
     if s.hits.is_empty() || s.hits[0].missed || s.hits[0].loose { try_other_town(db, query, request, mut s) }
     if s.hits.is_empty() || (with_typos && s.hits[0].missed) { try_other_code(db, query, request, mut s) }
     if s.hits.is_empty() || s.hits[0].score < capillary.rank.NO_ANSWER { try_most_words(db, query, request, mut s) }
 }
 
-priv fn answer(db: capillary.index.Db, blooms: capillary.index.Blooms, asked: [u8], wish: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
-    reset_answer(wish, mut s)
-    s.tokens.clear()
-    capillary.text.tokenize(asked, mut s.tokens)
+priv fn answer(
+    db: capillary.index.Db, blooms: capillary.index.Blooms, asked: [u8], wish: Request, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    s.cleaned.clear(); s.near_scale = if wish.near is .Some(p) { capillary.geo.lon_scale(p.lat) } else { 0.0 }
+    s.near_curve = near_curve(wish); s.block_at = std.u64.MAX; s.group_at = std.u64.MAX; s.only_typos_word = NONE
+    s.min_standing = 0; s.second_lists.clear(); invalidate_filters(mut s); s.hits.clear(); s.hidden.clear(); s.waiting.clear()
+    s.looked_at = 0; s.work = 0; s.started = std.perf.now_ns(); s.fetcher.begin(s.started); s.cut_short = false
+    s.five_digits = false; s.penalty = 0; s.room = wish.limit + std.num.min(wish.limit + 2, SPARE)
+    s.tokens.clear(); capillary.text.tokenize(asked, mut s.tokens)
     let use_cleaned = !wish.whole_name && capillary.tidy.clean(asked, s.tokens, mut s.cleaned)
-    let typed = if use_cleaned { s.cleaned.view_of() } else { asked }
-    let request = Request { countries: wish.countries.clone(), osm_tags: clone_tags(wish.osm_tags), ..wish }
+    let (typed, request) = (if use_cleaned { s.cleaned.view_of() } else { asked }, clone_req(wish))
     let query = std.bytes.trim_ascii(typed)
-    s.spelling = capillary.rank.spelling_points(query)
-    s.accents = !std.bytes.is_ascii(query)
-    if use_cleaned || query.len() != asked.len() {
-        s.tokens.clear()
-        capillary.text.tokenize(query, mut s.tokens)
-    }
+    s.spelling = capillary.rank.spelling_points(query); s.accents = !std.bytes.is_ascii(query)
+    if use_cleaned || query.len() != asked.len() { s.tokens.clear(); capillary.text.tokenize(query, mut s.tokens) }
     if s.tokens.len() == 0 || db.l.docs == 0 { return }
     find_lands(db, request.countries, mut s.lands)
     if s.home.is_empty() { find_lands(db, [0x6465u32, 0x6174, 0x6368], mut s.home) }
     if !request.countries.is_empty() && s.lands.is_empty() { return }
     if s.lands.len() == 1 && s.lands[0].from == 0 && s.lands[0].to.to_u64() == db.l.docs { s.lands.clear() }
-    let unfinished = !request.whole_name && !request.finished && s.tokens.to_at(s.tokens.len() - 1) == typed.len() - lead_blank(typed)
+    let unfinished = !request.whole_name && !request.finished
+        && s.tokens.to_at(s.tokens.len() - 1) == typed.len() - lead_blank(typed)
     read_words(db, blooms, query, unfinished, mut s)
-    if !kind_wanted(wish, capillary.dump.KIND_STREET) && kind_wanted(wish, capillary.dump.KIND_HOUSE) && (!s.numbers.is_empty() || wish.houses) {
-        request.kinds |= 1u32 << capillary.dump.KIND_STREET.to_u32()
-        s.room += request.limit
+    if !kind_wanted(wish, capillary.dump.KIND_STREET) && kind_wanted(wish, capillary.dump.KIND_HOUSE)
+        && (!s.numbers.is_empty() || wish.houses) {
+        request.kinds |= 1u32 << capillary.dump.KIND_STREET.to_u32(); s.room += request.limit
     }
-    collect(db, query, request, mut s)
-    try_without_title(db, query, request, mut s)
-    if unfinished { try_unfinished(db, blooms, query, request, mut s) }
-    try_five_digit_house(db, blooms, query, request, unfinished, mut s)
+    collect(db, query, request, mut s); try_without_title(db, query, request, mut s)
+    if unfinished {
+        let last = s.words.len() - 1
+        if s.words[last].filler && s.tokens.len() == s.words.len() {
+            let price = s.words[last].price
+            s.words[last].filler = false; s.words[last].price = 0; s.last_in_name = true
+            collect(db, query, request, mut s); s.last_in_name = false; s.words[last].filler = true; s.words[last].price = price
+        }
+        try_street_ending(db, blooms, query, request, mut s); try_whole_word(db, query, request, mut s)
+    }
+    if !request.whole_name && has_five_digit(s) && (s.hits.is_empty() || s.hits[0].house == NONE) {
+        let before_five = s.hits.clone()
+        s.five_digits = true; read_words(db, blooms, query, unfinished, mut s); collect(db, query, request, mut s)
+        if s.hits.is_empty() && !s.numbers.is_empty() && s.numbers[0].first > 0 {
+            if !before_five.is_empty() { s.hits = move before_five }
+            s.five_digits = false; read_words(db, blooms, query, unfinished, mut s)
+        }
+    }
     if !request.whole_name && s.numbers.is_empty() && (s.hits.is_empty() || s.hits[0].place.kind == capillary.dump.KIND_STREET) {
         try_spoken_number(db, blooms, query, request, unfinished, mut s)
     }
-    if if request.whole_name { s.hits.is_empty() } else { poor(s) } { try_other_spaces(db, blooms, query, request, unfinished, mut s) }
+    if (if request.whole_name { s.hits.is_empty() } else { poor(s) }) {
+        try_other_spaces(db, blooms, query, request, unfinished, mut s)
+    }
     if !request.whole_name { try_fuzzy_fallbacks(db, blooms, query, request, unfinished, mut s) }
-    whole_name_first(typed.len(), request.near is .Some(_), mut s)
+    if typed.len() >= 4 && !s.hits.is_empty() && s.hits[0].begun {
+        for i in 1..s.hits.len() {
+            let kind = s.hits[i].place.kind
+            if !s.hits[i].whole || kind < capillary.dump.KIND_LOCALITY || kind == capillary.dump.KIND_OTHER { continue }
+            if request.near is .Some(_) && s.hits[0].score - s.hits[i].score > 100 { continue }
+            let k = i; while k > 0 { s.hits.swap(k, k - 1); k -= 1 }; break
+        }
+    }
     if s.tokens.len() > MAX_WORDS { s.cut_short = true }
-    if offers_houses(wish) { show_pieces_with_houses(db, mut s) }
-    if !kind_wanted(wish, capillary.dump.KIND_STREET) { drop_streets(db, offers_houses(wish), mut s) }
+    if offers_houses(wish) {
+        for i in 0..s.hits.len() {
+            let hit = s.hits[i]
+            if hit.place.kind != capillary.dump.KIND_STREET || hit.house != NONE || hit.missed
+                || db.entry(hit.doc).houses > 0 { continue }
+            let best = std.i64.MIN
+            for pair in s.hidden {
+                if pair.1 == hit.doc && pair.0.score > best && db.entry(pair.0.doc).houses > 0 {
+                    best = pair.0.score; s.hits[i] = Hit { score: hit.score, ..pair.0 }
+                }
+            }
+        }
+    }
+    if !kind_wanted(wish, capillary.dump.KIND_STREET) {
+        let offered = offers_houses(wish); s.moving.clear()
+        for hit in s.hits {
+            let bare = hit.place.kind == capillary.dump.KIND_STREET && hit.house == NONE && hit.estimate is .None
+            if !bare || (offered && !hit.missed && db.entry(hit.doc).houses > 0) { s.moving.push(hit) }
+        }
+        s.hits.clear(); for hit in s.moving { s.hits.push(hit) }; s.moving.clear()
+    }
     if offers_houses(wish) { show_houses(db, wish, mut s) }
-    find_leads(mut s)
-    if s.hits.len() > request.limit { s.hits.truncate(request.limit) }
-}
-
-/// A lead of more points than this says no more.
-pub const CLEAR_LEAD: i64 = 400
-/// Hits nearer than this mean the same place.
-priv const ELSEWHERE_METRES: f64 = 1000.0
-
-/// How far every hit is ahead of the best one somewhere else.
-priv fn find_leads(mut s: Searcher) {
     for i in 0..s.hits.len() {
-        let a = s.hits[i]
-        let lead = CLEAR_LEAD
+        let (a, lead) = (s.hits[i], CLEAR_LEAD)
         for k in 0..s.hits.len() {
             let b = s.hits[k]
-            if k == i || a.score - b.score >= lead { continue }
-            if capillary.geo.distance(a.place.lat, a.place.lon, b.place.lat, b.place.lon) > ELSEWHERE_METRES { lead = a.score - b.score }
+            if k != i && a.score - b.score < lead
+                && capillary.geo.distance(a.place.lat, a.place.lon, b.place.lat, b.place.lon) > ELSEWHERE_METRES {
+                lead = a.score - b.score
+            }
         }
         s.hits[i].lead = lead
     }
+    if s.hits.len() > request.limit { s.hits.truncate(request.limit) }
 }
-
-/// If a piece of a street has no houses, the next best piece that has some takes its place.
-priv fn show_pieces_with_houses(db: capillary.index.Db, mut s: Searcher) {
-    for i in 0..s.hits.len() {
-        let hit = s.hits[i]
-        if hit.place.kind != capillary.dump.KIND_STREET || hit.house != NONE || hit.missed || db.entry(hit.doc).houses > 0 { continue }
-        let best = std.i64.MIN
-        for pair in s.hidden {
-            if pair.1 != hit.doc || pair.0.score <= best || db.entry(pair.0.doc).houses == 0 { continue }
-            best = pair.0.score
-            s.hits[i] = Hit { score: hit.score, ..pair.0 }
-        }
-    }
-}
-
-/// Takes out the streets without a house, or if houses are `offered` in their place only those that have none.
-priv fn drop_streets(db: capillary.index.Db, offered: bool, mut s: Searcher) {
-    s.moving.clear()
-    for hit in s.hits {
-        let bare = hit.place.kind == capillary.dump.KIND_STREET && hit.house == NONE && hit.estimate is .None
-        if !bare || (offered && !hit.missed && db.entry(hit.doc).houses > 0) { s.moving.push(hit) }
-    }
-    s.hits.clear()
-    for hit in s.moving { s.hits.push(hit) }
-    s.moving.clear()
-}
-
-/// "Linn" is a part of Krefeld and the beginning of the town of Linnich. If the first answer is only a beginning
-/// but some place has exactly the typed name, the best such place goes first. The others keep their order.
-priv fn whole_name_first(typed: u64, has_near: bool, mut s: Searcher) {
-    if typed < 4 || s.hits.is_empty() || !s.hits[0].begun { return }
-    for i in 1..s.hits.len() {
-        let kind = s.hits[i].place.kind
-        let settlement = kind >= capillary.dump.KIND_LOCALITY && kind != capillary.dump.KIND_OTHER
-        if !s.hits[i].whole || !settlement { continue }
-        if has_near && s.hits[0].score - s.hits[i].score > 100 { continue }
-        let k = i
-        while k > 0 {
-            s.hits.swap(k, k - 1)
-            k -= 1
-        }
-        return
-    }
-}
-

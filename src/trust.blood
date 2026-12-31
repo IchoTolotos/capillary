@@ -1,10 +1,6 @@
-/// How likely the answer is the place that was meant.
-///
-/// The numbers are measured, not guessed: of 9,800 addresses copied from websites and from official registers, how many answers of each kind lay
-/// within a kilometre of the truth. Others, of which nothing was used here, confirmed them: docs/results.md.
+/// Empirically calibrated answer confidence (9,800 ground-truth addresses; see docs/results.md).
 namespace capillary.trust
 
-/// A curve through points, straight in between.
 priv fn curve(x: i64, points: [(i64, f64)]) -> f64 {
     if x <= points[0].0 { return points[0].1 }
     for i in 1..points.len() {
@@ -14,43 +10,25 @@ priv fn curve(x: i64, points: [(i64, f64)]) -> f64 {
     points[points.len() - 1].1
 }
 
-/// In percent, from 0 to 99.
+/// Confidence in percent (0..=99).
 pub fn percent(hit: capillary.search.Hit) -> u64 {
-    // The best that this kind of answer reaches.
     let best = if hit.house != capillary.search.NONE { 0.99 }
         else if hit.estimate is .Some(_) { 0.95 }
-        // Somewhere on the street.
         else if hit.closest != capillary.search.NONE || hit.missed { 0.88 }
-        // The middle of a postcode.
-        else if hit.middle is .Some(_) { 0.4 }
-        else { 0.95 }
-    // Another place fits better.
-    if hit.lead < 0 { return whole(best * 0.35 * curve(-hit.lead, [(0, 1.0), (200, 0.0)])) }
-    // Another place fits nearly as well.
-    let sure = best * curve(hit.lead, [(0, 0.35), (20, 0.75), (80, 0.9), (capillary.search.CLEAR_LEAD, 1.0)])
-    // Words were left out, misspelled or do not fit.
-    sure = sure * curve(hit.lost, [(0, 1.0), (300, 0.9), (600, 0.8), (1000, 0.7), (3000, 0.5)])
-    // Much does not fit, and there are others like it.
+        else if hit.middle is .Some(_) { 0.4 } else { 0.95 }
+    if hit.lead < 0 { return ((best * 0.35f64 * curve(-hit.lead, [(0, 1.0), (200, 0.0)])) * 100.0 + 0.5).to_u64() }
+    let sure = best
+        * curve(hit.lead, [(0, 0.35), (20, 0.75), (80, 0.9), (capillary.search.CLEAR_LEAD, 1.0)])
+        * curve(hit.lost, [(0, 1.0), (300, 0.9), (600, 0.8), (1000, 0.7), (3000, 0.5)])
     if hit.lost > 600 { sure = sure * hit.lead.to_f64() / capillary.search.CLEAR_LEAD.to_f64() }
-    whole(sure)
+    (sure * 100.0 + 0.5).to_u64()
 }
 
-priv fn whole(x: f64) -> u64 { (x * 100.0 + 0.5).to_u64() }
-
 test "the less fits and the more others there are, the less sure" {
-    let hit = capillary.search.Hit { score: 0, doc: 0, house: 0, name: 0, lost: 0, lead: capillary.search.CLEAR_LEAD }
+    let (hit, last) = (capillary.search.Hit { score: 0, doc: 0, house: 0, name: 0, lost: 0, lead: capillary.search.CLEAR_LEAD }, 99u64)
     assert percent(hit) == 99
-    let last = percent(hit)
-    for lost in [100i64, 300, 700, 1500, 5000] {
-        let now = percent(capillary.search.Hit { lost, ..hit })
-        assert now < last
-        last = now
-    }
+    for lost in [100i64, 300, 700, 1500, 5000] { let n = percent(capillary.search.Hit { lost, ..hit }); assert n < last; last = n }
     last = 99
-    for lead in [100i64, 30, 0, -50, -150] {
-        let now = percent(capillary.search.Hit { lead, ..hit })
-        assert now < last
-        last = now
-    }
+    for lead in [100i64, 30, 0, -50, -150] { let n = percent(capillary.search.Hit { lead, ..hit }); assert n < last; last = n }
     assert percent(capillary.search.Hit { lead: -400, ..hit }) == 0
 }

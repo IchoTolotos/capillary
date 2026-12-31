@@ -1,358 +1,161 @@
 /// Reads the query string of a request. Anything unknown or malformed is an error, never a guess.
 namespace capillary.params
 
-pub enum BadRequest {
-    Unknown { name: str },
-    Invalid { name: str },
-    Missing { name: str },
-}
-
-pub struct Params {
-    pub query: std.bytes.Bytes,
-    /// Asks only where this postcode is, in the one country of the request.
-    pub postcode: std.bytes.Bytes,
-    pub request: capillary.search.Request,
-}
-
+@derive(std.Eq)
+pub enum BadRequest { Unknown { name: str }, Invalid { name: str }, Missing { name: str } }
+pub struct Params { pub query: std.bytes.Bytes, pub postcode: std.bytes.Bytes, pub request: capillary.search.Request }
 pub fn Params.new() -> Params {
     Params { query: std.bytes.Bytes.with_capacity(128), postcode: std.bytes.Bytes.new(), request: capillary.search.Request {} }
 }
-
-/// Reusable scratch buffers so parsing one HTTP request allocates nothing.
-pub struct Scratch {
-    priv parts: Vec<std.bytes.Bytes>,
-    priv value: std.bytes.Bytes,
-}
-
+pub struct Scratch { priv parts: Vec<std.bytes.Bytes>, priv value: std.bytes.Bytes }
 pub fn Scratch.new() -> Scratch {
     Scratch { parts: [std.bytes.Bytes.new() for _i in 0..8], value: std.bytes.Bytes.with_capacity(128) }
 }
-
-/// What is asked. `Typing` completes the last word, `Address` takes a whole address, as one text or part by part.
 @derive(Copy, std.Eq)
 pub enum Ask { Typing, Address, Point }
-
-/// Enough for 200 characters; some scripts need three bytes for each.
 priv const LONGEST_QUERY: u64 = 800
 
+priv fn inv(name: str) -> BadRequest { BadRequest.Invalid { name: name.clone() } }
+priv fn index_of(s: [u8], names: [view str]) -> Option<u64> {
+    for i in 0..names.len() { if std.bytes.eq(s, names[i]) { return .Some(i) } }; .None
+}
 /// Decodes `%41` and `+`. Fails on broken escapes and on text that is not UTF-8.
-priv fn decode(raw: [u8], name: str, mut out: std.bytes.Bytes) fails { BadRequest } {
-    out.clear()
-    out.resize(raw.len(), 0u8)
-    let n = std.enc.percent_decode_form_into(raw, mut out.slice_mut(0, raw.len())) catch {
-        std.Malformed { .. } => {
-            out.clear()
-            fail BadRequest.Invalid { name: name.clone() }
-        },
+priv fn decode(raw: [u8], name: str, mut out: std.bytes.Bytes) -> [u8] from { out } fails { BadRequest } {
+    out.clear(); out.resize(raw.len(), 0u8)
+    let .Ok(n) = try std.enc.percent_decode_form_into(raw, mut out.slice_mut(0, raw.len())) else { out.clear(); fail inv(name) }
+    out.truncate(n); if !(try std.bytes.validate_utf8(out)).is_ok() { fail inv(name) }; out.view_of()
+}
+priv fn bounded_f64(val: [u8], name: str, lo: f64, hi: f64) -> f64 fails { BadRequest } {
+    let .Ok(x) = try std.num.parse_f64_bytes(std.bytes.trim_ascii(val)) else { fail inv(name) }
+    if !std.f64.is_finite(x) || x < lo || x > hi { fail inv(name) }; x
+}
+priv fn angle(s: [u8], n: str, m: f64) -> i32 fails { BadRequest } { capillary.dump.degrees(bounded_f64(s, n, -m, m)?) }
+priv fn country(v: [u8]) -> Option<u32> {
+    if v.len() != 2 { return .None }
+    let (a, b) = (std.text.ascii_lower(v[0]), std.text.ascii_lower(v[1]))
+    if a < 'a' || a > 'z' || b < 'a' || b > 'z' { .None } else { .Some((a.to_u32() << 8) | b.to_u32()) }
+}
+priv fn parse_flag(s: [u8], name: str) -> bool fails { BadRequest } {
+    if capillary.text.is_one_of(s, ["1", "true"]) { true } else if capillary.text.is_one_of(s, ["0", "false"]) { false }
+    else { fail inv(name) }
+}
+priv fn add_country(piece: [u8], name: str, mut countries: Vec<u32>) fails { BadRequest } {
+    let .Some(code) = country(piece) else { fail inv(name) }; if !countries.contains(code) { countries.push(code) }
+}
+priv fn add_filter(raw: [u8], name: str, qsf: bool, mut out: Vec<capillary.search.TagFilter>) fails { BadRequest } {
+    let s = std.bytes.trim_ascii(raw); if s.is_empty() { fail inv(name) }
+    let neg = s[0] == '!' || (qsf && s[0] == '-'); let body = if neg { s[1..s.len()] } else { s }
+    let c = body.find_byte(0, body.len(), ':'); let empty = body[0..0]
+    let (l, r) = (body[0..c], if c < body.len() { body[c + 1..body.len()] } else { empty })
+    if (!qsf && l.is_empty() && r.is_empty()) || (qsf && (c >= body.len() || r.is_empty())) { fail inv(name) }
+    let (k, v) = if !qsf { (l, r) } else if std.bytes.eq(l, b"osm_key") { (r, empty) }
+        else if std.bytes.eq(l, b"osm_value") { (empty, r) } else { return }
+    out.push(capillary.search.TagFilter { key: std.text.from_utf8_lossy(k), val: std.text.from_utf8_lossy(v), negate: neg })
+}
+priv fn read_box(s: [u8]) -> capillary.dump.Bounds fails { BadRequest } {
+    let (v, at): ([i32; 4], u64) = ([0, 0, 0, 0], 0)
+    for i in 0..4 {
+        if at > s.len() { fail inv("bbox") }
+        let end = s.find_byte(at, s.len(), ',')
+        v[i] = angle(s[at..end], "bbox", if i % 2 == 0 { 180.0 } else { 90.0 })?; at = end + 1
     }
-    out.truncate(n)
-    try { std.bytes.validate_utf8(out)? } catch { std.Malformed { .. } => fail BadRequest.Invalid { name: name.clone() } }
+    if at <= s.len() { fail inv("bbox") }
+    let (w, s0, e, n) = (std.num.min(v[0], v[2]), std.num.min(v[1], v[3]), std.num.max(v[0], v[2]), std.num.max(v[1], v[3]))
+    capillary.dump.Bounds { west: w, south: s0, east: e, north: n }
 }
 
-/// A decimal number of degrees within `-most..=most`.
-priv fn angle(s: [u8], name: str, most: f64) -> i32 fails { BadRequest } {
-    let x = std.num.parse_f64_bytes(std.bytes.trim_ascii(s)) ?? 1.0e9
-    if !std.f64.is_finite(x) || x < -most || x > most { fail BadRequest.Invalid { name: name.clone() } }
-    capillary.dump.degrees(x)
-}
-
-priv fn kind_bit(s: [u8]) -> Option<u32> {
-    let names: [view str; 8] = ["house", "street", "locality", "district", "city", "county", "state", "country"]
-    if std.bytes.eq(s, b"other") { return .Some((1u32 << capillary.dump.KIND_OTHER.to_u32()) | (1u32 << capillary.dump.KIND_REGION.to_u32())) }
-    for i in 0..8 { if std.bytes.eq(s, names[i]) { return .Some(1u32 << i.to_u32()) } }
-    .None
-}
-
-/// "DE" in lower case as one number.
-priv fn country(value: [u8]) -> Option<u32> {
-    if value.len() != 2 { return .None }
-    let a = std.text.ascii_lower(value[0])
-    let b = std.text.ascii_lower(value[1])
-    if a < 'a' || a > 'z' || b < 'a' || b > 'z' { return .None }
-    .Some((a.to_u32() << 8) | b.to_u32())
+priv fn apply_param(
+    key: [u8], coded: [u8], ask: Ask, mut lat: Option<i32>, mut lon: Option<i32>, mut s: Scratch, mut p: Params,
+) fails { BadRequest } {
+    if ask == Ask.Address {
+        let fields: [view str; 8] = ["street", "housenumber", "district", "postcode", "city", "county", "state", "country"]
+        let fidx = if std.bytes.eq(key, b"postalcode") { Option.Some(3u64) } else { index_of(key, fields) }
+        if fidx is .Some(i) {
+            let text = std.bytes.trim_ascii(decode(coded, std.text.from_utf8_lossy(key), mut s.value)?)
+            s.parts[i].clear()
+            if i == 7 && country(text) is .Some(c) { p.request.countries.push(c) } else { s.parts[i].push_bytes(text) }; return
+        }
+    }
+    let keys: [view str; 20] = [
+        "limit", "lang", "lat", "lon", "layer", "osm_tag", "radius", "distance_sort", "query_string_filter",
+        "q", "postcode", "zoom", "location_bias_scale", "dedupe", "debug", "countrycode", "countrycodes", "bbox", "houses", "match",
+    ]
+    let .Some(idx) = index_of(key, keys) else { fail BadRequest.Unknown { name: std.text.from_utf8_lossy(key) } }
+    let ok = idx < 6 || (idx < 9 && ask == Ask.Point) || (idx == 10 && ask == Ask.Typing)
+        || (idx >= 9 && idx != 10 && ask != Ask.Point)
+    if !ok { fail BadRequest.Unknown { name: std.text.from_utf8_lossy(key) } }
+    let name = keys[idx]
+    if idx == 9 { if decode(coded, name, mut p.query)?.len() > LONGEST_QUERY { fail inv(name) }; return }
+    if idx == 10 { let v = decode(coded, name, mut p.postcode)?
+        if std.bytes.trim_ascii(v).is_empty() || v.len() > 20 { fail inv(name) }; return }
+    let v = decode(coded, name, mut s.value)?
+    match idx {
+        0 => { let parsed: Option<u64> = try std.num.parse_u64(s.value.to_str() ?? "")
+            let .Some(n) = parsed else { fail inv(name) }; p.request.limit = if n == 0 { 1 } else { std.num.min(n, 50) } },
+        1 => if index_of(v, ["default", "de", "en", "fr", "it"]) is .Some(l) { p.request.lang = l } else { fail inv(name) },
+        2 => lat = .Some(angle(v, name, 90.0)?),
+        3 => lon = .Some(angle(v, name, 180.0)?),
+        4 => { let kinds: [view str; 8] = ["house", "street", "locality", "district", "city", "county", "state", "country"]
+            if std.bytes.eq(v, b"other") {
+                p.request.kinds |= (1u32 << capillary.dump.KIND_OTHER.to_u32()) | (1u32 << capillary.dump.KIND_REGION.to_u32())
+            } else if index_of(v, kinds) is .Some(i) { p.request.kinds |= 1u32 << i.to_u32() } else { fail inv(name) } },
+        5 => add_filter(v, name, false, mut p.request.osm_tags)?,
+        6 => { let x = bounded_f64(v, name, 0.0, std.f64.MAX)?; if x == 0.0 { fail inv(name) }
+            p.request.radius_m = std.num.clamp(x * 1_000.0, 1.0, 50_000.0) },
+        7 => p.request.distance_sort = parse_flag(v, name)?,
+        8 => add_filter(v, name, true, mut p.request.osm_tags)?,
+        11 => p.request.zoom = .Some(bounded_f64(v, name, 0.0, 24.0)?.to_u8()),
+        12 => p.request.bias_scale = bounded_f64(v, name, 0.0, 10.0)?,
+        13 => p.request.dedupe = parse_flag(v, name)?,
+        14 => p.request.debug = parse_flag(v, name)?,
+        15 => add_country(v, name, mut p.request.countries)?,
+        16 => { let at: u64 = 0; while at < v.len() {
+            let end = v.find_byte(at, v.len(), ','); let piece = std.bytes.trim_ascii(v[at..end]); at = end + 1
+            if !piece.is_empty() { add_country(piece, name, mut p.request.countries)? }
+        } },
+        17 => p.request.box = .Some(read_box(v)?),
+        18 => { if !std.bytes.eq(v, b"1") { fail inv(name) }; p.request.houses = true },
+        _ => { if !std.bytes.eq(v, b"name") { fail inv(name) }; p.request.whole_name = true },
+    }
 }
 
 pub fn read(raw: [u8], ask: Ask) -> Params fails { BadRequest } {
-    let scratch = Scratch.new()
-    let p = Params.new()
-    read_into(raw, ask, mut scratch, mut p)?
-    p
+    let (s, p) = (Scratch.new(), Params.new()); read_into(raw, ask, mut s, mut p)?; p
 }
 
-priv fn reset_params(ask: Ask, mut scratch: Scratch, mut p: Params) {
-    for i in 0..8 { scratch.parts[i].clear() }
-    scratch.value.clear()
-    p.query.clear()
-    p.postcode.clear()
-    p.request.limit = match ask { .Typing => 15, .Address => 5, .Point => 1 }
-    p.request.lang = 0
-    p.request.kinds = 0
-    p.request.countries.clear()
-    p.request.box = .None
-    p.request.near = .None
-    p.request.zoom = .None
-    p.request.bias_scale = 1.0
-    p.request.dedupe = true
-    p.request.debug = false
-    p.request.radius_m = 1_000.0
-    p.request.distance_sort = true
-    p.request.osm_tags.clear()
-    p.request.finished = false
-    p.request.whole_name = false
-    p.request.houses = false
-    p.request.full_scan = false
-}
-
-priv fn parse_lang(val: [u8]) -> u64 fails { BadRequest } {
-    if std.bytes.eq(val, b"default") { return capillary.dump.LOCAL }
-    if std.bytes.eq(val, b"de") { return capillary.dump.DE }
-    if std.bytes.eq(val, b"en") { return capillary.dump.EN }
-    if std.bytes.eq(val, b"fr") { return capillary.dump.FR }
-    if std.bytes.eq(val, b"it") { return capillary.dump.IT }
-    fail BadRequest.Invalid { name: "lang" }
-}
-
-priv fn parse_bounded_f64(val: [u8], name: str, lo: f64, hi: f64) -> f64 fails { BadRequest } {
-    let x = std.num.parse_f64_bytes(std.bytes.trim_ascii(val)) ?? -1.0
-    if !std.f64.is_finite(x) || x < lo || x > hi { fail BadRequest.Invalid { name: name.clone() } }
-    x
-}
-
-priv fn add_country(piece: [u8], name: str, mut countries: Vec<u32>) fails { BadRequest } {
-    let .Some(code) = country(piece) else { fail BadRequest.Invalid { name: name.clone() } }
-    if !countries.contains(code) { countries.push(code) }
-}
-
-priv fn apply_common(key: [u8], coded: [u8], mut lat: Option<i32>, mut lon: Option<i32>, mut scratch: Scratch, mut p: Params) -> bool fails { BadRequest } {
-    if std.bytes.eq(key, b"limit") {
-        decode(coded, "limit", mut scratch.value)?
-        let parsed: Option<u64> = try std.num.parse_u64(scratch.value.to_str() ?? "")
-        let .Some(n) = parsed else { fail BadRequest.Invalid { name: "limit" } }
-        p.request.limit = if n == 0 { 1 } else { std.num.min(n, 50) }
-    } else if std.bytes.eq(key, b"lang") {
-        decode(coded, "lang", mut scratch.value)?
-        p.request.lang = parse_lang(scratch.value)?
-    } else if std.bytes.eq(key, b"lat") {
-        decode(coded, "lat", mut scratch.value)?
-        lat = .Some(angle(scratch.value, "lat", 90.0)?)
-    } else if std.bytes.eq(key, b"lon") {
-        decode(coded, "lon", mut scratch.value)?
-        lon = .Some(angle(scratch.value, "lon", 180.0)?)
-    } else if std.bytes.eq(key, b"layer") {
-        decode(coded, "layer", mut scratch.value)?
-        let .Some(bit) = kind_bit(scratch.value) else { fail BadRequest.Invalid { name: "layer" } }
-        p.request.kinds |= bit
-    } else if std.bytes.eq(key, b"osm_tag") {
-        decode(coded, "osm_tag", mut scratch.value)?
-        p.request.osm_tags.push(parse_osm_tag(scratch.value)?)
-    } else {
-        return false
+pub fn read_into(raw: [u8], ask: Ask, mut s: Scratch, mut p: Params) fails { BadRequest } {
+    for i in 0..8 { s.parts[i].clear() }
+    s.value.clear(); p.query.clear(); p.postcode.clear()
+    let cs = std.mem.replace(mut p.request.countries, []); cs.clear()
+    let ts = std.mem.replace(mut p.request.osm_tags, []); ts.clear()
+    let limit = match ask { .Typing => 15, .Address => 5, .Point => 1 }
+    p.request = capillary.search.Request { limit, countries: cs, osm_tags: ts }
+    let (lat, lon, at): (Option<i32>, Option<i32>, u64) = (.None, .None, 0)
+    while at < raw.len() {
+        let end = raw.find_byte(at, raw.len(), '&'); let part = raw[at..end]; at = end + 1
+        if part.is_empty() { continue }
+        let cut = part.find_byte(0, part.len(), '=')
+        let coded = if cut < part.len() { part[cut + 1..part.len()] } else { part[cut..cut] }
+        apply_param(part[0..cut], coded, ask, mut lat, mut lon, mut s, mut p)?
     }
-    true
-}
-
-priv fn apply_forward_a(key: [u8], coded: [u8], ask: Ask, mut scratch: Scratch, mut p: Params) -> bool fails { BadRequest } {
-    if std.bytes.eq(key, b"q") {
-        decode(coded, "q", mut p.query)?
-        if p.query.len() > LONGEST_QUERY { fail BadRequest.Invalid { name: "q" } }
-    } else if ask == Ask.Address && field_of(key) is .Some(i) {
-        decode(coded, std.text.from_utf8_lossy(key), mut scratch.value)?
-        let text = std.bytes.trim_ascii(scratch.value)
-        scratch.parts[i].clear()
-        if i == 7 && country(text) is .Some(code) { p.request.countries.push(code) } else { scratch.parts[i].push_bytes(text) }
-    } else if ask == Ask.Typing && std.bytes.eq(key, b"postcode") {
-        decode(coded, "postcode", mut p.postcode)?
-        if std.bytes.trim_ascii(p.postcode).len() == 0 || p.postcode.len() > 20 { fail BadRequest.Invalid { name: "postcode" } }
-    } else if std.bytes.eq(key, b"zoom") {
-        decode(coded, "zoom", mut scratch.value)?
-        p.request.zoom = .Some(parse_bounded_f64(scratch.value, "zoom", 0.0, 24.0)?.to_u8())
-    } else if std.bytes.eq(key, b"location_bias_scale") {
-        decode(coded, "location_bias_scale", mut scratch.value)?
-        p.request.bias_scale = parse_bounded_f64(scratch.value, "location_bias_scale", 0.0, 10.0)?
-    } else if std.bytes.eq(key, b"dedupe") {
-        decode(coded, "dedupe", mut scratch.value)?
-        p.request.dedupe = parse_flag(scratch.value, "dedupe")?
-    } else if std.bytes.eq(key, b"debug") {
-        decode(coded, "debug", mut scratch.value)?
-        p.request.debug = parse_flag(scratch.value, "debug")?
-    } else {
-        return false
-    }
-    true
-}
-
-priv fn apply_forward_b(key: [u8], coded: [u8], mut scratch: Scratch, mut p: Params) -> bool fails { BadRequest } {
-    if std.bytes.eq(key, b"countrycode") {
-        decode(coded, "countrycode", mut scratch.value)?
-        add_country(scratch.value, "countrycode", mut p.request.countries)?
-    } else if std.bytes.eq(key, b"countrycodes") {
-        decode(coded, "countrycodes", mut scratch.value)?
-        let vals = scratch.value.view_of()
-        let c_at: u64 = 0
-        while c_at < vals.len() {
-            let c_end = vals.find_byte(c_at, vals.len(), ',')
-            let piece = std.bytes.trim_ascii(vals[c_at..c_end])
-            c_at = c_end + 1
-            if piece.len() > 0 { add_country(piece, "countrycodes", mut p.request.countries)? }
-        }
-    } else if std.bytes.eq(key, b"bbox") {
-        decode(coded, "bbox", mut scratch.value)?
-        p.request.box = .Some(read_box(scratch.value)?)
-    } else if std.bytes.eq(key, b"houses") {
-        decode(coded, "houses", mut scratch.value)?
-        if !std.bytes.eq(scratch.value, b"1") { fail BadRequest.Invalid { name: "houses" } }
-        p.request.houses = true
-    } else if std.bytes.eq(key, b"match") {
-        decode(coded, "match", mut scratch.value)?
-        if !std.bytes.eq(scratch.value, b"name") { fail BadRequest.Invalid { name: "match" } }
-        p.request.whole_name = true
-    } else {
-        return false
-    }
-    true
-}
-
-priv fn apply_reverse(key: [u8], coded: [u8], mut scratch: Scratch, mut p: Params) -> bool fails { BadRequest } {
-    if std.bytes.eq(key, b"radius") {
-        decode(coded, "radius", mut scratch.value)?
-        let x = std.num.parse_f64_bytes(std.bytes.trim_ascii(scratch.value)) ?? -1.0
-        if !std.f64.is_finite(x) || x <= 0.0 { fail BadRequest.Invalid { name: "radius" } }
-        p.request.radius_m = std.num.clamp(x * 1_000.0, 1.0, 50_000.0)
-    } else if std.bytes.eq(key, b"distance_sort") {
-        decode(coded, "distance_sort", mut scratch.value)?
-        p.request.distance_sort = parse_flag(scratch.value, "distance_sort")?
-    } else if std.bytes.eq(key, b"query_string_filter") {
-        decode(coded, "query_string_filter", mut scratch.value)?
-        parse_query_filter(scratch.value, mut p.request.osm_tags)?
-    } else {
-        return false
-    }
-    true
-}
-
-priv fn join_structured_parts(ask: Ask, scratch: Scratch, mut p: Params) fails { BadRequest } {
-    let given = false
-    for i in 0..8 {
-        if scratch.parts[i].is_empty() { continue }
-        if !given && p.query.len() > 0 { fail BadRequest.Invalid { name: "q" } }
-        // "Main Street 5, 45056 Oxford"
-        if given { p.query.push_str(if (i == 1 || i == 4) && !scratch.parts[i - 1].is_empty() { " " } else { ", " }) }
-        p.query.push_bytes(scratch.parts[i])
-        given = true
-    }
-    if ask == Ask.Address && p.request.kinds == 0 && !scratch.parts[4].is_empty()
-        && scratch.parts[0].is_empty() && scratch.parts[1].is_empty() && scratch.parts[2].is_empty() && scratch.parts[3].is_empty() {
-        p.request.kinds = 1u32 << capillary.dump.KIND_CITY.to_u32()
-    }
-}
-
-priv fn finalize_params(ask: Ask, lat: Option<i32>, lon: Option<i32>, scratch: Scratch, mut p: Params) fails { BadRequest } {
-    let reverse = ask == Ask.Point
     match (lat, lon) {
         (.Some(a), .Some(o)) => p.request.near = .Some(capillary.search.Point { lat: a, lon: o }),
-        (.None, .None) => {},
-        (.None, .Some(_)) => fail BadRequest.Missing { name: "lat" },
+        (.None, o) => if ask == Ask.Point || o is .Some(_) { fail BadRequest.Missing { name: "lat" } },
         (.Some(_), .None) => fail BadRequest.Missing { name: "lon" },
     }
-    if reverse && p.request.near is .None { fail BadRequest.Missing { name: "lat" } }
-    if p.postcode.len() > 0 {
-        if p.query.len() > 0 { fail BadRequest.Invalid { name: "q" } }
-        if p.request.countries.len() != 1 { fail BadRequest.Missing { name: "countrycode" } }
+    if !p.postcode.is_empty() {
+        if !p.query.is_empty() { fail inv("q") }; if p.request.countries.len() != 1 { fail BadRequest.Missing { name: "countrycode" } }
         return
     }
     p.request.finished = ask == Ask.Address
-    join_structured_parts(ask, scratch, mut p)?
-    if p.query.len() > LONGEST_QUERY { fail BadRequest.Invalid { name: "q" } }
-    if !reverse && std.bytes.trim_ascii(p.query).len() == 0 { fail BadRequest.Missing { name: "q" } }
-}
-
-pub fn read_into(raw: [u8], ask: Ask, mut scratch: Scratch, mut p: Params) fails { BadRequest } {
-    let reverse = ask == Ask.Point
-    reset_params(ask, mut scratch, mut p)
-    let lat: Option<i32> = .None
-    let lon: Option<i32> = .None
-    let at: u64 = 0
-    while at < raw.len() {
-        let end = raw.find_byte(at, raw.len(), '&')
-        let part = raw[at..end]
-        at = end + 1
-        if part.len() == 0 { continue }
-        let cut = part.find_byte(0, part.len(), '=')
-        let key = part[0..cut]
-        let coded = if cut < part.len() { part[cut + 1..part.len()] } else { part[cut..cut] }
-        if apply_common(key, coded, mut lat, mut lon, mut scratch, mut p)? { continue }
-        if !reverse && (apply_forward_a(key, coded, ask, mut scratch, mut p)? || apply_forward_b(key, coded, mut scratch, mut p)?) { continue }
-        if reverse && apply_reverse(key, coded, mut scratch, mut p)? { continue }
-        fail BadRequest.Unknown { name: std.text.from_utf8_lossy(key) }
+    let first: u64 = 8
+    for i in 0..8 {
+        if s.parts[i].is_empty() { continue }
+        if first == 8 && !p.query.is_empty() { fail inv("q") }
+        if first < 8 { p.query.push_str(if (i == 1 || i == 4) && !s.parts[i - 1].is_empty() { " " } else { ", " }) }
+        p.query.push_bytes(s.parts[i]); if first == 8 { first = i }
     }
-    finalize_params(ask, lat, lon, scratch, mut p)?
-}
-
-priv fn parse_flag(s: [u8], name: str) -> bool fails { BadRequest } {
-    if std.bytes.eq(s, b"1") || std.bytes.eq(s, b"true") { return true }
-    if std.bytes.eq(s, b"0") || std.bytes.eq(s, b"false") { return false }
-    fail BadRequest.Invalid { name: name.clone() }
-}
-
-/// Parses Photon `osm_tag`: `key:value`, `key`, `:value`, `!key`, `!key:value`, `!:value`.
-priv fn parse_osm_tag(raw: [u8]) -> capillary.search.TagFilter fails { BadRequest } {
-    let s = std.bytes.trim_ascii(raw)
-    if s.len() == 0 { fail BadRequest.Invalid { name: "osm_tag" } }
-    let negate = s[0] == '!'
-    let body = if negate { s[1..s.len()] } else { s }
-    if body.len() == 0 { fail BadRequest.Invalid { name: "osm_tag" } }
-    let colon = body.find_byte(0, body.len(), ':')
-    let (k, v) = if colon < body.len() {
-        (body[0..colon], body[colon + 1..body.len()])
-    } else {
-        (body, body[0..0])
-    }
-    if k.len() == 0 && v.len() == 0 { fail BadRequest.Invalid { name: "osm_tag" } }
-    capillary.search.TagFilter {
-        key: std.text.from_utf8_lossy(k),
-        val: std.text.from_utf8_lossy(v),
-        negate,
-    }
-}
-
-/// Parses Photon reverse `query_string_filter` clauses such as `osm_key:amenity` or `osm_value:cafe`.
-priv fn parse_query_filter(raw: [u8], mut out: Vec<capillary.search.TagFilter>) fails { BadRequest } {
-    let s = std.bytes.trim_ascii(raw)
-    if s.len() == 0 { fail BadRequest.Invalid { name: "query_string_filter" } }
-    let negate = s[0] == '!' || s[0] == '-'
-    let body = if negate { s[1..s.len()] } else { s }
-    let colon = body.find_byte(0, body.len(), ':')
-    if colon >= body.len() || colon + 1 >= body.len() { fail BadRequest.Invalid { name: "query_string_filter" } }
-    let field = body[0..colon]
-    let val = body[colon + 1..body.len()]
-    if std.bytes.eq(field, b"osm_key") {
-        out.push(capillary.search.TagFilter { key: std.text.from_utf8_lossy(val), val: "", negate })
-    } else if std.bytes.eq(field, b"osm_value") {
-        out.push(capillary.search.TagFilter { key: "", val: std.text.from_utf8_lossy(val), negate })
-    }
-}
-
-/// Which part of an address it is, in the order in which they are searched.
-priv fn field_of(key: [u8]) -> Option<u64> {
-    if std.bytes.eq(key, b"postalcode") { return .Some(3) }
-    let names: [view str; 8] = ["street", "housenumber", "district", "postcode", "city", "county", "state", "country"]
-    for i in 0..8 { if std.bytes.eq(key, names[i]) { return .Some(i) } }
-    .None
-}
-
-/// "west,south,east,north" as Photon reads it.
-priv fn read_box(s: [u8]) -> capillary.dump.Bounds fails { BadRequest } {
-    let v: [i32; 4] = [0, 0, 0, 0]
-    let at: u64 = 0
-    for i in 0..4 {
-        if at > s.len() { fail BadRequest.Invalid { name: "bbox" } }
-        let end = s.find_byte(at, s.len(), ',')
-        v[i] = angle(s[at..end], "bbox", if i % 2 == 0 { 180.0 } else { 90.0 })?
-        at = end + 1
-    }
-    if at <= s.len() { fail BadRequest.Invalid { name: "bbox" } }
-    capillary.dump.Bounds {
-        west: std.num.min(v[0], v[2]), south: std.num.min(v[1], v[3]),
-        east: std.num.max(v[0], v[2]), north: std.num.max(v[1], v[3]),
-    }
+    if ask == Ask.Address && p.request.kinds == 0 && first == 4 { p.request.kinds = 1u32 << capillary.dump.KIND_CITY.to_u32() }
+    if p.query.len() > LONGEST_QUERY { fail inv("q") }
+    if ask != Ask.Point && std.bytes.trim_ascii(p.query).is_empty() { fail BadRequest.Missing { name: "q" } }
 }

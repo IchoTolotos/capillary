@@ -1,181 +1,126 @@
-/// Compile-time `@derive(FixedLe)` wire-codec generator for packed little-endian v14 structs.
+/// Fixed-size little-endian wire structs and standing bit flags for the v14 index format.
 namespace capillary.index
 
-@inline
-pub fn wire_load_u8(d: [u8], at: u64) -> u8 { d[at] }
+@inline priv fn u16_le(d: [u8], at: u64) -> u16 { std.bytes.load_u16_le(d, at) }
+@inline @overflow(wrap) priv fn u24_le(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) & 0xff_ffff }
+@inline priv fn u32_le(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) }
+@inline priv fn u64_le(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
+@inline priv fn i32_le(d: [u8], at: u64) -> i32 { std.bytes.load_i32_le(d, at) }
 
-@inline
-pub fn wire_load_u16(d: [u8], at: u64) -> u16 { std.bytes.load_u16_le(d, at) }
+@derive(Copy) priv struct Wire { d: [u8], at: u64 }
+@inline @overflow(wrap) priv fn Wire.u8(mut w: Wire) -> u8 { let v = w.d[w.at]; w.at += 1; v }
+@inline @overflow(wrap) priv fn Wire.u16(mut w: Wire) -> u16 { let v = u16_le(w.d, w.at); w.at += 2; v }
+@inline @overflow(wrap) priv fn Wire.u32(mut w: Wire) -> u32 { let v = u32_le(w.d, w.at); w.at += 4; v }
+@inline @overflow(wrap) priv fn Wire.i32(mut w: Wire) -> i32 { let v = i32_le(w.d, w.at); w.at += 4; v }
+@inline @overflow(wrap) priv fn Wire.u64(mut w: Wire) -> u64 { let v = u64_le(w.d, w.at); w.at += 8; v }
 
-@inline
-pub fn wire_load_u32(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) }
-
-@inline
-pub fn wire_load_u64(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
-
-@inline
-@overflow(wrap)
-pub fn wire_load_i32(d: [u8], at: u64) -> i32 { std.bytes.load_u32_le(d, at).to_i32() }
-
-@inline
-pub fn wire_push_u8(mut out: std.bytes.Bytes, v: u8) { out.push_byte(v) }
-
-@inline
-pub fn wire_push_u16(mut out: std.bytes.Bytes, v: u16) { out.push_u16_le(v) }
-
-@inline
-pub fn wire_push_u32(mut out: std.bytes.Bytes, v: u32) { out.push_u32_le(v) }
-
-@inline
-pub fn wire_push_u64(mut out: std.bytes.Bytes, v: u64) { out.push_u64_le(v) }
-
-@inline
-@overflow(wrap)
-pub fn wire_push_i32(mut out: std.bytes.Bytes, v: i32) { out.push_u32_le(v.to_u32()) }
-
-/// Fixed-size little-endian wire struct with zero-overhead derived `fixed_size`, `read_le`, and `write_le`.
-@deriver(
-    derive_fixed_le,
-    uses: [
-        wire_load_u8, wire_load_u16, wire_load_u32, wire_load_u64, wire_load_i32,
-        wire_push_u8, wire_push_u16, wire_push_u32, wire_push_u64, wire_push_i32,
-    ],
-)
+/// Fixed-size little-endian wire struct with `fixed_size`, `read_le`, and `write_le`.
 pub trait FixedLe {
     fn fixed_size() -> u64
     fn read_le(d: [u8], at: u64) -> Self from {}
     fn write_le(x: Self, mut out: std.bytes.Bytes)
 }
 
-/// Returns `(byte_width, load_use_index, push_use_index)` for a supported scalar field type.
-priv fn fixed_le_scalar(s: std.meta.Schema, ty: std.meta.Ty) -> Option<(u64, u64, u64)> {
-    match std.meta.ty_node(s, ty) {
-        .Scalar { kind } => match kind {
-            .U8 => .Some((1, 0, 5)),
-            .U16 => .Some((2, 1, 6)),
-            .U32 => .Some((4, 2, 7)),
-            .U64 => .Some((8, 3, 8)),
-            .I32 => .Some((4, 4, 9)),
-            _ => .None,
-        },
-        _ => .None,
-    }
-}
-
-/// Deriver for `@derive(FixedLe)` on non-linear structs whose fields are `u8`/`u16`/`u32`/`u64`/`i32`.
-pub fn derive_fixed_le(s: std.meta.Schema) -> std.meta.DerivePlan {
-    let info = std.meta.def_info(s, s.target)
-    let fields = match info.shape {
-        .Struct { linear: false, fields } => fields,
-        _ => return std.meta.DerivePlan.Refuse { field: "", reason: "FixedLe requires a non-linear struct" },
-    }
-    let b = std.meta.builder(s)
-    let offset: u64 = 0
-    let inits: Vec<std.meta.FieldInit> = []
-    let writes: Vec<std.meta.Expr> = []
-    for f in fields {
-        let .Some((width, load_idx, push_idx)) = fixed_le_scalar(s, f.ty) else {
-            return std.meta.DerivePlan.Refuse { field: f.name.clone(), reason: "FixedLe supports only u8, u16, u32, u64, i32 fields" }
-        }
-        let d_arg = std.meta.param(mut b, 0)
-        let base_at = std.meta.param(mut b, 1)
-        let at_expr = if offset == 0 {
-            base_at
-        } else {
-            let off_lit = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: offset })
-            std.meta.bin(mut b, std.meta.BinOp.Add, base_at, off_lit)
-        }
-        let read_call = std.meta.fn_call(mut b, s.uses[load_idx], [std.meta.read_arg(d_arg), std.meta.read_arg(at_expr)])
-        inits.push(std.meta.FieldInit { name: f.name.clone(), value: read_call })
-
-        let x_field = std.meta.field_expr(mut b, std.meta.param(mut b, 0), f.name)
-        let out_arg = std.meta.param(mut b, 1)
-        writes.push(std.meta.fn_call(mut b, s.uses[push_idx], [std.meta.inout_arg(out_arg), std.meta.read_arg(x_field)]))
-        offset += width
-    }
-    let size_body = std.meta.push_expr(mut b, std.meta.ExprNode.LitU64 { value: offset })
-    let read_body = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: s.target, type_args: [], fields: inits })
-    let write_body = std.meta.block_stmts(mut b, writes)
-    std.meta.emit(b, [
-        std.meta.ImplFn { name: "fixed_size", overflow: std.meta.OverflowMode.Default, body: size_body, always_inline: true },
-        std.meta.ImplFn { name: "read_le", overflow: std.meta.OverflowMode.Wrap, body: read_body, always_inline: true },
-        std.meta.ImplFn { name: "write_le", overflow: std.meta.OverflowMode.Wrap, body: write_body, always_inline: true },
-    ])
+@derive(Copy, Eq, Default, std.Draw) pub struct Span { pub at: u64, pub len: u64 }
+impl FixedLe for Span {
+    @inline fn fixed_size() -> u64 { 16 }
+    @inline @overflow(wrap) fn read_le(d: [u8], at: u64) -> Span { let w = Wire { d, at }; Span { at: w.u64(), len: w.u64() } }
+    @inline fn write_le(x: Span, mut out: std.bytes.Bytes) { out.push_u64_le(x.at); out.push_u64_le(x.len) }
 }
 
 /// Fixed 32-byte country directory row in `COUNTRIES`.
-@derive(Copy, Eq, Default, FixedLe, std.Draw)
-pub struct CountryRow {
-    pub code: u32,
-    pub doc_from: u32,
-    pub doc_to: u32,
-    pub house_from: u32,
-    pub house_to: u32,
-    pub house_blocks: u32,
-    pub houses_at: u64,
+@derive(Copy, Eq, Default, std.Draw) pub struct CountryRow {
+    pub code: u32, pub doc_from: u32, pub doc_to: u32,
+    pub house_from: u32, pub house_to: u32, pub house_blocks: u32, pub houses_at: u64,
+}
+impl FixedLe for CountryRow {
+    @inline fn fixed_size() -> u64 { 32 }
+    @inline @overflow(wrap) fn read_le(d: [u8], at: u64) -> CountryRow {
+        let w = Wire { d, at }
+        CountryRow {
+            code: w.u32(), doc_from: w.u32(), doc_to: w.u32(),
+            house_from: w.u32(), house_to: w.u32(), house_blocks: w.u32(), houses_at: w.u64(),
+        }
+    }
+    @inline fn write_le(x: CountryRow, mut out: std.bytes.Bytes) {
+        for v in [x.code, x.doc_from, x.doc_to, x.house_from, x.house_to, x.house_blocks] { out.push_u32_le(v) }
+        out.push_u64_le(x.houses_at)
+    }
 }
 
 /// Fixed 24-byte posting block header in `BLOCKS`.
-@derive(Copy, Eq, Default, FixedLe, std.Draw)
-pub struct BlockWire {
-    pub head: u32,
-    pub kinds_bits: u32,
-    pub west: u16,
-    pub south: u16,
-    pub east: u16,
-    pub north: u16,
-    pub first: u32,
-    pub data_words: u32,
+@derive(Copy, Eq, Default, std.Draw) pub struct BlockWire {
+    pub head: u32, pub kinds_bits: u32, pub west: u16, pub south: u16,
+    pub east: u16, pub north: u16, pub first: u32, pub data_words: u32,
+}
+impl FixedLe for BlockWire {
+    @inline fn fixed_size() -> u64 { 24 }
+    @inline @overflow(wrap) fn read_le(d: [u8], at: u64) -> BlockWire {
+        let w = Wire { d, at }
+        BlockWire {
+            head: w.u32(), kinds_bits: w.u32(), west: w.u16(), south: w.u16(),
+            east: w.u16(), north: w.u16(), first: w.u32(), data_words: w.u32(),
+        }
+    }
+    @inline fn write_le(x: BlockWire, mut out: std.bytes.Bytes) {
+        out.push_u32_le(x.head); out.push_u32_le(x.kinds_bits)
+        for v in [x.west, x.south, x.east, x.north] { out.push_u16_le(v) }
+        out.push_u32_le(x.first); out.push_u32_le(x.data_words)
+    }
 }
 
 /// Fixed 16-byte heavy-prefix row in `BEGINNINGS`.
-@derive(Copy, Eq, Default, FixedLe, std.Draw)
-pub struct BeginningRow {
-    pub hash: u64,
-    pub from: u32,
-    pub to: u32,
+@derive(Copy, Eq, Default, std.Draw) pub struct BeginningRow { pub hash: u64, pub from: u32, pub to: u32 }
+impl FixedLe for BeginningRow {
+    @inline fn fixed_size() -> u64 { 16 }
+    @inline @overflow(wrap) fn read_le(d: [u8], at: u64) -> BeginningRow {
+        let w = Wire { d, at }; BeginningRow { hash: w.u64(), from: w.u32(), to: w.u32() }
+    }
+    @inline fn write_le(x: BeginningRow, mut out: std.bytes.Bytes) {
+        out.push_u64_le(x.hash); out.push_u32_le(x.from); out.push_u32_le(x.to)
+    }
 }
 
 /// Fixed 36-byte packed entry-group header at the front of each 64-entry group.
-@derive(Copy, Eq, Default, FixedLe, std.Draw)
-pub struct EntryHead {
-    pub n: u8,
-    pub num_count: u8,
-    pub least: u16,
-    pub names_off: u32,
-    pub south: i32,
-    pub west: i32,
-    pub first_street: u32,
-    pub first_area_dist: u32,
-    pub widths: u64,
-    pub number_width: u8,
-    pub pad0: u8,
-    pub pad1: u8,
-    pub pad2: u8,
+@derive(Copy, Eq, Default, std.Draw) pub struct EntryHead {
+    pub n: u8, pub num_count: u8, pub least: u16, pub names_off: u32,
+    pub south: i32, pub west: i32, pub first_street: u32, pub first_area_dist: u32,
+    pub widths: u64, pub number_width: u8, pub pad0: u8, pub pad1: u8, pub pad2: u8,
+}
+impl FixedLe for EntryHead {
+    @inline fn fixed_size() -> u64 { 36 }
+    @inline @overflow(wrap) fn read_le(d: [u8], at: u64) -> EntryHead {
+        let w = Wire { d, at }
+        EntryHead {
+            n: w.u8(), num_count: w.u8(), least: w.u16(), names_off: w.u32(), south: w.i32(), west: w.i32(),
+            first_street: w.u32(), first_area_dist: w.u32(), widths: w.u64(),
+            number_width: w.u8(), pad0: w.u8(), pad1: w.u8(), pad2: w.u8(),
+        }
+    }
+    @inline @overflow(wrap) fn write_le(x: EntryHead, mut out: std.bytes.Bytes) {
+        out.push_byte(x.n); out.push_byte(x.num_count); out.push_u16_le(x.least)
+        for v in [x.names_off, x.south.to_u32(), x.west.to_u32(), x.first_street, x.first_area_dist] { out.push_u32_le(v) }
+        out.push_u64_le(x.widths)
+        for b in [x.number_width, x.pad0, x.pad1, x.pad2] { out.push_byte(b) }
+    }
 }
 
 /// Fixed 20-byte per-entry glance record written into part `P_GLANCES`.
-@derive(Copy, Eq, Default, FixedLe, std.Draw)
-pub struct GlanceWire {
-    pub standing: u64,
-    pub west: u16,
-    pub south: u16,
-    pub east: u16,
-    pub north: u16,
-    pub x: u16,
-    pub y: u16,
+@derive(Copy, Eq, Default, std.Draw) pub struct GlanceWire {
+    pub standing: u64, pub west: u16, pub south: u16, pub east: u16, pub north: u16, pub x: u16, pub y: u16,
+}
+impl FixedLe for GlanceWire {
+    @inline fn fixed_size() -> u64 { 20 }
+    @inline @overflow(wrap) fn read_le(d: [u8], at: u64) -> GlanceWire {
+        let w = Wire { d, at }
+        GlanceWire { standing: w.u64(), west: w.u16(), south: w.u16(), east: w.u16(), north: w.u16(), x: w.u16(), y: w.u16() }
+    }
+    @inline fn write_le(x: GlanceWire, mut out: std.bytes.Bytes) {
+        out.push_u64_le(x.standing)
+        for v in [x.west, x.south, x.east, x.north, x.x, x.y] { out.push_u16_le(v) }
+    }
 }
 
 /// Entry standing flags packed at bits 21..=25 of `STANDING_RAW`.
-@derive(Copy, Eq, std.BitFlags)
-pub enum StandingFlag {
-    Village,
-    Numbered,
-    Long,
-    Municipality,
-    AtStreet,
-}
-
-/// Bit position of `f` inside `standing`'s own-bits word.
-@inline
-pub fn StandingFlag.bit(f: StandingFlag) -> u32 { (StandingFlag.to_mask(f) << 21).to_u32() }
+@derive(Copy, Eq, std.BitFlags) pub enum StandingFlag { Village, Numbered, Long, Municipality, AtStreet }
+@inline pub fn StandingFlag.bit(f: StandingFlag) -> u32 { (StandingFlag.to_mask(f) << 21).to_u32() }

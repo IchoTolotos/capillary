@@ -1,480 +1,259 @@
-/// How the index packs what it has very many of: houses, details, grid cells and standings.
-///
-/// Everything lies in blocks of 64. A block says once what all in it have in common, such as the south-west corner of its
-/// houses, and then stores only what is different, in as many bits as the largest difference needs. Nothing gets lost.
+/// Bit-packed and delta-varint codecs for 64-item blocks: houses, entries, names, details, grid cells, and place boxes.
 namespace capillary.index
 
-/// Writes numbers bit by bit, the lowest bits first.
-@derive(Copy)
-pub struct Bits { held: u64, count: u32 }
-
+@derive(Copy) pub struct Bits { held: u64, count: u32 }
 pub fn Bits.new() -> Bits { Bits { held: 0, count: 0 } }
-
-/// At most 56 bits at once.
-@inline
-pub fn Bits.put(mut b: Bits, mut out: std.bytes.Bytes, x: u64, width: u32) {
-    b.held |= x << b.count
-    b.count += width
-    while b.count >= 8 {
-        out.push_byte((b.held & 0xff).to_u8())
-        b.held = b.held >> 8
-        b.count -= 8
-    }
+@inline pub fn Bits.put(mut b: Bits, mut out: std.bytes.Bytes, x: u64, width: u32) {
+    b.held |= x << b.count; b.count += width
+    while b.count >= 8 { out.push_byte((b.held & 0xff).to_u8()); b.held = b.held >> 8; b.count -= 8 }
 }
-
-/// Fills up the last byte.
 pub fn Bits.end(mut b: Bits, mut out: std.bytes.Bytes) {
     if b.count > 0 { out.push_byte((b.held & 0xff).to_u8()) }
-    b.held = 0
-    b.count = 0
+    b.held = 0; b.count = 0
 }
-
-/// `width` bits, at most 56, from bit `bit` after byte `at`. Every section with packed numbers has eight more bytes behind it.
-@inline
-@overflow(wrap)
-priv fn bits_at(d: [u8], at: u64, bit: u64, width: u64) -> u64 { (std.bytes.load_u64_le(d, at + bit / 8) >> (bit % 8)) & ((1u64 << width) - 1) }
-
-/// A number in groups of three bits, each with a fourth bit that says whether another group follows. So small ones take half a byte.
-@inline
-priv fn Bits.put_short(mut b: Bits, mut out: std.bytes.Bytes, x: u64) {
+@inline @overflow(wrap) priv fn bits_at(d: [u8], at: u64, bit: u64, width: u64) -> u64 {
+    (u64_le(d, at + bit / 8) >> (bit % 8)) & ((1u64 << width) - 1)
+}
+@inline priv fn Bits.put_short(mut b: Bits, mut out: std.bytes.Bytes, x: u64) {
     assert x < 1 << 45
     let left = x
-    while left > 7 {
-        b.put(mut out, (left & 7) | 8, 4)
-        left = left >> 3
-    }
+    while left > 7 { b.put(mut out, (left & 7) | 8, 4); left = left >> 3 }
     b.put(mut out, left, 4)
 }
-
-/// Reads such a number and moves `at`, which counts half bytes.
-@inline
-@overflow(wrap)
-priv fn short_at(d: [u8], mut at: u64) -> u64 {
-    let word = std.bytes.load_u64_le(d, at / 2) >> (at % 2 * 4)
-    let x = word & 7
-    let shift: u32 = 3
+@inline @overflow(wrap) priv fn short_at(d: [u8], mut at: u64) -> u64 {
+    let word = u64_le(d, at / 2) >> (at % 2 * 4)
+    let (x, shift): (u64, u32) = (word & 7, 3)
     at += 1
-    while word & 8 != 0 {
-        word = word >> 4
-        x |= (word & 7) << shift
-        shift += 3
-        at += 1
-    }
+    while word & 8 != 0 { word = word >> 4; x |= (word & 7) << shift; shift += 3; at += 1 }
     x
 }
-
-/// Small numbers of either sign become small numbers without one.
-@inline
-@overflow(wrap)
-priv fn folded(x: i64) -> u64 { if x < 0 { ((0 - x).to_u64() << 1) - 1 } else { x.to_u64() << 1 } }
-
-@inline
-@overflow(wrap)
-priv fn unfolded(x: u64) -> i64 { if x & 1 == 1 { 0 - ((x + 1) >> 1).to_i64() } else { (x >> 1).to_i64() } }
-
-/// Standard 7-bit LEB128 varint (1 byte for 0..127, 2 bytes for 128..16383).
-@inline
-@overflow(wrap)
-pub fn put_varint(mut out: std.bytes.Bytes, x: u64) {
+@inline @overflow(wrap) pub fn put_varint(mut out: std.bytes.Bytes, x: u64) {
     let v = x
-    while v >= 0x80 {
-        out.push_byte(((v & 0x7f) | 0x80).to_u8())
-        v = v >> 7
-    }
+    while v >= 0x80 { out.push_byte(((v & 0x7f) | 0x80).to_u8()); v = v >> 7 }
     out.push_byte(v.to_u8())
 }
-
-@inline
-@overflow(wrap)
-pub fn read_varint(d: [u8], mut at: u64) -> u64 {
-    let b0 = d[at].to_u64()
-    at += 1
+@inline @overflow(wrap) pub fn read_varint(d: [u8], mut at: u64) -> u64 {
+    let b0 = d[at].to_u64(); at += 1
     if b0 < 0x80 { return b0 }
-    let x = b0 & 0x7f
-    let shift: u32 = 7
+    let (x, shift): (u64, u32) = (b0 & 0x7f, 7)
     loop {
-        let b = d[at].to_u64()
-        at += 1
+        let b = d[at].to_u64(); at += 1
         x |= (b & 0x7f) << shift
         if b < 0x80 { break }
         shift += 7
     }
     x
 }
+@inline @overflow(wrap) priv fn read_delta(d: [u8], mut p: u64) -> i64 { zigzag_decode(read_varint(d, mut p)) }
 
 // ---- Houses ----
 
-/// Coordinates are stored at 1e-5 degree resolution (~1.1 m), decoded back to 1e-7 degrees.
-priv const COORD_STEP: i64 = 100
+priv const COORD_STEP: i64 = 100; priv const OSM_ID_MASK: u64 = 0x3fff_ffff_ffff_ffff
+pub const PLAIN_NUMBERS: u32 = 1_000; pub const PLAIN: u32 = 0xffff_ffff
 
-@inline
-@overflow(wrap)
-priv fn q_coord(x: i32) -> i64 {
-    let v = x.to_i64()
-    (v + if v >= 0 { 50 } else { -50 }) / COORD_STEP
-}
+@inline @overflow(wrap) priv fn q_coord(x: i32) -> i64 { let v = x.to_i64(); (v + if v >= 0 { 50 } else { -50 }) / COORD_STEP }
+@inline priv fn osm_kind(x: u64) -> u64 { if x == 0 { 0 } else { x >> 62 } }
 
-/// House numbers below this that are nothing but a number have a fixed place at the beginning of `STRINGS`.
-pub const PLAIN_NUMBERS: u32 = 1_000
-/// Instead of the number in `STRINGS`: the house number is its value and nothing else.
-pub const PLAIN: u32 = 0xffff_ffff
-
-/// Where a plain number is in `STRINGS`: behind the empty text all numbers of one digit, then those of two and so on, each behind two
-/// bytes with its length.
-@inline
-@overflow(wrap)
-pub fn plain_string(value: u32) -> u32 {
+@inline @overflow(wrap) pub fn plain_string(value: u32) -> u32 {
     if value < 10 { 2 + value * 3 }
     else if value < 100 { 32 + (value - 10) * 4 }
     else if value < 1000 { 392 + (value - 100) * 5 }
     else if value < 10_000 { 4892 + (value - 1000) * 6 }
     else { 58_892 + (value - 10_000) * 7 }
 }
-
-/// Whether a house number text consists solely of canonical decimal digits.
 pub fn is_plain_text(text: [u8]) -> bool {
     if text.is_empty() || (text[0] == '0' && text.len() > 1) { return false }
     for b in text { if b < '0' || b > '9' { return false } }
     true
 }
+pub fn is_plain(text: [u8], value: u32) -> bool { value < PLAIN_NUMBERS && is_plain_text(text) }
 
-/// Whether a house number is exactly this value and sits in the pre-populated `PLAIN_NUMBERS` range.
-pub fn is_plain(text: [u8], value: u32) -> bool {
-    value < PLAIN_NUMBERS && is_plain_text(text)
-}
+@derive(Copy, Eq, std.Draw) pub struct HouseRow { pub lat: i32, pub lon: i32, pub value: u32, pub number: u32, pub osm: u64 }
 
-@derive(Copy, Eq, std.Draw)
-pub struct HouseRow {
-    pub lat: i32,
-    pub lon: i32,
-    pub value: u32,
-    /// Its number in `STRINGS` with its marks, or `PLAIN`.
-    pub number: u32,
-    pub osm: u64,
-}
-
-/// Packs per-block OSM IDs without shifting 2 kind bits into every varint.
-/// Mode byte: 0 = all 0; 1/2/3 = all share kind 1/2/3; 4 = mixed (2-bit kind bitmap + deltas for nonzero).
 priv fn pack_osm_stream(osms: Vec<u64>, mut out: std.bytes.Bytes) {
-    let n = osms.len()
-    let first_kind = if osms[0] == 0 { 0u64 } else { osms[0] >> 62 }
-    let uniform = for i in 1..n {
-        let k = if osms[i] == 0 { 0u64 } else { osms[i] >> 62 }
-        if k != first_kind { break false }
-    } else { true }
-    let mode: u8 = if uniform { first_kind.to_u8() } else { 4u8 }
+    let (n, k0) = (osms.len(), osm_kind(osms[0]))
+    let uniform = for i in 1..n { if osm_kind(osms[i]) != k0 { break false } } else { true }
+    let mode: u8 = if uniform { k0.to_u8() } else { 4u8 }
     out.push_byte(mode)
     if mode == 0 { return }
     if mode < 4 {
         let last: i64 = 0
-        for i in 0..n {
-            let raw = (osms[i] & 0x3fff_ffff_ffff_ffff).to_i64()
-            put_varint(mut out, folded(raw - last))
-            last = raw
-        }
+        for x in osms { let raw = (x & OSM_ID_MASK).to_i64(); put_varint(mut out, zigzag_encode(raw - last)); last = raw }
         return
     }
-    // Mixed mode: 2-bit kind per entry, then per-type delta varint for nonzero entries only.
-    let bytes = (n + 3) / 4
-    for b in 0..bytes {
+    for b in 0..(n + 3) / 4 {
         let packed: u8 = 0
         for j in 0..4 {
             let idx = b * 4 + j
-            if idx < n && osms[idx] != 0 {
-                packed |= ((osms[idx] >> 62) << (j * 2).to_u32()).to_u8()
-            }
+            if idx < n && osms[idx] != 0 { packed |= ((osms[idx] >> 62) << (j * 2).to_u32()).to_u8() }
         }
         out.push_byte(packed)
     }
     let last_osm: [i64; 4] = [0i64; 4]
-    for i in 0..n {
-        let osm = osms[i]
-        if osm != 0 {
-            let kind = osm >> 62
-            let raw = (osm & 0x3fff_ffff_ffff_ffff).to_i64()
-            put_varint(mut out, folded(raw - last_osm[kind]))
-            last_osm[kind] = raw
+    for x in osms {
+        if x != 0 {
+            let (kind, raw) = (x >> 62, (x & OSM_ID_MASK).to_i64())
+            put_varint(mut out, zigzag_encode(raw - last_osm[kind])); last_osm[kind] = raw
         }
     }
 }
 
-@inline
-@overflow(wrap)
-priv fn read_osm_at(d: [u8], op_start: u64, n: u64, k: u64) -> u64 {
+@inline @overflow(wrap) priv fn read_osm_at(d: [u8], op_start: u64, n: u64, k: u64) -> u64 {
     let mode = d[op_start].to_u64()
     if mode == 0 { return 0 }
     if mode < 4 {
-        let p = op_start + 1
-        let last: i64 = 0
-        for _i in 0..k + 1 { last += unfolded(read_varint(d, mut p)) }
-        return (mode << 62) | (last.to_u64() & 0x3fff_ffff_ffff_ffff)
+        let (p, last) = (op_start + 1, 0i64)
+        for _i in 0..k + 1 { last += read_delta(d, mut p) }
+        return (mode << 62) | (last.to_u64() & OSM_ID_MASK)
     }
-    let kinds_at = op_start + 1
-    let p = kinds_at + (n + 3) / 4
+    let (kinds_at, p, osm) = (op_start + 1, op_start + 1 + (n + 3) / 4, 0u64)
     let last_osm: [i64; 4] = [0i64; 4]
-    let osm: u64 = 0
     for i in 0..k + 1 {
-        let kind = ((d[kinds_at + i / 4].to_u64()) >> ((i % 4) * 2).to_u32()) & 3
-        if kind == 0 {
-            osm = 0
-        } else {
-            let raw = last_osm[kind] + unfolded(read_varint(d, mut p))
+        let kind = (d[kinds_at + i / 4].to_u64() >> ((i % 4) * 2).to_u32()) & 3
+        if kind == 0 { osm = 0 } else {
+            let raw = last_osm[kind] + read_delta(d, mut p)
             last_osm[kind] = raw
-            osm = (kind << 62) | (raw.to_u64() & 0x3fff_ffff_ffff_ffff)
+            osm = (kind << 62) | (raw.to_u64() & OSM_ID_MASK)
         }
     }
     osm
 }
 
 /// Columnar delta-varint house block (up to 64 houses).
-/// Header (16 B if all plain, 24 B if num_count > 0):
-/// n (u8), num_count (u8), coords_off (u16), first_value (u32), first_lat_q (i32), first_lon_q (i32),
-/// [plain_mask (u64) + num_count x u32 when num_count > 0], Stream 1 (value deltas), Stream 2 (1e-5 deg lat/lon deltas),
-/// [non-plain 1 B indices when num_count > 0], Stream 3 (mode-coded OSM deltas).
 pub fn pack_houses(rows: Vec<HouseRow>, mut out: std.bytes.Bytes) {
-    let n = rows.len()
-    let numbers: Vec<u32> = []
-    let plain_mask: u64 = 0
+    let (n, plain_mask, numbers): (u64, u64, Vec<u32>) = (rows.len(), 0, [])
     for i in 0..n {
-        let r = rows[i]
-        if r.number == PLAIN {
-            plain_mask |= 1u64 << i.to_u32()
-        } else if !numbers.contains(r.number) {
-            numbers.push(r.number)
-        }
+        let num = rows[i].number
+        if num == PLAIN { plain_mask |= 1u64 << i.to_u32() } else if !numbers.contains(num) { numbers.push(num) }
     }
     let block_start = out.len()
-    out.push_byte(n.to_u8())
-    out.push_byte(numbers.len().to_u8())
-    let coords_off_at = out.len()
-    out.push_u16_le(0)
-    let prev_lat = q_coord(rows[0].lat)
-    let prev_lon = q_coord(rows[0].lon)
-    out.push_u32_le(rows[0].value)
-    out.push_u32_le(prev_lat.to_i32().to_u32())
-    out.push_u32_le(prev_lon.to_i32().to_u32())
-    if !numbers.is_empty() {
-        out.push_u64_le(plain_mask)
-        for num in numbers { out.push_u32_le(num) }
-    }
-    // Stream 1: value deltas (zigzag LEB128)
+    out.push_byte(n.to_u8()); out.push_byte(numbers.len().to_u8())
+    let coords_off_at = out.len(); out.push_u16_le(0)
+    let (prev_lat, prev_lon) = (q_coord(rows[0].lat), q_coord(rows[0].lon))
+    out.push_u32_le(rows[0].value); out.push_u32_le(prev_lat.to_i32().to_u32()); out.push_u32_le(prev_lon.to_i32().to_u32())
+    if !numbers.is_empty() { out.push_u64_le(plain_mask); for num in numbers { out.push_u32_le(num) } }
+    for i in 1..n { put_varint(mut out, zigzag_encode(rows[i].value.to_i64() - rows[i - 1].value.to_i64())) }
+    out.put_u16_le(coords_off_at, (out.len() - block_start).to_u16())
     for i in 1..n {
-        put_varint(mut out, folded(rows[i].value.to_i64() - rows[i - 1].value.to_i64()))
+        let (qlat, qlon) = (q_coord(rows[i].lat), q_coord(rows[i].lon))
+        put_varint(mut out, zigzag_encode(qlat - prev_lat)); put_varint(mut out, zigzag_encode(qlon - prev_lon))
+        prev_lat = qlat; prev_lon = qlon
     }
-    let coords_off = (out.len() - block_start).to_u16()
-    out.set(coords_off_at, (coords_off & 0xff).to_u8())
-    out.set(coords_off_at + 1, (coords_off >> 8).to_u8())
-    // Stream 2: quantized 1e-5 deg lat/lon deltas (zigzag LEB128)
-    for i in 1..n {
-        let qlat = q_coord(rows[i].lat)
-        let qlon = q_coord(rows[i].lon)
-        put_varint(mut out, folded(qlat - prev_lat))
-        put_varint(mut out, folded(qlon - prev_lon))
-        prev_lat = qlat
-        prev_lon = qlon
-    }
-    // Stream 3a: non-plain string table indices (1 byte each)
     if !numbers.is_empty() {
-        for i in 0..n {
-            if rows[i].number != PLAIN {
-                out.push_byte((numbers.index_of(rows[i].number) ?? 0).to_u8())
-            }
-        }
+        for r in rows { if r.number != PLAIN { out.push_byte((numbers.index_of(r.number) ?? 0).to_u8()) } }
     }
-    // Stream 3b: mode-coded OSM deltas
     let osms: Vec<u64> = [r.osm for r in rows]
     pack_osm_stream(osms, mut out)
 }
 
-@derive(Copy, Eq)
-pub struct House { pub lat: i32, pub lon: i32, pub value: u32, pub number: u32, pub osm: u64, pub own_street: bool }
+@derive(Copy, Eq) pub struct House { pub lat: i32, pub lon: i32, pub value: u32, pub number: u32, pub osm: u64, pub own_street: bool }
+@derive(Copy) priv struct HouseHead { n: u64, num_count: u64, vals_at: u64, coords_at: u64, value: i64, lat: i64, lon: i64 }
 
-@inline
-@overflow(wrap)
-priv fn decode_house(d: [u8], at: u64, k: u64, with_osm: bool) -> House {
-    let n = d[at].to_u64()
+@inline @overflow(wrap) priv fn house_head(d: [u8], at: u64) -> HouseHead {
     let num_count = d[at + 1].to_u64()
-    let coords_off = std.bytes.load_u16_le(d, at + 2).to_u64()
-    let value = std.bytes.load_u32_le(d, at + 4).to_i64()
-    let lat = std.bytes.load_u32_le(d, at + 8).to_i32().to_i64()
-    let lon = std.bytes.load_u32_le(d, at + 12).to_i32().to_i64()
-    let p = at + 16 + if num_count > 0 { 8 + num_count * 4 } else { 0 }
-    for _i in 1..k + 1 { value += unfolded(read_varint(d, mut p)) }
-    let cp = at + coords_off
-    let target_lat = lat
-    let target_lon = lon
-    let stop = if !with_osm && num_count == 0 { k + 1 } else { n }
+    HouseHead {
+        n: d[at].to_u64(), num_count, vals_at: at + 16 + if num_count > 0 { 8 + num_count * 4 } else { 0 },
+        coords_at: at + u16_le(d, at + 2).to_u64(), value: u32_le(d, at + 4).to_i64(),
+        lat: i32_le(d, at + 8).to_i64(), lon: i32_le(d, at + 12).to_i64(),
+    }
+}
+
+@inline @overflow(wrap) priv fn decode_house(d: [u8], at: u64, k: u64, with_osm: bool) -> House {
+    let h = house_head(d, at)
+    let (p, value, cp, lat, lon, tlat, tlon) = (h.vals_at, h.value, h.coords_at, h.lat, h.lon, h.lat, h.lon)
+    for _i in 0..k { value += read_delta(d, mut p) }
+    let stop = if !with_osm && h.num_count == 0 { k + 1 } else { h.n }
     for i in 1..stop {
-        lat += unfolded(read_varint(d, mut cp))
-        lon += unfolded(read_varint(d, mut cp))
-        if i == k {
-            target_lat = lat
-            target_lon = lon
+        lat += read_delta(d, mut cp); lon += read_delta(d, mut cp)
+        if i == k { tlat = lat; tlon = lon }
+    }
+    let (number, own_street, non_plain_all) = (plain_string(value.to_u32()), false, 0u64)
+    if h.num_count > 0 {
+        let pm = u64_le(d, at + 16)
+        if with_osm { non_plain_all = if h.n == 64 { (~pm).popcount() } else { (((1u64 << h.n.to_u32()) - 1) & ~pm).popcount() } }
+        if (pm >> k.to_u32()) & 1 == 0 {
+            let before = if k == 0 { 0u64 } else { ((1u64 << k.to_u32()) - 1) & ~pm }
+            let raw = u32_le(d, at + 24 + d[cp + before.popcount()].to_u64() * 4)
+            own_street = raw & OWN_STREET != 0; number = raw & ~(OWN_STREET | SECOND_NUMBER)
         }
     }
-    let number: u32 = 0
-    let own_street = false
-    let non_plain_all: u64 = 0
-    if num_count == 0 {
-        number = plain_string(value.to_u32())
-    } else {
-        let plain_mask = std.bytes.load_u64_le(d, at + 16)
-        if with_osm {
-            let non_plain_total = ((1u64 << n.to_u32()) - 1) & ~plain_mask
-            non_plain_all = if n == 64 { (~plain_mask).popcount() } else { non_plain_total.popcount() }
-        }
-        if (plain_mask >> k.to_u32()) & 1 == 1 {
-            number = plain_string(value.to_u32())
-        } else {
-            let before_mask = if k == 0 { 0u64 } else { ((1u64 << k.to_u32()) - 1) & ~plain_mask }
-            let idx = d[cp + before_mask.popcount()].to_u64()
-            let raw_num = std.bytes.load_u32_le(d, at + 24 + idx * 4)
-            own_street = raw_num & OWN_STREET != 0
-            number = raw_num & ~(OWN_STREET | SECOND_NUMBER)
-        }
-    }
-    let osm = if with_osm { read_osm_at(d, cp + non_plain_all, n, k) } else { 0 }
-    House { lat: (target_lat * COORD_STEP).to_i32(), lon: (target_lon * COORD_STEP).to_i32(), value: value.to_u32(), number, osm, own_street }
+    let osm = if with_osm { read_osm_at(d, cp + non_plain_all, h.n, k) } else { 0 }
+    House { lat: (tlat * COORD_STEP).to_i32(), lon: (tlon * COORD_STEP).to_i32(), value: value.to_u32(), number, osm, own_street }
 }
 
-/// House number `k` in the block that begins at `at`.
-@inline
-pub fn house_in(d: [u8], at: u64, k: u64) -> House {
-    decode_house(d, at, k, true)
-}
-
-/// Decodes only the (lat, lon) coordinate of house `k` in block `at` (stops at `k`, zero OSM or number decode).
-@inline
-@overflow(wrap)
-pub fn house_coord_at(d: [u8], at: u64, k: u64) -> (i32, i32) {
-    let coords_off = std.bytes.load_u16_le(d, at + 2).to_u64()
-    let lat = std.bytes.load_u32_le(d, at + 8).to_i32().to_i64()
-    let lon = std.bytes.load_u32_le(d, at + 12).to_i32().to_i64()
-    let cp = at + coords_off
-    for _i in 0..k {
-        lat += unfolded(read_varint(d, mut cp))
-        lon += unfolded(read_varint(d, mut cp))
-    }
+@inline pub fn house_in(d: [u8], at: u64, k: u64) -> House { decode_house(d, at, k, true) }
+@inline @overflow(wrap) pub fn house_coord_at(d: [u8], at: u64, k: u64) -> (i32, i32) {
+    let h = house_head(d, at)
+    let (cp, lat, lon) = (h.coords_at, h.lat, h.lon)
+    for _i in 0..k { lat += read_delta(d, mut cp); lon += read_delta(d, mut cp) }
     ((lat * COORD_STEP).to_i32(), (lon * COORD_STEP).to_i32())
 }
-
-/// Unpacks only the (lat, lon) coordinates of all houses in block `at` in one linear pass.
-@overflow(wrap)
-pub fn house_coords_block(d: [u8], at: u64, mut lats: [i32; 64], mut lons: [i32; 64]) {
-    let n = d[at].to_u64()
-    let coords_off = std.bytes.load_u16_le(d, at + 2).to_u64()
-    let lat = std.bytes.load_u32_le(d, at + 8).to_i32().to_i64()
-    let lon = std.bytes.load_u32_le(d, at + 12).to_i32().to_i64()
-    lats[0] = (lat * COORD_STEP).to_i32()
-    lons[0] = (lon * COORD_STEP).to_i32()
-    let cp = at + coords_off
-    for i in 1..n {
-        lat += unfolded(read_varint(d, mut cp))
-        lon += unfolded(read_varint(d, mut cp))
-        lats[i] = (lat * COORD_STEP).to_i32()
-        lons[i] = (lon * COORD_STEP).to_i32()
+@overflow(wrap) pub fn house_coords_block(d: [u8], at: u64, mut lats: [i32; 64], mut lons: [i32; 64]) {
+    let h = house_head(d, at)
+    let (cp, lat, lon) = (h.coords_at, h.lat, h.lon)
+    lats[0] = (lat * COORD_STEP).to_i32(); lons[0] = (lon * COORD_STEP).to_i32()
+    for i in 1..h.n {
+        lat += read_delta(d, mut cp); lon += read_delta(d, mut cp)
+        lats[i] = (lat * COORD_STEP).to_i32(); lons[i] = (lon * COORD_STEP).to_i32()
     }
 }
 
-/// Where house `id` is: the beginning of its block and its place in it.
-@inline
-pub fn Db.house_block(db: Db, id: u32) -> (u64, u64) {
+@inline pub fn Db.house_block(db: Db, id: u32) -> (u64, u64) {
     let row = db.country_row(3, id)
     let i = (id - db.word(row + 12)).to_u64()
-    (std.bytes.load_u64_le(db.d, row + 24) + db.u32_at(HOUSES_AT, db.word(row + 20).to_u64() + i / BLOCK).to_u64(), i % BLOCK)
+    (u64_le(db.d, row + 24) + db.u32_at(HOUSES_AT, db.word(row + 20).to_u64() + i / BLOCK).to_u64(), i % BLOCK)
 }
-
-pub fn Db.house(db: Db, id: u32) -> House {
+pub fn Db.house(db: Db, id: u32) -> House { let (at, k) = db.house_block(id); house_in(db.d, at, k) }
+@inline pub fn Db.house_no_osm(db: Db, id: u32) -> House { let (at, k) = db.house_block(id); decode_house(db.d, at, k, false) }
+@overflow(wrap) pub fn Db.house_value(db: Db, id: u32) -> u32 {
     let (at, k) = db.house_block(id)
-    house_in(db.d, at, k)
-}
-
-/// Like `Db.house`, but omits the OSM ID stream (`osm = 0`) and stops coordinate decoding early when possible.
-@inline
-pub fn Db.house_no_osm(db: Db, id: u32) -> House {
-    let (at, k) = db.house_block(id)
-    decode_house(db.d, at, k, false)
-}
-
-/// Only the value of its number, for finding one on a street. Reads only Stream 1 (tiny cache line).
-@overflow(wrap)
-pub fn Db.house_value(db: Db, id: u32) -> u32 {
-    let (at, k) = db.house_block(id)
-    let num_count = db.d[at + 1].to_u64()
-    let value = std.bytes.load_u32_le(db.d, at + 4).to_i64()
-    let p = at + 16 + if num_count > 0 { 8 + num_count * 4 } else { 0 }
-    for _i in 1..k + 1 { value += unfolded(read_varint(db.d, mut p)) }
+    let h = house_head(db.d, at)
+    let (p, value) = (h.vals_at, h.value)
+    for _i in 0..k { value += read_delta(db.d, mut p) }
     value.to_u32()
 }
-
-/// Where the blocks of `n` houses from `first` on are, all of one street: place and length.
 pub fn Db.houses_span(db: Db, first: u32, n: u32) -> (u64, u64) {
     if n == 0 { return (0, 0) }
     let row = db.country_row(3, first)
-    let from = (first - db.word(row + 12)).to_u64() / BLOCK
-    let to = (first + n - 1 - db.word(row + 12)).to_u64() / BLOCK + 1
-    let blocks = db.word(row + 20).to_u64()
-    // The end of the last block of a country is there too.
+    let (h0, blocks) = (db.word(row + 12), db.word(row + 20).to_u64())
+    let (from, to) = ((first - h0).to_u64() / BLOCK, (first + n - 1 - h0).to_u64() / BLOCK + 1)
     let at = db.u32_at(HOUSES_AT, blocks + from).to_u64()
-    (std.bytes.load_u64_le(db.d, row + 24) + at, db.u32_at(HOUSES_AT, blocks + to).to_u64() - at)
+    (u64_le(db.d, row + 24) + at, db.u32_at(HOUSES_AT, blocks + to).to_u64() - at)
 }
 
 // ---- Entries ----
 
-/// What a group has of one entry, besides its names and its area.
-@derive(Copy, Eq, std.Draw)
-pub struct EntryRow {
-    pub standing: u32,
-    pub lat: i32,
-    pub lon: i32,
-    pub importance: u32,
-    /// Words from the first one after the packed entries to its area.
-    pub area: u32,
-    /// Bytes from the first name to its own.
-    pub names: u32,
-    /// The number of a street, or for a named place where the name of its street is, and one more.
-    pub street: u32,
-    /// Counted from the first house of the group.
-    pub first_house: u32,
-    pub houses: u32,
-    pub number: u32,
+@derive(Copy, Eq, std.Draw) pub struct EntryRow {
+    pub standing: u32, pub lat: i32, pub lon: i32, pub importance: u32, pub area: u32,
+    pub names: u32, pub street: u32, pub first_house: u32, pub houses: u32, pub number: u32,
 }
+priv const ENTRIES_HEAD: u64 = 36; priv const COLUMNS: u64 = 9
+@inline @overflow(wrap) priv fn is_street(standing: u32) -> bool { standing >> 11 & 15 == capillary.dump.KIND_STREET.to_u32() }
 
-/// Header (36 B): n (u8), num_count (u8), least_imp (u16), names_off (u32),
-/// south_q (i32), west_q (i32), first_street (u32), first_area_dist (u32), widths[9] (9 B), pad (3 B).
-/// Standing (26 own_bits) is read directly from `STANDING_RAW` instead of being duplicated here.
-priv const ENTRIES_HEAD: u64 = 36
-priv const COLUMNS: u64 = 9
-
-/// Appends the entries of a group. `first_area_dist`: backward word distance from the start of the group to its first area in the country area table.
 pub fn pack_entries(rows: Vec<EntryRow>, first_area_dist: u32, mut out: std.bytes.Bytes) {
-    let (south, west, least) = (std.i32.MAX, std.i32.MAX, std.u32.MAX)
-    let first_street = std.u32.MAX
+    let (south, west, least, first_street) = (std.i32.MAX, std.i32.MAX, std.u32.MAX, std.u32.MAX)
     let numbers: Vec<u32> = []
     for r in rows {
-        south = std.num.min(south, q_coord(r.lat).to_i32())
-        west = std.num.min(west, q_coord(r.lon).to_i32())
+        south = std.num.min(south, q_coord(r.lat).to_i32()); west = std.num.min(west, q_coord(r.lon).to_i32())
         least = std.num.min(least, r.importance)
         if is_street(r.standing) { first_street = std.num.min(first_street, r.street) }
         if r.number != 0 && !numbers.contains(r.number) { numbers.push(r.number) }
     }
-    let widths: [u32; 9] = [0u32; 9]
-    let columns: Vec<[u64; 9]> = []
+    let (widths, columns): ([u32; 9], Vec<[u64; 9]>) = ([0u32; 9], [])
     for r in rows {
         let row: [u64; 9] = [
-            (q_coord(r.lat) - south.to_i64()).to_u64(), (q_coord(r.lon) - west.to_i64()).to_u64(), (r.importance - least).to_u64(), r.area.to_u64(), r.names.to_u64(),
-            (if is_street(r.standing) { r.street - first_street } else { r.street }).to_u64(), r.first_house.to_u64(), r.houses.to_u64(),
+            (q_coord(r.lat) - south.to_i64()).to_u64(), (q_coord(r.lon) - west.to_i64()).to_u64(),
+            (r.importance - least).to_u64(), r.area.to_u64(), r.names.to_u64(),
+            (if is_street(r.standing) { r.street - first_street } else { r.street }).to_u64(),
+            r.first_house.to_u64(), r.houses.to_u64(),
             if r.number == 0 { 0 } else { (numbers.index_of(r.number) ?? 0) + 1 },
         ]
         for c in 0..COLUMNS { widths[c] = std.num.max(widths[c], bits_for(row[c] + 1)) }
         columns.push(row)
     }
-    let bits_each: u64 = 0
-    for w in widths { bits_each += w.to_u64() }
-    let row_words = (rows.len() * bits_each + 31) / 32
-    let names_words = ENTRIES_HEAD / 4 + numbers.len() + row_words
-    let widths_word: u64 = 0
-    for c in 0..8 { widths_word |= widths[c].to_u64() << (c * 8).to_u32() }
+    let (bits_each, widths_word): (u64, u64) = (widths[8].to_u64(), 0)
+    for c in 0..8 { bits_each += widths[c].to_u64(); widths_word |= widths[c].to_u64() << (c * 8).to_u32() }
+    let names_words = ENTRIES_HEAD / 4 + numbers.len() + (rows.len() * bits_each + 31) / 32
     EntryHead {
         n: rows.len().to_u8(), num_count: numbers.len().to_u8(), least: least.to_u16(),
         names_off: (names_words * 4).to_u32(), south, west, first_street, first_area_dist,
@@ -482,636 +261,323 @@ pub fn pack_entries(rows: Vec<EntryRow>, first_area_dist: u32, mut out: std.byte
     }.write_le(mut out)
     for n in numbers { out.push_u32_le(n) }
     let bits = Bits.new()
-    for i in 0..rows.len() {
-        for c in 0..COLUMNS { bits.put(mut out, columns[i][c], widths[c]) }
-    }
+    for row in columns { for c in 0..COLUMNS { bits.put(mut out, row[c], widths[c]) } }
     bits.end(mut out)
     while out.len() % 4 != 0 { out.push_byte(0) }
 }
 
-@inline
-@overflow(wrap)
-priv fn is_street(standing: u32) -> bool { standing >> 11 & 15 == capillary.dump.KIND_STREET.to_u32() }
-
-
-
-/// Cached header of one 64-entry group for fast sequential `(lat, lon)` decoding in `reverse`.
-@derive(Copy, Default)
-pub struct EntryGroup {
-    pub grp: u64 = std.u64.MAX,
-    group: u64 = 0,
-    areas: u64 = 0,
-    names: u64 = 0,
-    from: u64 = 0,
-    size: u64 = 0,
-    widths: u64 = 0,
-    number_width: u64 = 0,
-    w0: u64 = 0,
-    w1: u64 = 0,
-    base_lat: i64 = 0,
-    base_lon: i64 = 0,
-    least: u16 = 0,
-    first_street: u32 = 0,
-    first_house_base: u32 = 0,
+/// Cached header of one 64-entry group for fast sequential decoding.
+@derive(Copy, Default) pub struct EntryGroup {
+    pub grp: u64, group: u64, from: u64, size: u64, first_house_base: u32, h: EntryHead,
 }
+pub fn EntryGroup.none() -> EntryGroup { let eg = EntryGroup.r#default(); eg.grp = std.u64.MAX; eg }
 
-pub fn EntryGroup.none() -> EntryGroup { EntryGroup.r#default() }
-
-@inline
-@overflow(wrap)
-pub fn EntryGroup.open(mut eg: EntryGroup, db: Db, grp: u64) {
-    let word = db.u64_at(ENTRIES_AT, grp)
-    let group = (word >> 24) << 3
+@inline @overflow(wrap) pub fn EntryGroup.open(mut eg: EntryGroup, db: Db, grp: u64) {
+    let group = group_span(db, grp).0
     let h = EntryHead.read_le(db.d, group)
-    let widths = h.widths
-    let nw = h.number_width.to_u64()
-    eg.grp = grp
-    eg.group = group
-    eg.areas = group - h.first_area_dist.to_u64() * 4
-    eg.names = group + h.names_off.to_u64()
-    eg.widths = widths
-    eg.number_width = nw
-    eg.size = nw + (widths & 0xff) + (widths >> 8 & 0xff) + (widths >> 16 & 0xff) + (widths >> 24 & 0xff) + (widths >> 32 & 0xff)
-        + (widths >> 40 & 0xff) + (widths >> 48 & 0xff) + (widths >> 56)
-    eg.from = group + ENTRIES_HEAD + h.num_count.to_u64() * 4
-    eg.w0 = widths & 0xff
-    eg.w1 = (widths >> 8) & 0xff
-    eg.base_lat = h.south.to_i64()
-    eg.base_lon = h.west.to_i64()
-    eg.least = h.least
-    eg.first_street = h.first_street
-    eg.first_house_base = db.u32_at(FIRST_HOUSE, grp)
+    let w = h.widths
+    eg.grp = grp; eg.group = group; eg.from = group + ENTRIES_HEAD + h.num_count.to_u64() * 4
+    eg.size = h.number_width.to_u64() + (w & 0xff) + (w >> 8 & 0xff) + (w >> 16 & 0xff) + (w >> 24 & 0xff)
+        + (w >> 32 & 0xff) + (w >> 40 & 0xff) + (w >> 48 & 0xff) + (w >> 56)
+    eg.first_house_base = db.u32_at(FIRST_HOUSE, grp); eg.h = h
 }
 
-@inline
-@overflow(wrap)
-pub fn EntryGroup.point(eg: EntryGroup, d: [u8], k: u64) -> (i32, i32) {
-    let bit = k * eg.size
-    let lat = ((eg.base_lat + bits_at(d, eg.from, bit, eg.w0).to_i64()) * COORD_STEP).to_i32()
-    let lon = ((eg.base_lon + bits_at(d, eg.from, bit + eg.w0, eg.w1).to_i64()) * COORD_STEP).to_i32()
-    (lat, lon)
+@inline @overflow(wrap) pub fn EntryGroup.point(eg: EntryGroup, d: [u8], k: u64) -> (i32, i32) {
+    let (bit, w0, w1) = (k * eg.size, eg.h.widths & 0xff, (eg.h.widths >> 8) & 0xff)
+    (
+        ((eg.h.south.to_i64() + bits_at(d, eg.from, bit, w0).to_i64()) * COORD_STEP).to_i32(),
+        ((eg.h.west.to_i64() + bits_at(d, eg.from, bit + w0, w1).to_i64()) * COORD_STEP).to_i32(),
+    )
 }
 
-@inline
-@overflow(wrap)
-pub fn EntryGroup.entry(eg: EntryGroup, db: Db, id: u32, k: u64) -> Entry {
-    let d = db.d
-    let bit = k * eg.size
+@inline @overflow(wrap) pub fn EntryGroup.entry(eg: EntryGroup, db: Db, id: u32, k: u64) -> Entry {
+    let (d, bit, left) = (db.d, k * eg.size, eg.h.widths)
     let standing = (db.standing(id) & ((1u64 << OWN_BITS) - 1)).to_u32()
     let row: [u64; 8] = [0u64; 8]
-    let left = eg.widths
-    for c in 0..8 {
-        row[c] = bits_at(d, eg.from, bit, left & 0xff)
-        bit += left & 0xff
-        left = left >> 8
-    }
-    let n = bits_at(d, eg.from, bit, eg.number_width)
-    let street = is_street(standing)
+    for c in 0..8 { row[c] = bits_at(d, eg.from, bit, left & 0xff); bit += left & 0xff; left = left >> 8 }
+    let n = bits_at(d, eg.from, bit, eg.h.number_width.to_u64())
+    let (street, areas, names) = (is_street(standing), eg.group - eg.h.first_area_dist.to_u64() * 4, eg.group + eg.h.names_off.to_u64())
     Entry {
         id, standing,
-        lat: ((eg.base_lat + row[0].to_i64()) * COORD_STEP).to_i32(),
-        lon: ((eg.base_lon + row[1].to_i64()) * COORD_STEP).to_i32(),
-        importance: eg.least + row[2].to_u16(),
-        kind: (standing >> 11 & 15).to_u8(),
-        area: eg.areas + row[3] * AREA_SIZE,
-        names: eg.names + row[4],
-        street: if street { eg.first_street + row[5].to_u32() } else { 0 },
-        beside: if street || row[5] == 0 { 0 } else { eg.names + row[5] - 1 },
+        lat: ((eg.h.south.to_i64() + row[0].to_i64()) * COORD_STEP).to_i32(),
+        lon: ((eg.h.west.to_i64() + row[1].to_i64()) * COORD_STEP).to_i32(),
+        importance: eg.h.least + row[2].to_u16(), kind: (standing >> 11 & 15).to_u8(),
+        area: areas + row[3] * AREA_SIZE, names: names + row[4],
+        street: if street { eg.h.first_street + row[5].to_u32() } else { 0 },
+        beside: if street || row[5] == 0 { 0 } else { names + row[5] - 1 },
         first_house: if street { eg.first_house_base + row[6].to_u32() } else { 0 },
-        houses: row[7].to_u32(),
-        number: if n == 0 { 0 } else { db.word(eg.group + ENTRIES_HEAD + (n - 1) * 4) },
+        houses: row[7].to_u32(), number: if n == 0 { 0 } else { db.word(eg.group + ENTRIES_HEAD + (n - 1) * 4) },
     }
 }
 
-/// Decodes only (lat, lon) of entry `id` (columns 0 and 1) without decoding standings or remaining columns.
-@inline
-@overflow(wrap)
-pub fn Db.entry_point(db: Db, id: u32) -> (i32, i32) {
-    let eg = EntryGroup.none()
-    eg.open(db, id.to_u64() / BLOCK)
-    eg.point(db.d, id.to_u64() % BLOCK)
+@inline @overflow(wrap) pub fn Db.entry_point(db: Db, id: u32) -> (i32, i32) {
+    let eg = EntryGroup.none(); eg.open(db, id.to_u64() / BLOCK); eg.point(db.d, id.to_u64() % BLOCK)
+}
+@overflow(wrap) pub fn Db.entry(db: Db, id: u32) -> Entry {
+    let eg = EntryGroup.none(); eg.open(db, id.to_u64() / BLOCK); eg.entry(db, id, id.to_u64() % BLOCK)
 }
 
-@overflow(wrap)
-pub fn Db.entry(db: Db, id: u32) -> Entry {
-    let eg = EntryGroup.none()
-    eg.open(db, id.to_u64() / BLOCK)
-    eg.entry(db, id, id.to_u64() % BLOCK)
-}
+// ---- Names ----
 
-/// In the first byte of a name, beside its tag: another name of the entry follows.
-pub const ANOTHER: u8 = 0x80
-/// In the first byte of a name: a 4-byte backward distance (31-bit) follows to a shared name list in the country pool.
-pub const SHARED_NAME: u8 = 0x40
+pub const ANOTHER: u8 = 0x80; pub const SHARED_NAME: u8 = 0x40
 
-/// Encodes a 4-byte shared-name redirect at `off` in `out` for backward byte distance `dist` (< 2 GiB).
 pub fn put_shared_redirect(mut out: std.bytes.Bytes, off: u64, dist: u32) {
     assert dist < (1 << 31)
     let hi = (dist >> 24) & 0x7f
-    let b0: u8 = SHARED_NAME | (hi & 0x3f).to_u8() | (((hi >> 6) << 7) & 0x80).to_u8()
-    out.set(off, b0)
-    out.set(off + 1, (dist & 0xff).to_u8())
-    out.set(off + 2, ((dist >> 8) & 0xff).to_u8())
-    out.set(off + 3, ((dist >> 16) & 0xff).to_u8())
+    out.set(off, SHARED_NAME | (hi & 0x3f).to_u8() | (((hi >> 6) << 7) & 0x80).to_u8())
+    out.put_u24_le(off + 1, dist & 0xff_ffff)
 }
 
-/// Appends a name with a compact 2-byte header (when count < 7 and text.len < 255), followed by `name_term_bytes` per term and letters.
 pub fn pack_name(tag: u32, another: bool, terms: Vec<u32>, text: [u8], name_term_bytes: u64, mut out: std.bytes.Bytes) {
     assert tag < 8 && terms.len() < 256
-    let small_cnt = if terms.len() < 7 { terms.len().to_u8() } else { 7u8 }
-    out.push_byte(tag.to_u8() | (small_cnt << 3) | if another { ANOTHER } else { 0 })
+    out.push_byte(tag.to_u8() | (std.num.min(terms.len(), 7).to_u8() << 3) | if another { ANOTHER } else { 0 })
     if terms.len() >= 7 { out.push_byte(terms.len().to_u8()) }
     out.push_byte(std.num.min(text.len(), 255).to_u8())
     if text.len() >= 255 { out.push_u16_le(text.len().to_u16()) }
     if name_term_bytes == 3 {
-        for t in terms {
-            let id = t & TERM_MASK
-            assert id < (1 << 23)
-            let packed = (id << 1) | (t >> 31)
-            out.push_byte((packed & 0xff).to_u8())
-            out.push_byte(((packed >> 8) & 0xff).to_u8())
-            out.push_byte(((packed >> 16) & 0xff).to_u8())
-        }
+        for t in terms { let id = t & TERM_MASK; assert id < (1 << 23); out.push_u24_le((id << 1) | (t >> 31)) }
     } else {
         for t in terms { out.push_u32_le(t) }
     }
     out.push_bytes(text)
 }
 
-/// A name of an entry: tag, how many terms it has, and where these, its letters and the next name are; `next` is 0 after the last one.
-/// An entry without a name has a single one without terms and letters.
-@derive(Copy)
-pub struct Name { pub tag: u32, pub count: u64, pub terms: u64, pub text: u64, pub len: u64, pub next: u64 }
+@derive(Copy) pub struct Name { pub tag: u32, pub count: u64, pub terms: u64, pub text: u64, pub len: u64, pub next: u64 }
 
-@inline
-@overflow(wrap)
-priv fn Db.name_direct(db: Db, at: u64) -> Name {
+@inline @overflow(wrap) pub fn Db.name(db: Db, at: u64) -> Name {
     let b0 = db.d[at]
-    let p = at + 1
-    let count = ((b0 >> 3) & 7).to_u64()
-    if count == 7 {
-        count = db.d[p].to_u64()
-        p += 1
-    }
-    let len = db.d[p].to_u64()
-    p += 1
-    if len == 255 {
-        len = std.bytes.load_u16_le(db.d, p).to_u64()
-        p += 2
-    }
-    let terms = p
-    let text = terms + count * db.l.name_term_bytes
-    Name { tag: (b0 & 7).to_u32(), count, terms, text, len, next: if b0 & ANOTHER != 0 { text + len } else { 0 } }
+    let pos = if b0 & SHARED_NAME != 0 {
+        let hi = (b0 & 0x3f).to_u64() | ((b0 & 0x80).to_u64() >> 1)
+        at - ((hi << 24) | u24_le(db.d, at + 1).to_u64())
+    } else { at }
+    let (b, p) = (db.d[pos], pos + 1)
+    let count = ((b >> 3) & 7).to_u64()
+    if count == 7 { count = db.d[p].to_u64(); p += 1 }
+    let len = db.d[p].to_u64(); p += 1
+    if len == 255 { len = u16_le(db.d, p).to_u64(); p += 2 }
+    let text = p + count * db.l.name_term_bytes
+    Name { tag: (b & 7).to_u32(), count, terms: p, text, len, next: if b & ANOTHER != 0 { text + len } else { 0 } }
 }
 
-@inline
-@overflow(wrap)
-pub fn Db.name(db: Db, at: u64) -> Name {
-    let b0 = db.d[at]
-    if b0 & SHARED_NAME != 0 {
-        let hi = ((b0 & 0x3f).to_u64()) | (((b0 & 0x80).to_u64()) >> 1)
-        let lo = (std.bytes.load_u32_le(db.d, at + 1) & 0xff_ffff).to_u64()
-        return db.name_direct(at - ((hi << 24) | lo))
-    }
-    db.name_direct(at)
+@inline @overflow(wrap) pub fn Db.name_term(db: Db, name: Name, t: u64) -> (u32, bool) {
+    if db.l.name_term_bytes == 3 { let raw = u24_le(db.d, name.terms + t * 3); (raw >> 1, raw & 1 == 1) }
+    else { let raw = db.word(name.terms + t * 4); (raw & TERM_MASK, raw >> 31 == 1) }
 }
-
-/// Reads term `t` of `name`, returning (builder term id, is_minor).
-@inline
-@overflow(wrap)
-pub fn Db.name_term(db: Db, name: Name, t: u64) -> (u32, bool) {
-    if db.l.name_term_bytes == 3 {
-        let raw = std.bytes.load_u32_le(db.d, name.terms + t * 3) & 0xff_ffff
-        (raw >> 1, (raw & 1) == 1)
-    } else {
-        let raw = db.word(name.terms + t * 4)
-        (raw & TERM_MASK, (raw >> 31) == 1)
-    }
-}
-
-/// Its letters.
-@inline
-pub fn Db.letters(db: Db, n: Name) -> [u8] from { db } { db.d[n.text..n.text + n.len] }
+@inline pub fn Db.letters(db: Db, n: Name) -> [u8] from { db } { db.d[n.text..n.text + n.len] }
 
 // ---- Details ----
 
-/// What only a shown entry needs.
-@derive(Copy, Eq, std.Draw)
-pub struct Details { pub osm: u64, pub tag: u32, pub west: i32, pub north: i32, pub east: i32, pub south: i32 }
-
-/// More than the details of a group ever take.
+@derive(Copy, Eq, std.Draw) pub struct Details {
+    pub osm: u64, pub tag: u32, pub west: i32, pub north: i32, pub east: i32, pub south: i32,
+}
 priv const MOST_DETAILS: u64 = 12 + 64 * (4 + 1 + 32) + 8
 
-/// Where the group of an entry with its details is, and how long both are.
 pub fn Db.whole_group(db: Db, doc: u32) -> (u64, u64) {
-    let (at, len) = db.group(doc)
-    // Mostly the next group begins right behind them.
-    let next = doc.to_u64() / BLOCK + 1
+    let ((at, len), next) = (db.group(doc), doc.to_u64() / BLOCK + 1)
     let end = if next * 8 < db.l.spans[ENTRIES_AT].len { db.u64_at(ENTRIES_AT, next) >> 24 << 3 } else { 0 }
     (at, if end > at + len && end - at - len < MOST_DETAILS { end - at } else { len + MOST_DETAILS })
 }
 
-/// Appends the details of a group using per-type OSM delta-varints and 7-bit LEB128.
-/// Length depends only on tag equality and coordinate/OSM deltas, never on final STRINGS values.
 pub fn pack_details(rows: Vec<Details>, points: Vec<(i32, i32)>, mut out: std.bytes.Bytes) {
-    let n = rows.len()
     let tags: Vec<u32> = []
     for r in rows { if !tags.contains(r.tag) { tags.push(r.tag) } }
     out.push_byte(tags.len().to_u8())
     for t in tags { out.push_u32_le(t) }
-    // Tag index + boxed flag + quantized bbox deltas
-    for i in 0..n {
-        let r = rows[i]
-        let (lat, lon) = points[i]
+    for i in 0..rows.len() {
+        let (r, (lat, lon)) = (rows[i], points[i])
         let boxed = r.west != lon || r.east != lon || r.north != lat || r.south != lat
         put_varint(mut out, ((tags.index_of(r.tag) ?? 0) << 1) | if boxed { 1 } else { 0 })
         if boxed {
             let (qlat, qlon) = (q_coord(lat), q_coord(lon))
-            put_varint(mut out, folded(qlon - q_coord(r.west)))
-            put_varint(mut out, folded(q_coord(r.north) - qlat))
-            put_varint(mut out, folded(q_coord(r.east) - qlon))
-            put_varint(mut out, folded(qlat - q_coord(r.south)))
+            for delta in [qlon - q_coord(r.west), q_coord(r.north) - qlat, q_coord(r.east) - qlon, qlat - q_coord(r.south)] {
+                put_varint(mut out, zigzag_encode(delta))
+            }
         }
     }
-    // Mode-coded OSM IDs (no << 2 shift per varint)
     let osms: Vec<u64> = [r.osm for r in rows]
     pack_osm_stream(osms, mut out)
 }
 
-@inline
-@overflow(wrap)
-priv fn read_box_deltas(d: [u8], mut p: u64) -> (i32, i32, i32, i32) {
-    let dw = (unfolded(read_varint(d, mut p)) * COORD_STEP).to_i32()
-    let dn = (unfolded(read_varint(d, mut p)) * COORD_STEP).to_i32()
-    let de = (unfolded(read_varint(d, mut p)) * COORD_STEP).to_i32()
-    let ds = (unfolded(read_varint(d, mut p)) * COORD_STEP).to_i32()
-    (dw, dn, de, ds)
-}
-
-/// The details of an entry with this point. They lie behind those of the group that a search needs.
-@overflow(wrap)
-pub fn Db.details(db: Db, id: u32, lat: i32, lon: i32) -> Details {
-    let (group, len) = db.group(id)
-    let n = db.d[group].to_u64()
-    let at = group + len
-    let tags = db.d[at].to_u64()
-    let p = at + 1 + tags * 4
-    let k = id.to_u64() % BLOCK
-    let out = Details { osm: 0, tag: 0, west: lon, north: lat, east: lon, south: lat }
-    for i in 0..n {
-        let first = read_varint(db.d, mut p)
-        if first & 1 == 1 {
-            let (dw, dn, de, ds) = read_box_deltas(db.d, mut p)
-            if i == k {
-                out.west = lon.wrapping_sub(dw)
-                out.north = lat.wrapping_add(dn)
-                out.east = lon.wrapping_add(de)
-                out.south = lat.wrapping_sub(ds)
-            }
-        }
-        if i == k {
-            out.tag = std.bytes.load_u32_le(db.d, at + 1 + (first >> 1) * 4)
-        }
-    }
-    out.osm = read_osm_at(db.d, p, n, k)
-    out
-}
-
-/// Cached 64-entry DETAILS group: unpacks tags & bounding boxes once in O(n) instead of O(n^2) when scanning multiple docs in one group.
+/// Cached 64-entry DETAILS group: unpacks tags & bounding boxes once in O(n).
 pub struct DetailsGroup {
-    pub grp: u64,
-    pub n: u64,
-    pub osm_at: u64,
-    pub tags: [u32; 64],
-    pub boxed: u64,
-    pub dw: [i32; 64],
-    pub dn: [i32; 64],
-    pub de: [i32; 64],
-    pub ds: [i32; 64],
+    pub grp: u64 = std.u64.MAX, n: u64 = 0, osm_at: u64 = 0,
+    tags: [u32; 64] = [0u32; 64], boxed: u64 = 0, boxes: [(i32, i32, i32, i32); 64],
 }
+pub fn DetailsGroup.none() -> DetailsGroup { DetailsGroup { boxes: [(0i32, 0i32, 0i32, 0i32); 64] } }
+@inline @overflow(wrap) priv fn read_delta_coord(d: [u8], mut p: u64) -> i32 { (read_delta(d, mut p) * COORD_STEP).to_i32() }
 
-pub fn DetailsGroup.none() -> DetailsGroup {
-    DetailsGroup {
-        grp: std.u64.MAX,
-        n: 0,
-        osm_at: 0,
-        tags: [0u32; 64],
-        boxed: 0,
-        dw: [0i32; 64],
-        dn: [0i32; 64],
-        de: [0i32; 64],
-        ds: [0i32; 64],
-    }
-}
-
-@overflow(wrap)
-pub fn DetailsGroup.open(mut dg: DetailsGroup, db: Db, grp: u64) {
-    let word = db.u64_at(ENTRIES_AT, grp)
-    let group = (word >> 24) << 3
-    let len = (word & 0xff_ffff) << 3
-    let n = db.d[group].to_u64()
-    let at = group + len
-    let n_tags = db.d[at].to_u64()
-    let p = at + 1 + n_tags * 4
-    dg.grp = grp
-    dg.n = n
-    let boxed: u64 = 0
+@overflow(wrap) pub fn DetailsGroup.open(mut dg: DetailsGroup, db: Db, grp: u64) {
+    let (group, len) = group_span(db, grp)
+    let (n, at) = (db.d[group].to_u64(), group + len)
+    let (p, boxed) = (at + 1 + db.d[at].to_u64() * 4, 0u64)
     for i in 0..n {
         let first = read_varint(db.d, mut p)
         if first & 1 == 1 {
             boxed |= 1u64 << i.to_u32()
-            let (dw, dn, de, ds) = read_box_deltas(db.d, mut p)
-            dg.dw[i] = dw
-            dg.dn[i] = dn
-            dg.de[i] = de
-            dg.ds[i] = ds
+            dg.boxes[i] = (
+                read_delta_coord(db.d, mut p), read_delta_coord(db.d, mut p),
+                read_delta_coord(db.d, mut p), read_delta_coord(db.d, mut p),
+            )
         }
-        dg.tags[i] = std.bytes.load_u32_le(db.d, at + 1 + (first >> 1) * 4)
+        dg.tags[i] = u32_le(db.d, at + 1 + (first >> 1) * 4)
     }
-    dg.osm_at = p
-    dg.boxed = boxed
+    dg.grp = grp; dg.n = n; dg.osm_at = p; dg.boxed = boxed
 }
 
-@inline
-@overflow(wrap)
-pub fn DetailsGroup.osm(dg: DetailsGroup, d: [u8], k: u64) -> u64 {
-    read_osm_at(d, dg.osm_at, dg.n, k)
-}
-
-@inline
-@overflow(wrap)
-pub fn DetailsGroup.get(dg: DetailsGroup, k: u64, lat: i32, lon: i32) -> Details {
-    if dg.boxed & (1u64 << k.to_u32()) != 0 {
-        Details {
-            osm: 0,
-            tag: dg.tags[k],
-            west: lon.wrapping_sub(dg.dw[k]),
-            north: lat.wrapping_add(dg.dn[k]),
-            east: lon.wrapping_add(dg.de[k]),
-            south: lat.wrapping_sub(dg.ds[k]),
-        }
-    } else {
-        Details { osm: 0, tag: dg.tags[k], west: lon, north: lat, east: lon, south: lat }
+@inline @overflow(wrap) pub fn DetailsGroup.osm(dg: DetailsGroup, d: [u8], k: u64) -> u64 { read_osm_at(d, dg.osm_at, dg.n, k) }
+@inline @overflow(wrap) pub fn DetailsGroup.get(dg: DetailsGroup, k: u64, lat: i32, lon: i32) -> Details {
+    let (dw, dn, de, ds) = if dg.boxed & (1u64 << k.to_u32()) != 0 { dg.boxes[k] } else { (0i32, 0i32, 0i32, 0i32) }
+    Details {
+        osm: 0, tag: dg.tags[k],
+        west: lon.wrapping_sub(dw), north: lat.wrapping_add(dn), east: lon.wrapping_add(de), south: lat.wrapping_sub(ds),
     }
 }
+@overflow(wrap) pub fn Db.details(db: Db, id: u32, lat: i32, lon: i32) -> Details {
+    let (dg, k) = (DetailsGroup.none(), id.to_u64() % BLOCK)
+    dg.open(db, id.to_u64() / BLOCK)
+    let out = dg.get(k, lat, lon); out.osm = dg.osm(db.d, k); out
+}
+
 // ---- Grid cells ----
 
-/// So many cells lie together. They are always read together.
-pub const CELL_STEP: u64 = 32
-/// A number of a house or an entry has so many bits beside its cell, and so has a place among the packed cells. A cell needs the other 34.
-pub const CELL_NUMBER_BITS: u32 = 30
-priv const CELL_NUMBERS: u64 = (1 << 30) - 1
+pub const CELL_STEP: u64 = 32; pub const CELL_NUMBER_BITS: u32 = 30; priv const CELL_NUMBERS: u64 = (1 << 30) - 1
 
-/// Appends sorted `cell << 30 | number` in bundles: how many cells, then for each how far it is from the one before, how many numbers it
-/// has, and these. `guide` gets the first cell of every bundle and where the bundle is, counted from `base`.
-pub fn pack_cells(items: [u64], base: u64, mut out: std.bytes.Bytes, mut guide: Vec<u64>) {
-    let bits = Bits.new()
-    let starts: Vec<u64> = []
-    let i: u64 = 0
-    while i < items.len() {
+@overflow(wrap)
+priv fn pack_cell_stream(n: u64, base: u64, fine: bool, mut out: std.bytes.Bytes, mut guide: Vec<u64>, item: u64 -> (u64, u64)) {
+    let (bits, starts, i): (Bits, Vec<u64>, u64) = (Bits.new(), [], 0)
+    while i < n {
         starts.clear()
-        let end = i
+        let (end, count): (u64, u64) = (i, 0)
         loop {
             starts.push(end)
-            if end == items.len() || starts.len() > CELL_STEP { break }
-            let cell = items[end] >> CELL_NUMBER_BITS
-            while end < items.len() && items[end] >> CELL_NUMBER_BITS == cell { end += 1 }
+            if end == n || starts.len() > CELL_STEP || (fine && starts.len() > 1 && count >= 256) { break }
+            let (cell, run) = (item(end).0, end)
+            while end < n && item(end).0 == cell { end += 1 }
+            count += end - run
         }
-        assert base + out.len() <= CELL_NUMBERS
-        guide.push((items[i] & ~CELL_NUMBERS) | (base + out.len()))
+        let (first_cell, off) = (item(i).0, base + out.len())
+        if fine { guide.push(first_cell); guide.push(off) }
+        else { assert off <= CELL_NUMBERS; guide.push((first_cell << CELL_NUMBER_BITS) | off) }
         bits.put_short(mut out, starts.len() - 1)
-        let cell = items[i] >> CELL_NUMBER_BITS
-        let last: u64 = 0
+        let (prev_cell, last): (u64, i64) = (first_cell, 0)
         for s in 0..starts.len() - 1 {
-            let next = items[starts[s]] >> CELL_NUMBER_BITS
-            bits.put_short(mut out, next - cell)
-            cell = next
-            bits.put_short(mut out, starts[s + 1] - starts[s])
-            for k in starts[s]..starts[s + 1] {
-                let number = items[k] & CELL_NUMBERS
-                bits.put_short(mut out, if k == starts[s] { folded(number.to_i64() - last.to_i64()) } else { number - last })
-                last = number
+            let (lo, hi) = (starts[s], starts[s + 1])
+            let cell = item(lo).0
+            bits.put_short(mut out, cell - prev_cell); prev_cell = cell
+            bits.put_short(mut out, hi - lo)
+            for k in lo..hi {
+                let id = item(k).1.to_i64()
+                bits.put_short(mut out, if k == lo { zigzag_encode(id - last) } else { (id - last).to_u64() })
+                last = id
             }
         }
-        bits.end(mut out)
-        i = end
+        bits.end(mut out); i = end
     }
 }
 
-@inline
-@overflow(wrap)
+pub fn pack_cells(items: [u64], base: u64, mut out: std.bytes.Bytes, mut guide: Vec<u64>) {
+    pack_cell_stream(items.len(), base, false, mut out, mut guide) { k => (items[k] >> CELL_NUMBER_BITS, items[k] & CELL_NUMBERS) }
+}
+pub fn pack_fine_cells(items: [(u64, u32)], base: u64, mut out: std.bytes.Bytes, mut guide: Vec<u64>) {
+    pack_cell_stream(items.len(), base, true, mut out, mut guide) { k => (items[k].0, items[k].1.to_u64()) }
+}
+
+@inline @overflow(wrap)
 priv fn visit_cell_bundle(d: [u8], base: u64, first_cell: u64, off: u64, from: u64, to: u64, f: (u64, u64) -> ()) {
-    let at = (base + off) * 2
-    let cell = first_cell
-    let last: i64 = 0
+    let (at, cell, last) = ((base + off) * 2, first_cell, 0i64)
     for _c in 0..short_at(d, mut at) {
         cell += short_at(d, mut at)
         if cell >= to { return }
         let n = short_at(d, mut at)
-        last += unfolded(short_at(d, mut at))
-        if cell < from {
-            for _k in 1..n { last += short_at(d, mut at).to_i64() }
-            continue
-        }
-        for k in 0..n {
-            if k > 0 { last += short_at(d, mut at).to_i64() }
-            f(cell, last.to_u64())
-        }
+        last += zigzag_decode(short_at(d, mut at))
+        if cell < from { for _k in 1..n { last += short_at(d, mut at).to_i64() }; continue }
+        for k in 0..n { if k > 0 { last += short_at(d, mut at).to_i64() }; f(cell, last.to_u64()) }
     }
 }
 
-/// Reads what the bundle that a word of the guide names has of the cells `from..to`, as `cell << 30 | number`. `base`: where the
-/// bundles begin.
+@overflow(wrap) pub fn unpack_cells(d: [u8], base: u64, word: u64, from: u64, to: u64, mut out: Vec<u64>) {
+    visit_cell_bundle(d, base, word >> CELL_NUMBER_BITS, word & CELL_NUMBERS, from, to) { c, id =>
+        out.push((c << CELL_NUMBER_BITS) | id)
+    }
+}
+@overflow(wrap) pub fn unpack_fine_cells_ids(d: [u8], base: u64, first_cell: u64, off: u64, from: u64, to: u64, mut out: Vec<u32>) {
+    visit_cell_bundle(d, base, first_cell, off, from, to) { _c, id => out.push(id.to_u32()) }
+}
 @overflow(wrap)
-pub fn unpack_cells(d: [u8], base: u64, word: u64, from: u64, to: u64, mut out: Vec<u64>) {
-    visit_cell_bundle(d, base, word >> CELL_NUMBER_BITS, word & CELL_NUMBERS, from, to) { cell, id =>
-        out.push((cell << CELL_NUMBER_BITS) | id)
-    }
+pub fn unpack_fine_cells_pairs(
+    d: [u8], base: u64, first_cell: u64, off: u64, from: u64, to: u64, id_base: u32, mut out: Vec<(u64, u32)>,
+) {
+    visit_cell_bundle(d, base, first_cell, off, from, to) { c, id => out.push((c, id.to_u32() + id_base)) }
 }
 
-/// The bundles in which the cells `from..to` are, as places in the guide.
-pub fn Db.bundles(db: Db, guide: u64, from: u64, to: u64) -> (u64, u64) {
-    let n = db.l.spans[guide].len / 8
-    let first = db.guide_place(guide, n, from + 1)
-    (std.num.max(first, 1) - 1, db.guide_place(guide, n, to))
+@inline priv fn Db.guide_cell(db: Db, g: u64, i: u64, fine: bool) -> u64 {
+    if fine { db.u64_at(g, i * 2) } else { db.u64_at(g, i) >> CELL_NUMBER_BITS }
 }
-
-/// The first bundle that begins with `cell` or a later one.
-priv fn Db.guide_place(db: Db, guide: u64, n: u64, cell: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = n
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if db.u64_at(guide, mid) >> CELL_NUMBER_BITS < cell { lo = mid + 1 } else { hi = mid }
-    }
-    lo
+@inline priv fn Db.guide_off(db: Db, g: u64, i: u64, fine: bool) -> u64 {
+    if fine { db.u64_at(g, i * 2 + 1) } else { db.u64_at(g, i) & CELL_NUMBERS }
 }
-
-/// Where the bundles `from..to` are in the file: place and length.
-pub fn Db.bundles_span(db: Db, guide: u64, section: u64, from: u64, to: u64) -> (u64, u64) {
-    if from >= to { return (0, 0) }
-    let span = db.l.spans[section]
-    let at = db.u64_at(guide, from) & CELL_NUMBERS
-    let end = if to < db.l.spans[guide].len / 8 { db.u64_at(guide, to) & CELL_NUMBERS } else { span.len }
-    (span.at + at, end - at)
-}
-
-/// Packs sorted `(cell_key_5k, house_id)` items into 2-u64-guided bundles (`guide` holds `[cell_key, byte_offset]` pairs).
-@overflow(wrap)
-pub fn pack_fine_cells(items: [(u64, u32)], base: u64, mut out: std.bytes.Bytes, mut guide: Vec<u64>) {
-    let starts: Vec<u64> = []
-    let i: u64 = 0
-    while i < items.len() {
-        starts.push(i)
-        let first = i
-        let cell = items[first].0
-        while i < items.len() && items[i].0 == cell { i += 1 }
-    }
-    let s: u64 = 0
-    while s < starts.len() {
-        let from = s
-        let count: u64 = 0
-        while s < starts.len() && (s == from || (s - from < CELL_STEP && count < 256)) {
-            let end = if s + 1 < starts.len() { starts[s + 1] } else { items.len() }
-            count += end - starts[s]
-            s += 1
-        }
-        let first_cell = items[starts[from]].0
-        guide.push(first_cell)
-        guide.push(base + out.len())
-        let bits = Bits.new()
-        bits.put_short(mut out, s - from)
-        let prev_cell = first_cell
-        let last: i64 = 0
-        for c in from..s {
-            let lo = starts[c]
-            let hi = if c + 1 < starts.len() { starts[c + 1] } else { items.len() }
-            let cell = items[lo].0
-            bits.put_short(mut out, cell - prev_cell)
-            prev_cell = cell
-            bits.put_short(mut out, hi - lo)
-            let first_id = items[lo].1.to_i64()
-            bits.put_short(mut out, folded(first_id - last))
-            last = first_id
-            for k in lo + 1..hi {
-                let id = items[k].1.to_i64()
-                bits.put_short(mut out, (id - last).to_u64())
-                last = id
-            }
-        }
-        bits.end(mut out)
-    }
-}
-
-/// Unpacks `house_id`s of fine cells `from..to` from one bundle directly into `out: Vec<u32>`.
-@overflow(wrap)
-pub fn unpack_fine_cells_ids(d: [u8], base: u64, first_cell: u64, off: u64, from: u64, to: u64, mut out: Vec<u32>) {
-    visit_cell_bundle(d, base, first_cell, off, from, to) { _cell, id =>
-        out.push(id.to_u32())
-    }
-}
-
-/// Unpacks `(cell_key_5k, house_id)` pairs of fine cells `from..to` (used during linking).
-@overflow(wrap)
-pub fn unpack_fine_cells_pairs(d: [u8], base: u64, first_cell: u64, off: u64, from: u64, to: u64, id_base: u32, mut out: Vec<(u64, u32)>) {
-    visit_cell_bundle(d, base, first_cell, off, from, to) { cell, id =>
-        out.push((cell, id.to_u32() + id_base))
-    }
-}
-
-/// Bundles in a 2-u64 fine-cell guide (`CELL_GUIDE`) covering cells `from..to`.
-pub fn Db.fine_bundles(db: Db, guide: u64, from: u64, to: u64) -> (u64, u64) {
-    let n = db.l.spans[guide].len / 16
+priv fn Db.bundles_of(db: Db, guide: u64, from: u64, to: u64, fine: bool) -> (u64, u64) {
+    let n = db.l.spans[guide].len / if fine { 16 } else { 8 }
     if n == 0 { return (0, 0) }
-    let first = db.fine_guide_place(guide, n, from + 1)
-    (std.num.max(first, 1) - 1, db.fine_guide_place(guide, n, to))
+    let first = partition_point(n) { m => db.guide_cell(guide, m, fine) < from + 1 }
+    (std.num.max(first, 1) - 1, partition_point(n) { m => db.guide_cell(guide, m, fine) < to })
 }
-
-priv fn Db.fine_guide_place(db: Db, guide: u64, n: u64, cell: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = n
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if db.u64_at(guide, mid * 2) < cell { lo = mid + 1 } else { hi = mid }
-    }
-    lo
-}
-
-pub fn Db.fine_bundles_span(db: Db, guide: u64, section: u64, from: u64, to: u64) -> (u64, u64) {
+priv fn Db.bundles_span_of(db: Db, guide: u64, section: u64, from: u64, to: u64, fine: bool) -> (u64, u64) {
     if from >= to { return (0, 0) }
-    let span = db.l.spans[section]
-    let n = db.l.spans[guide].len / 16
-    let at = db.u64_at(guide, from * 2 + 1)
-    let end = if to < n { db.u64_at(guide, to * 2 + 1) } else { span.len }
+    let (span, n) = (db.l.spans[section], db.l.spans[guide].len / if fine { 16 } else { 8 })
+    let at = db.guide_off(guide, from, fine)
+    let end = if to < n { db.guide_off(guide, to, fine) } else { span.len }
     (span.at + at, end - at)
 }
+pub fn Db.bundles(db: Db, guide: u64, from: u64, to: u64) -> (u64, u64) { db.bundles_of(guide, from, to, false) }
+pub fn Db.fine_bundles(db: Db, guide: u64, from: u64, to: u64) -> (u64, u64) { db.bundles_of(guide, from, to, true) }
+pub fn Db.bundles_span(db: Db, g: u64, s: u64, from: u64, to: u64) -> (u64, u64) { db.bundles_span_of(g, s, from, to, false) }
+pub fn Db.fine_bundles_span(db: Db, g: u64, s: u64, from: u64, to: u64) -> (u64, u64) { db.bundles_span_of(g, s, from, to, true) }
 
-// ---- Packed Place Boxes (PLACES section in v14; flat u64 standings live in STANDING_RAW) ----
+// ---- Packed Place Boxes (`PLACES` section) ----
 
-/// Appends the box around the entries of a group and in which part of it each of them lies, without its houses.
 pub fn pack_places(xs: [u16; 64], ys: [u16; 64], n: u64, mut bits: Bits, mut out: std.bytes.Bytes) {
     let (west, south, east, north) = (xs[0], ys[0], xs[0], ys[0])
     for i in 1..n {
-        west = std.num.min(west, xs[i])
-        south = std.num.min(south, ys[i])
-        east = std.num.max(east, xs[i])
-        north = std.num.max(north, ys[i])
+        west = std.num.min(west, xs[i]); south = std.num.min(south, ys[i])
+        east = std.num.max(east, xs[i]); north = std.num.max(north, ys[i])
     }
-    for x in [west, south, east, north] { bits.put(mut out, x.to_u64(), 16) }
-    let (x, y) = (cell_bits(west, east), cell_bits(south, north))
+    for v in [west, south, east, north] { bits.put(mut out, v.to_u64(), 16) }
+    let (cx, cy, px, py) = (cell_bits(west, east), cell_bits(south, north), place_bits(west, east), place_bits(south, north))
     for i in 0..n {
-        bits.put(mut out, ((xs[i] - west).to_u32() >> x).to_u64(), place_bits(west, east))
-        bits.put(mut out, ((ys[i] - south).to_u32() >> y).to_u64(), place_bits(south, north))
+        bits.put(mut out, ((xs[i] - west).to_u32() >> cx).to_u64(), px)
+        bits.put(mut out, ((ys[i] - south).to_u32() >> cy).to_u64(), py)
     }
 }
 
-/// 64 packed entry place boxes, decoded directly from an aligned 8-byte header with zero bit-scattering.
-@derive(Copy, Default)
-pub struct PlaceBoxes {
-    pub at: u64 = 0, west: u16 = 0, south: u16 = 0, east: u16 = 0, north: u16 = 0, wide: u64 = 0, high: u64 = 0, cx: u32 = 0, cy: u32 = 0,
+/// 64 packed entry place boxes decoded directly from an 8-byte header.
+@derive(Copy, Default) pub struct PlaceBoxes {
+    pub at: u64 = 0, west: u16 = 0, south: u16 = 0, east: u16 = 0, north: u16 = 0,
+    wide: u64 = 0, high: u64 = 0, cx: u32 = 0, cy: u32 = 0,
 }
-
-/// For a searcher that has not read any yet.
 pub fn PlaceBoxes.none() -> PlaceBoxes { PlaceBoxes.r#default() }
-
-@inline
-@overflow(wrap)
-pub fn PlaceBoxes.open(mut p: PlaceBoxes, d: [u8], at: u64) {
-    let box_word = std.bytes.load_u64_le(d, at)
-    p.at = at
-    p.west = (box_word & 0xffff).to_u16()
-    p.south = ((box_word >> 16) & 0xffff).to_u16()
-    p.east = ((box_word >> 32) & 0xffff).to_u16()
-    p.north = (box_word >> 48).to_u16()
-    p.wide = place_bits(p.west, p.east).to_u64()
-    p.high = place_bits(p.south, p.north).to_u64()
-    p.cx = cell_bits(p.west, p.east)
-    p.cy = cell_bits(p.south, p.north)
+@inline @overflow(wrap) pub fn PlaceBoxes.open(mut p: PlaceBoxes, d: [u8], at: u64) {
+    let w = u64_le(d, at)
+    p.at = at; p.west = (w & 0xffff).to_u16(); p.south = ((w >> 16) & 0xffff).to_u16()
+    p.east = ((w >> 32) & 0xffff).to_u16(); p.north = (w >> 48).to_u16()
+    p.wide = place_bits(p.west, p.east).to_u64(); p.high = place_bits(p.south, p.north).to_u64()
+    p.cx = cell_bits(p.west, p.east); p.cy = cell_bits(p.south, p.north)
 }
-
-@inline
-@overflow(wrap)
-pub fn PlaceBoxes.place(p: PlaceBoxes, d: [u8], k: u64) -> [u16; 4] {
+@inline @overflow(wrap) pub fn PlaceBoxes.place(p: PlaceBoxes, d: [u8], k: u64) -> [u16; 4] {
     let own = 64 + k * (p.wide + p.high)
     let left = p.west.to_u32() + (bits_at(d, p.at, own, p.wide).to_u32() << p.cx)
     let low = p.south.to_u32() + (bits_at(d, p.at, own + p.wide, p.high).to_u32() << p.cy)
-    [left.to_u16(), low.to_u16(), std.num.min(left + (1u32 << p.cx) - 1, p.east.to_u32()).to_u16(), std.num.min(low + (1u32 << p.cy) - 1, p.north.to_u32()).to_u16()]
+    let right = std.num.min(left + (1u32 << p.cx) - 1, p.east.to_u32()).to_u16()
+    let high = std.num.min(low + (1u32 << p.cy) - 1, p.north.to_u32()).to_u16()
+    [left.to_u16(), low.to_u16(), right, high]
 }
-
-/// Where the packed place boxes of a group of entries are, for going through whole ranges of them.
-@inline
-pub fn Db.group_places(db: Db, group: u64) -> u64 { db.l.spans[PLACES].at + db.u32_at(PLACES_AT, group).to_u64() }
-
+@inline pub fn Db.group_places(db: Db, group: u64) -> u64 { db.l.spans[PLACES].at + db.u32_at(PLACES_AT, group).to_u64() }
 
 test "short numbers, folded numbers and numbers of any width" {
-    let out = std.bytes.Bytes.new()
+    let (out, bits, at) = (std.bytes.Bytes.new(), Bits.new(), 0u64)
     let list: Vec<u64> = [0, 7, 8, 63, 64, 5_000_000_000, (1 << 45) - 1, 1]
-    let bits = Bits.new()
     for x in list { bits.put_short(mut out, x) }
-    bits.end(mut out)
-    out.push_u64_le(0)
-    let at: u64 = 0
+    bits.end(mut out); out.push_u64_le(0)
     for x in list { assert short_at(out, mut at) == x }
-    for x in [0i64, 1, -1, 2, -2, 1_800_000_000, -1_800_000_000] { assert unfolded(folded(x)) == x }
+    for x in [0i64, 1, -1, 2, -2, 1_800_000_000, -1_800_000_000] { assert zigzag_decode(zigzag_encode(x)) == x }
 }
-

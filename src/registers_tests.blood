@@ -1,114 +1,95 @@
 namespace capillary.registers
 
+priv fn utf8(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
 test "house numbers and postcodes in different spellings" {
-    let a = std.bytes.Bytes.new()
-    let b = std.bytes.Bytes.new()
-    for x in [("12 A", "12a"), ("12/A", "12A"), ("5 bis", "5bis"), ("12 / 1", "12/1"), ("4.", "4"), ("75號", "75")] {
-        plain_number(std.bytes.of_str(x.0), mut a)
-        plain_number(std.bytes.of_str(x.1), mut b)
-        assert std.bytes.eq(a, b)
-    }
-    for x in [("12/1", "121"), ("12-14", "1214"), ("12", "12a")] {
-        plain_number(std.bytes.of_str(x.0), mut a)
-        plain_number(std.bytes.of_str(x.1), mut b)
-        assert !std.bytes.eq(a, b)
-    }
+    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for x in [
+        ("12 A", "12a", true), ("12/A", "12A", true), ("5 bis", "5bis", true), ("12 / 1", "12/1", true), ("4.", "4", true),
+        ("75號", "75", true), ("12/1", "121", false), ("12-14", "1214", false), ("12", "12a", false),
+    ] { plain_number(std.bytes.of_str(x.0), mut a); plain_number(std.bytes.of_str(x.1), mut b); assert std.bytes.eq(a, b) == x.2 }
     for x in [("1016 DV", "1016dv", "nl"), ("LT-90445", "90445", "lt"), ("38-400", "38400", "pl")] {
         plain_code(std.bytes.of_str(x.0), std.bytes.of_str(x.2), mut a)
-        plain_code(std.bytes.of_str(x.1), std.bytes.of_str(x.2), mut b)
-        assert std.bytes.eq(a, b)
+        plain_code(std.bytes.of_str(x.1), std.bytes.of_str(x.2), mut b); assert std.bytes.eq(a, b)
     }
 }
 
-/// Builds the fixture with a register of Germany and looks at every house of the index.
+priv fn fmt_house(db: capillary.index.Db, h: u32) -> str {
+    let d = db.doc(db.doc_of_house(h))
+    let (nm, num) = (utf8(capillary.index.display_name(db, d.names, 0)), utf8(db.string(db.house(h).number)))
+    let (pc, ct) = (utf8(db.text(db.area_postcode(d.area))), utf8(db.text(db.area_part(d.area, capillary.dump.CITY, 0))))
+    "$nm $num, $pc $ct, ${utf8(db.text(db.area_part(d.area, capillary.dump.DISTRICT, 0)))}"
+}
+
+priv fn expect_refused(dump: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let r: Option<capillary.build.Report> = try capillary.build.build_with_addresses(dump, "bad.geo", "addresses")
+    assert r is .None && !std.sys.Fs.exists("bad.geo")?
+}
+
 test "a register adds what the map lacks, corrects postcodes and repeats nothing" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
-        let lines = "50.7785\t8.7748\t6\tKönigsberger Straße\t35043\tMarburg an der Lahn\t\n"
-        lines.push("50.7785\t8.7749\t6A\tKÖNIGSBERGER STR\t35043\tMarburg an der Lahn\t\n")
-        lines.push("50.7785\t8.7752\t8\tKönigsberger Straße\t35043\tMarburg an der Lahn\t\n")
-        lines.push("50.7786\t8.7752\t8\tKönigsberger Straße\t35043\tMarburg an der Lahn\t\n")
-        lines.push("50.7701\t8.5801\t6\tKönigsberger Straße\t35076\tGladenbach\t\n")
-        lines.push("50.7790\t8.7760\t4\tWeg ohne Karte\t35043\tMarburg an der Lahn\t\n")
-        // The same number a few steps on, but in the next town.
-        lines.push("50.7786\t8.7758\t12-14\tKönigsberger Straße\t35041\tCölbe\t\n")
-        lines.push("50.7785\t8.7760\t12-14\tKönigsberger Straße\t35043\tMarburg an der Lahn\t\n")
-        lines.push("40.0\t1.0\t1\tWeit weg\t99999\tNirgends\t\n")
-        std.sys.Fs.make_dir_all("addresses")?
+        let (k, m): (view str, view str) = ("Königsberger Straße", "Marburg an der Lahn")
+        let lines = ""
+        for r in [
+            ("50.7785", "8.7748", "6", k, "35043", m), ("50.7785", "8.7749", "6A", "KÖNIGSBERGER STR", "35043", m),
+            ("50.7785", "8.7752", "8", k, "35043", m), ("50.7786", "8.7752", "8", k, "35043", m),
+            ("50.7701", "8.5801", "6", k, "35076", "Gladenbach"), ("50.7790", "8.7760", "4", "Weg ohne Karte", "35043", m),
+            ("50.7786", "8.7758", "12-14", k, "35041", "Cölbe"), ("50.7785", "8.7760", "12-14", k, "35043", m),
+            ("40.0", "1.0", "1", "Weit weg", "99999", "Nirgends"),
+        ] { lines.push("${r.0}\t${r.1}\t${r.2}\t${r.3}\t${r.4}\t${r.5}\t\n") }
+        std.sys.Fs.make_dir_all("addresses")?; std.sys.Fs.write("addresses/counts", std.bytes.of_str("de\t9\n"))?
         std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t9\n"))?
-        std.sys.Fs.write("addresses/counts", std.bytes.of_str("de\t9\n"))?
-        let next_town = capillary.fixture.area("Cölbe", "", "Marburg-Biedenkopf", "35041").replace("@", "Lahnweg")
+        let next = capillary.fixture.area("Cölbe", "", "Marburg-Biedenkopf", "35041").replace("@", "Lahnweg")
         let map = capillary.fixture.dump()
-        map.push(capillary.fixture.place(40, "building", "yes", "house", "0.0", "\"housenumber\":\"1\",$next_town", "8.7790", "50.7810"))
+        map.push(capillary.fixture.place(40, "building", "yes", "house", "0.0", "\"housenumber\":\"1\",$next", "8.7790", "50.7810"))
         let dump = std.bytes.of_str(map)
         let before = capillary.build.build_from_text(dump, "before.geo")?
-        let report = capillary.build.build_with_addresses(dump, "test.geo", "addresses")?
-        assert report.houses == before.houses + 3
-        let d = std.sys.Fs.read("test.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let seen: Vec<str> = []
-        for h in 0..db.l.houses.to_u32() {
-            let doc = db.doc(db.doc_of_house(h))
-            seen.push("${std.text.from_utf8_lossy(capillary.index.display_name(db, doc.names, 0))} ${std.text.from_utf8_lossy(db.string(db.house(h).number))}, ${std.text.from_utf8_lossy(db.text(db.area_postcode(doc.area)))} ${std.text.from_utf8_lossy(db.text(db.area_part(doc.area, capillary.dump.CITY, 0)))}, ${std.text.from_utf8_lossy(db.text(db.area_part(doc.area, capillary.dump.DISTRICT, 0)))}")
-        }
+        assert capillary.build.build_with_addresses(dump, "test.geo", "addresses")?.houses == before.houses + 3
+        let d = std.sys.Fs.read("test.geo")?; let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let seen = [fmt_house(db, h) for h in 0..db.l.houses.to_u32()]
         for x in [
-            "Königsberger Straße 6, 35043 Marburg, Cappel", "Königsberger Straße 6 a, 35043 Marburg, Cappel", "Königsberger Straße 8, 35043 Marburg, Cappel",
-            "Königsberger Straße 6, 35076 Gladenbach, ", "Königsberger Straße 12-14, 35043 Marburg, Cappel",
-            "Königsberger Straße 12-14, 35041 Cölbe, ", "Weg ohne Karte 4, 35043 Marburg, Cappel",
-        ] {
-            let n: u64 = 0
-            for s in seen { if s == x { n += 1 } }
-            assert n == 1
-        }
-        // Without its last line, or with a line of other columns, a file is refused.
-        for bad in [lines.clone(), "${lines}end\t6\n", "50.1\t8.1\t6\tWeg\nend\t1\n", "${lines}end\t9\n${lines}"] {
-            std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str(bad))?
-            let refused: Option<capillary.build.Report> = try capillary.build.build_with_addresses(dump, "bad.geo", "addresses")
-            assert refused is .None && !std.sys.Fs.exists("bad.geo")?
-        }
-        // So is a list of counts that is not one, and a register that is in the list but not there.
+            "$k 6, 35043 Marburg, Cappel", "$k 6 a, 35043 Marburg, Cappel", "$k 8, 35043 Marburg, Cappel",
+            "$k 6, 35076 Gladenbach, ", "$k 12-14, 35043 Marburg, Cappel", "$k 12-14, 35041 Cölbe, ",
+            "Weg ohne Karte 4, 35043 Marburg, Cappel",
+        ] { let n: u64 = 0; for s in seen { if s == x { n += 1 } }; assert n == 1 }
+        for bad in [lines.clone(), "${lines}end\t6\n", "50.1\t8.1\t6\tWeg\nend\t1\n", "${lines}end\t9\n${lines}"]
+        { std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str(bad))?; expect_refused(dump)? }
         std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t9\n"))?
         for bad in ["de\n", "de\tmany\n", "Germany\t9\n", "de\t0\n", "de\t9\n"] {
             std.sys.Fs.write("addresses/counts", std.bytes.of_str(bad))?
-            if bad == "de\t9\n" { std.sys.Fs.remove("addresses/de.tsv")? }
-            let refused: Option<capillary.build.Report> = try capillary.build.build_with_addresses(dump, "bad.geo", "addresses")
-            assert refused is .None && !std.sys.Fs.exists("bad.geo")?
+            if bad == "de\t9\n" { std.sys.Fs.remove("addresses/de.tsv")? }; expect_refused(dump)?
         }
     }
 }
 
 test "the nearest place on a street, and the nearest one with a postcode" {
     let keys = Keys { strings: std.Default.r#default(), names: 0, code: [0, 1, 2, 3], written: [0, 0, 0, 0] }
-    // Points as if by chance, many at one latitude, some twice.
-    let x: u64 = 7
-    let spots: Vec<Spot> = []
+    let (x, spots): (u64, Vec<Spot>) = (7, [])
     for _i in 0..400 {
         x = (x * 48271) % 2147483647
-        spots.push(Spot { lat: 500_000_000 + (x % 40).to_i32() * 40_000, lon: 80_000_000 + (x / 64 % 50).to_i32() * 50_000, area: (x / 4096 % 3).to_u32(), street: 0 })
+        spots.push(Spot { lat: 500_000_000 + (x % 40).to_i32() * 40_000, lon: 80_000_000 + (x / 64 % 50).to_i32() * 50_000,
+            area: (x / 4096 % 3).to_u32(), street: 0 })
     }
-    spots.sort_unstable_by { (a: Spot, b: Spot) -> Ordering => if a.lat != b.lat { a.lat.cmp(b.lat) } else if a.lon != b.lon { a.lon.cmp(b.lon) } else { a.area.cmp(b.area) } }
-    let codes = codes_of(keys, spots)
+    spots.sort_unstable_by { (a: Spot, b: Spot) -> Ordering =>
+        if a.lat != b.lat { a.lat.cmp(b.lat) } else if a.lon != b.lon { a.lon.cmp(b.lon) } else { a.area.cmp(b.area) }
+    }
+    let (codes, far) = (codes_of(keys, spots), 0u64)
     assert codes.len() == 3 && holds(codes, 0) && holds(codes, 2) && !holds(codes, 3)
-    let far: u64 = 0
     for i in 0..300u64 {
         let (lat, lon) = (499_900_000 + (i * 79_193 % 1_900_000).to_i32(), 79_900_000 + (i * 1_047_293 % 2_700_000).to_i32())
-        // Among all, with a postcode that is there, and with one that is not.
         for code in 0..4u32 {
             let (metres, area): (f64, u32) = (1.0e18, NONE)
             for s in spots {
                 let d = capillary.geo.distance(lat, lon, s.lat, s.lon)
-                if (code == 0 || code == 3 || s.area == code) && (d < metres || (d == metres && s.area < area)) {
-                    metres = d
-                    area = s.area
-                }
+                let ok = (code == 0 || code == 3 || s.area == code) && (d < metres || (d == metres && s.area < area))
+                if ok { metres = d; area = s.area }
             }
             let h = capillary.dump.House { street: 0, area: 0, lat, lon, number: 0 }
-            let found = place_on_street(keys, spots, codes, h, code, false)
-            assert found is .Some(p) && p.0.area == area && p.1 == (if code == 3 { 3 } else { 0 })
+            let exp = if code == 3 { 3u8 } else { 0u8 }
+            assert place_on_street(keys, spots, codes, h, code, false) is .Some(p) && p.0.area == area && p.1 == exp
             let near = place_on_street(keys, spots, codes, h, code, true)
-            if metres > SAME_PLACE_METRES {
-                far += 1
-                assert !(near is .Some(p) && p.1 == 0)
-            } else { assert near is .Some(p) && p.0.area == area }
+            if metres > SAME_PLACE_METRES { far += 1; assert !(near is .Some(p) && p.1 == 0) }
+            else { assert near is .Some(p) && p.0.area == area }
         }
     }
     assert far > 0
