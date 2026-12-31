@@ -1,0 +1,21 @@
+{
+  "tag": "tac-313-peak16",
+  "engine": "tac",
+  "seed": "313",
+  "mode": "peak16",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "http_up_seconds": 2.552233711000042,
+  "ready_seconds": 2.5526601249999885,
+  "warmed_bytes": 2149689266,
+  "idle_anon_bytes": 2330624,
+  "idle_file_bytes": 3848577024,
+  "idle_current_bytes": 3872079872,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 12409462784
+}

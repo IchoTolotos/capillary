@@ -1,0 +1,21 @@
+{
+  "tag": "tac-311-houses",
+  "engine": "tac",
+  "seed": "311",
+  "mode": "houses",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "http_up_seconds": 2.556332427999905,
+  "ready_seconds": 2.5567371129998264,
+  "warmed_bytes": 2149689266,
+  "idle_anon_bytes": 2330624,
+  "idle_file_bytes": 3845349376,
+  "idle_current_bytes": 3869298688,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 12327866368
+}

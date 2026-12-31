@@ -11,29 +11,33 @@ public address registers.
 
 ## Benchmarks (Full Worldwide OSM Planet)
 
-**[Full Report (Tables 1–4)](bench/world-20261230/REPORT.md)** · **[Methodology](bench/world-20261230/METHODOLOGY.md)** · **[Raw Verified Data (85 trials, SHA-256)](bench/world-20261230/README.md)** · **[Earlier Results](docs/results.md)**
+**[Full Report (Capillary 0.14.0 vs Tachyon & All Engines)](bench/world-20261231/REPORT.md)** · **[Methodology](bench/world-20261230/METHODOLOGY.md)** · **[Raw Verified Data (43 Dec 31 + 85 Dec 30 trials, SHA-256)](bench/world-20261231/README.md)** · **[Earlier Results](docs/results.md)**
 
-Measured on a dedicated Hetzner Cloud CCX33 (4 dedicated AMD EPYC Milan vCPUs per engine, 4 for the Go load generator, local NVMe SSD, **zero swap**, verified cold starts via `mincore == 0`). All engines serve the full worldwide OpenStreetMap planet against the exact same frozen 90+-country corpora.
+Measured on a dedicated Hetzner Cloud CCX33 (4 dedicated AMD EPYC-Milan vCPUs per engine, 4 for the Go load generator, local NVMe SSD, **zero swap**, verified cold starts via `mincore == 0`). All engines serve the full worldwide OpenStreetMap planet against the exact same frozen 90+-country corpora. Capillary `0.14.0`, Capillary `0.13.0` parity, and Tachyon `v0.2.21` ran on the **exact same Dec 31 CCX33 host**; Photon, OpenGeocode, and GeoRS are from the Dec 30 CCX33 `v3` run (~22% slower per core; full disclosure in the [report](bench/world-20261231/REPORT.md#mandatory-audit-disclosures--methodology-notes)).
 
-| Metric (4 dedicated vCPUs, full OSM planet) | Capillary 0.13.0 (OSM) | Photon 1.3.0 | OpenGeocode 1.1.1 | GeoRS (`d47fdc1`) |
-|---|---:|---:|---:|---:|
-| **Sustainable open-loop throughput** *(≥99% ok, p99 < 1 s)* | **200 req/s** | 50 req/s | 25 req/s | < 1 req/s *(5/s <2 s)*¹ |
-| **Closed-loop peak saturation** *(16 concurrent)* | **330.9 req/s** | 60.4 req/s | 49.0 req/s | 24.1 req/s |
-| **Forward latency p50** *(@25 req/s)* | **3.1 ms** | 16.6 ms | 31.9 ms | — *(15.9 ms @1/s)* |
-| **Reverse latency p50 / p99** *(6,000 world pts)* | **1.5 / 4.5 ms** | 7.9 / 51.1 ms | 1.6 / 5.7 ms | 3.2 / 28.8 ms |
-| **Cold start to ready** | **0.79 s** | 6.39 s | 22.57 s | 2.56 s |
-| **Process RAM (Anon RSS: idle / median)** | **1.5 / 17.8 MiB** | 419 / 990 MiB | 311 / 470 MiB | 622 / 667 MiB |
-| **Min RAM cap sustaining ≥5 req/s** *(zero swap)* | **512 MiB** | 1 GiB | 4 GiB | — |
-| **Peak throughput in 512 MiB / 4 GiB RAM** *(peak8, zero swap)* | **59 / 167 req/s** | 4 / 16 req/s | 4 / 45 req/s | — / 19 req/s |
-| **World serving index size on disk** | 15.7 GB | 98.6 GB | **15.5 GB** *(pack.ogp)* | 87.5 GB |
-| **Full address house #1** *(normalized, ≤100 m)* | 97.13% | **97.36%** | 94.13% | 97.09% |
-| **Autocomplete prefix house Top-5** | **66.67%** | 56.49% | 56.43% | 48.59% |
-| **Typo tolerance Top-5** *(1 deleted char)* | **76.43%** | 53.13% | 63.44% | 66.60% |
-| **Town / city #1** *(≤5 km)* | **77.58%** | 70.50% | 73.35% | 65.99% |
+| Metric (4 dedicated vCPUs, full OSM planet) | **Capillary 0.14.0** *(OSM)* | Tachyon `v0.2.21` | Photon 1.3.0 *(v3)* | OpenGeocode 1.1.1 *(v3)* | GeoRS *(v3)* |
+|---|---:|---:|---:|---:|---:|
+| **Sustainable open-loop throughput** *(cold 3-min, ≥99% ok, p99 < 1 s)* | **600 req/s**¹ | 400 req/s | 50 req/s | 25 req/s | < 1 req/s *(5/s <2 s)*² |
+| **Closed-loop peak saturation** *(16 concurrent)* | **822.1 req/s** | 499.3 req/s | 60.4 req/s | 49.0 req/s | 24.1 req/s |
+| **Forward latency p50** *(@25 / @400 req/s)* | **1.6 / 1.5 ms** | 4.6 / 6.4 ms | 16.6 / — ms | 31.9 / — ms | — *(15.9 ms @1/s)* |
+| **Forward latency p99** *(@25 / @400 req/s)* | 65.8 / 163.2 ms | **31.3 / 64.0 ms** | 174.4 / — ms | 576.3 / — ms | — |
+| **Reverse latency p50 / p99** *(6,000 world pts @100/s)* | **0.98 / 3.14 ms** | 1.4 / 6.5 ms | 7.9 / 51.1 ms | 1.6 / 5.7 ms | 3.2 / 28.8 ms |
+| **Cold start to ready** | **0.64 s** | 2.55 s | 6.39 s | 22.57 s | 2.56 s |
+| **Process RAM (Anon RSS: idle / med / quality peak)** | **1.6 / 20.5 / 65.8 MiB** | 2.2 / 77.4 / 93.7 MiB | 419 / 990 / 2,024 MiB | 311 / 470 / 780 MiB | 622 / 667 / 710 MiB |
+| **Min RAM cap sustaining ≥25 req/s** *(p99 < 1 s, zero swap)* | **512 MiB** | 4 GiB | 4 GiB | — | — |
+| **Peak throughput in 512 MiB / 1 GiB / 4 GiB RAM** *(peak8, zero swap)* | **94 / 150 / 301 req/s** | 10 / 14 / 37 req/s *(8G: 247/s)* | 4 / 8 / 16 req/s | 4 / 16 / 45 req/s | — / 3 / 19 req/s |
+| **World serving index size on disk** | 15.72 GB *(1 file)* | **12.26 GB** *(220 shards)* | 98.6 GB | 15.5 GB *(pack.ogp)* | 87.5 GB |
+| **Overall accuracy Top-1 / Top-5** *(12,000 queries)* | **71.39% / 81.00%** | 66.5% / 75.3% | 64.7% / 74.8% | 65.7% / 74.0% | 64.2% / 74.9% |
+| **Full address #1 / house #1** *(normalized, ≤100 m)* | **98.51% / 98.37%** | 92.4% / 91.2% | 98.1% / 97.4% *(raw)* | 95.3% / 94.1% | 97.8% / 97.1% *(raw)* |
+| **Autocomplete prefix house Top-5** *(normalized)* | **67.90%** | 40.6% | 56.5% | 56.4% | 48.6% |
+| **Typo tolerance #1 / Top-5** *(1 deleted char)* | **65.22%** / 77.39% | 63.5% / **78.7%** | 37.5% / 53.1% | 51.3% / 63.4% | 48.0% / 66.6% |
+| **Town / city #1 / Top-5** *(≤5 km)* | **78.34%** / 87.62% | 77.4% / **87.8%** | 70.5% / 85.7% | 73.3% / 83.7% | 66.0% / 81.2% |
+| **Reverse house #1** *(normalized, 6,000 world pts)* | **99.55%** *(5,973/6k)* | 96.1% *(NFKC 97.0%)* | 98.8% | **99.55%** *(5,973/6k)* | 91.3% |
 
-- **Low-RAM highlight:** Serving the full planet in **`512 MiB` RAM** (zero swap), Capillary reaches **`59 req/s`** (`peak8`) — faster than both Photon (**`40 req/s`**) and OpenGeocode (**`46 req/s`**) in **`16 GiB` RAM** (32× more RAM).
-- **With open national address registers:** Capillary (+ registers, `512M` house numbers, `19.1 GB` index) sustains `100 req/s` (`320.7 req/s` peak16) and is reported in its own column in the [full report](bench/world-20261230/REPORT.md).
-- ¹ *GeoRS is fast at the median (`15.9 ms` on `0.14` CPU cores at `1/s`), but `3.3%–4.4%` of unscoped global town/typo/prefix queries fan out across its 218 partitions with `1.0–9.4 s` service times even at idle, preventing `p99 < 1 s`. See [Fairness & Audit Notes](bench/world-20261230/REPORT.md#fairness--audit-notes).*
+- **Low-RAM highlight:** Serving the full planet in **`4 GiB` RAM** (zero swap), Capillary `0.14.0` reaches **`300.8 req/s`** (`peak8`, `p50 = 6.3 ms`) — **`8.1×` faster than Tachyon at `4 GiB`** (`37.3 req/s`) and **`+21.7%` faster than Tachyon at `8 GiB`** (`247.2 req/s`, `p50 = 17.5 ms`). In **`1 GiB` RAM**, Capillary reaches **`149.9 req/s`** (`11.0×` Tachyon `13.6 req/s`) and sustains **`100 req/s`** open-loop (`p99 = 721 ms`).
+- **With open national address registers:** Capillary (+ registers, `512M` house numbers, `19.1 GB` index) is reported in its own column in the [Dec 30 report](bench/world-20261230/REPORT.md).
+- ¹ *At `600 req/s` from a cold page cache, `468` client drops + `1` timeout occur during seconds `1..5` while asynchronous `MADV_WILLNEED` warming caches the `15.72 GB` file (`6.74 s`), followed by `0` drops/timeouts across seconds `6..179` (`99.56%` overall, `all_p99 = 711 ms`; last 120 s: `99.997%`, `p50 = 11.8 ms`, `p99 = 353 ms`). At `400 req/s` cold-start: `99.999%` (`0` drops, `all_p50 = 1.6 ms`, `all_p99 = 244 ms`).*
+- ² *GeoRS is fast at the median (`15.9 ms` on `0.14` CPU cores at `1/s`), but `3.3%–4.4%` of unscoped global town/typo/prefix queries fan out across its 218 partitions with `1.0–9.4 s` service times even at idle, preventing `p99 < 1 s`. See [Fairness & Audit Notes](bench/world-20261230/REPORT.md#fairness--audit-notes).*
 
 ## Quick start
 
@@ -91,8 +95,8 @@ optional address registers (`19.1 GB` final index; `build-index.sh` caps the bui
 for regional builds, coverage and attribution.
 
 > [!NOTE]
-> Version 0.13.0 uses index format 13 (adding a [house-number lookup](docs/index-format.md#house-numbers-in-broad-searches)
-> for broad address searches). **Rebuild older indexes** with the matching importer before upgrading the server.
+> Version 0.14.0 uses index format 13 (unchanged from 0.13.0 — existing format-13 indexes work without rebuilding).
+> If upgrading from `0.12.0` or earlier, **rebuild older indexes** with the matching importer before upgrading the server.
 
 From a clean Git checkout, `./build-image.sh` builds a minimal server image tagged with the commit ID
 (with `MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072` baked in so freed search

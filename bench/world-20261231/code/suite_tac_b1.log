@@ -1,0 +1,27 @@
+=== [B1-1] Tachyon quality (12,000 stratified worldwide queries) ===
+DONE tac-311-quality {"tag": "tac-311-quality", "engine": "tac", "seed": "311", "mode": "quality", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 2.688601363000089, "ready_seconds": 2.6890127159999793, "warmed_bytes": 2149689266, "idle_anon_bytes": 2326528, "idle_file_bytes": 3894190080, "idle_current_bytes": 3918200832, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 12409815040}
+epoch_ns 1798706876356499460
+quality first_ns 32105067 elapsed_ns 26351003905 requests 12000 errors 0 drops 0 incomplete 0 drained 0 p99_ns 54464154 lag99_ns 0 pass true
+=== [B1-2] Tachyon houses (200-pt warmup + 6,000 world reverse @ 100/s) ===
+DONE tac-311-houses {"tag": "tac-311-houses", "engine": "tac", "seed": "311", "mode": "houses", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 2.556332427999905, "ready_seconds": 2.5567371129998264, "warmed_bytes": 2149689266, "idle_anon_bytes": 2330624, "idle_file_bytes": 3845349376, "idle_current_bytes": 3869298688, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 12327866368}
+epoch_ns 1798706910006777550
+warmup first_ns 812763 elapsed_ns 595854456 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 65528843 lag99_ns 0 pass true
+reverse first_ns 606872636 elapsed_ns 59993228807 requests 6000 errors 0 drops 0 incomplete 0 drained 0 p99_ns 6516585 lag99_ns 1076043 pass true
+=== [B1-3] Tachyon 3-min sustained @ 400 req/s ===
+DONE tac-311-sustained {"tag": "tac-311-sustained", "engine": "tac", "seed": "311", "mode": "sustained", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 2.5545323040000767, "ready_seconds": 2.5549684320001234, "warmed_bytes": 2149689266, "idle_anon_bytes": 2330624, "idle_file_bytes": 3919355904, "idle_current_bytes": 3943731200, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 12420808704}
+epoch_ns 1798706978307826931
+warmup first_ns 211996 elapsed_ns 2886561971 requests 500 errors 0 drops 0 incomplete 0 drained 0 p99_ns 194981533 lag99_ns 0 pass true
+sustained first_ns 2897088185 elapsed_ns 180007353572 requests 72000 errors 89 drops 0 incomplete 0 drained 4 p99_ns 98390644 lag99_ns 1069545 pass true
+=== [B1-4] Same-host parity check: cap-321-ladder ===
+DONE cap-321-ladder {"tag": "cap-321-ladder", "engine": "cap", "seed": "321", "mode": "ladder", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6477085070000612, "idle_anon_bytes": 1585152, "idle_file_bytes": 645459968, "idle_current_bytes": 651452416, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 13049499648}
+epoch_ns 1798707166811848446
+warmup first_ns 187812 elapsed_ns 4077288980 requests 500 errors 0 drops 0 incomplete 0 drained 0 p99_ns 787768139 lag99_ns 0 pass true
+step5 first_ns 4087703727 elapsed_ns 29815492585 requests 150 errors 0 drops 0 incomplete 0 drained 0 p99_ns 422046694 lag99_ns 1113884 pass true
+step10 first_ns 33913271297 elapsed_ns 29902002838 requests 300 errors 0 drops 0 incomplete 0 drained 0 p99_ns 178805863 lag99_ns 1092103 pass true
+step25 first_ns 63825339726 elapsed_ns 29963015779 requests 750 errors 0 drops 0 incomplete 0 drained 0 p99_ns 221863806 lag99_ns 2725781 pass true
+step50 first_ns 93798504693 elapsed_ns 29982024000 requests 1500 errors 0 drops 0 incomplete 0 drained 0 p99_ns 229745998 lag99_ns 1095858 pass true
+step100 first_ns 123790811357 elapsed_ns 29991538135 requests 3000 errors 0 drops 0 incomplete 0 drained 0 p99_ns 170269079 lag99_ns 1072834 pass true
+step200 first_ns 153792874213 elapsed_ns 30106775435 requests 6000 errors 0 drops 0 incomplete 0 drained 6 p99_ns 312567192 lag99_ns 1077017 pass true
+step400 first_ns 183910865392 elapsed_ns 30089755962 requests 12000 errors 0 drops 0 incomplete 1 drained 30 p99_ns 643763855 lag99_ns 1075127 pass true
+step600 first_ns 214013145612 elapsed_ns 30502868126 requests 18000 errors 2341 drops 2312 incomplete 0 drained 129 p99_ns 2000000000 lag99_ns 1070965 pass false
+=== PHASE B1 COMPLETE ===

@@ -1,0 +1,10 @@
+epoch_ns 1798706360477929978
+warmup first_ns 211704 elapsed_ns 3049507879 requests 500 errors 0 drops 0 incomplete 0 drained 0 p99_ns 223229545 lag99_ns 0 pass true
+step5 first_ns 3059969041 elapsed_ns 29803923133 requests 150 errors 0 drops 0 incomplete 0 drained 0 p99_ns 35855711 lag99_ns 2520801 pass true
+step10 first_ns 32873936507 elapsed_ns 29906149780 requests 300 errors 0 drops 0 incomplete 0 drained 0 p99_ns 32182992 lag99_ns 1670338 pass true
+step25 first_ns 62790166599 elapsed_ns 29967826362 requests 750 errors 0 drops 0 incomplete 0 drained 0 p99_ns 31337071 lag99_ns 1556894 pass true
+step50 first_ns 92768130122 elapsed_ns 29985605258 requests 1500 errors 0 drops 0 incomplete 0 drained 0 p99_ns 34721618 lag99_ns 1076087 pass true
+step100 first_ns 122764014288 elapsed_ns 29997815018 requests 3000 errors 0 drops 0 incomplete 0 drained 0 p99_ns 37471883 lag99_ns 1884071 pass true
+step200 first_ns 152772393542 elapsed_ns 30015425000 requests 6000 errors 0 drops 0 incomplete 0 drained 1 p99_ns 39681184 lag99_ns 1069437 pass true
+step400 first_ns 182799040505 elapsed_ns 30024753074 requests 12000 errors 0 drops 0 incomplete 0 drained 4 p99_ns 67575402 lag99_ns 1064672 pass true
+step600 first_ns 212836093513 elapsed_ns 30244369503 requests 18000 errors 2284 drops 0 incomplete 0 drained 131 p99_ns 2000000000 lag99_ns 1067297 pass false

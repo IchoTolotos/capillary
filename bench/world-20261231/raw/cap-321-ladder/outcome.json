@@ -1,0 +1,19 @@
+{
+  "tag": "cap-321-ladder",
+  "engine": "cap",
+  "seed": "321",
+  "mode": "ladder",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.6477085070000612,
+  "idle_anon_bytes": 1585152,
+  "idle_file_bytes": 645459968,
+  "idle_current_bytes": 651452416,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 13049499648
+}

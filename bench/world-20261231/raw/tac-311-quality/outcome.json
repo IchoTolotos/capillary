@@ -1,0 +1,21 @@
+{
+  "tag": "tac-311-quality",
+  "engine": "tac",
+  "seed": "311",
+  "mode": "quality",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "http_up_seconds": 2.688601363000089,
+  "ready_seconds": 2.6890127159999793,
+  "warmed_bytes": 2149689266,
+  "idle_anon_bytes": 2326528,
+  "idle_file_bytes": 3894190080,
+  "idle_current_bytes": 3918200832,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 12409815040
+}

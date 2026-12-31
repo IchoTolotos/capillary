@@ -1,0 +1,19 @@
+{
+  "tag": "cap-701-memcap-512m",
+  "engine": "cap",
+  "seed": "701",
+  "mode": "memcap",
+  "memcap": "512m",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.6570232919984846,
+  "idle_anon_bytes": 1613824,
+  "idle_file_bytes": 531005440,
+  "idle_current_bytes": 536838144,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 536879104
+}

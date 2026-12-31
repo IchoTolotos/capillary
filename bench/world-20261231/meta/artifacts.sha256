@@ -1,0 +1,7 @@
+570a21b2f56b74d92792e7779d2a234161f68419c74344970de836b391c6833c  /bench/v3/code/v014_final/capillary-query
+5dde849f534e6bbfa3cc0bb40de60d115555809a3f6130a6ad6af28ba65584da  /bench/v3/code/v014_final/capillary-server
+e5ffd2abf94a007b9bc161471a61920225b4ae5e6a6364a98bb7b32a8dc13ee0  /bench/v3/code/v014_final/capillary-verify
+d90ead82942166d8353d4ea710c5aecaacee22c16219f7dabfe1d9e0600ce26e  /bench/v3/code/v014_final/run_suite.sh
+0eedd80026209909f3d5d00445cb88bdb868b1e0a3d63b7201c41bae058ce55f  /bench/data/cap/world.geo
+2f38250b8c64be0eae6bd02b141ad245f5c35e4ffae632ed6a3a3e4560d37281  /bench/v3/code/trial_v014_final.py
+36670b4887c2ca4d5ba4f53c91553045a529079e11f1a1b1def4c49535cb83b8  /bench/v3/code/serve.sh

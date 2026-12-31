@@ -1,0 +1,74 @@
+=== [B2-1] Tachyon open-loop memcap ladders (512m, 1g, 2g, 4g, 8g) ===
+DONE tac-311-memcap-512m {"tag": "tac-311-memcap-512m", "engine": "tac", "seed": "311", "mode": "memcap", "memcap": "512m", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 1.720121079999899, "ready_seconds": 1.7205625950000467, "warmed_bytes": 456340265, "idle_anon_bytes": 2318336, "idle_file_bytes": 523603968, "idle_current_bytes": 536367104, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 536879104}
+epoch_ns 1798707479056760504
+warmup first_ns 184507 elapsed_ns 21872429610 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 2039577690 lag99_ns 0 pass true
+step5 first_ns 21882906935 elapsed_ns 31271157562 requests 150 errors 3 drops 0 incomplete 0 drained 4 p99_ns 2000000000 lag99_ns 1096945 pass false
+step1 first_ns 53164112864 elapsed_ns 30096824828 requests 30 errors 0 drops 0 incomplete 0 drained 1 p99_ns 1303475393 lag99_ns 2320926 pass true
+step2 first_ns 83270970829 elapsed_ns 29681520873 requests 60 errors 0 drops 0 incomplete 0 drained 0 p99_ns 1446881230 lag99_ns 2047921 pass true
+DONE tac-311-memcap-1g {"tag": "tac-311-memcap-1g", "engine": "tac", "seed": "311", "mode": "memcap", "memcap": "1g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 1.9771397629999683, "ready_seconds": 1.9775481530000434, "warmed_bytes": 912680530, "idle_anon_bytes": 2322432, "idle_file_bytes": 1058918400, "idle_current_bytes": 1073385472, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 1073745920}
+epoch_ns 1798707596900803277
+warmup first_ns 223151 elapsed_ns 17496077349 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 1566247877 lag99_ns 0 pass true
+step5 first_ns 17506511795 elapsed_ns 31006316250 requests 150 errors 1 drops 0 incomplete 0 drained 3 p99_ns 1686138421 lag99_ns 1093631 pass false
+step1 first_ns 48522874330 elapsed_ns 29857375549 requests 30 errors 0 drops 0 incomplete 0 drained 0 p99_ns 1079377079 lag99_ns 1566380 pass true
+step2 first_ns 78390307378 elapsed_ns 29640106133 requests 60 errors 0 drops 0 incomplete 0 drained 0 p99_ns 1233929269 lag99_ns 1102937 pass true
+DONE tac-311-memcap-2g {"tag": "tac-311-memcap-2g", "engine": "tac", "seed": "311", "mode": "memcap", "memcap": "2g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 2.448238384999968, "ready_seconds": 2.4486852970003383, "warmed_bytes": 1825361060, "idle_anon_bytes": 2318336, "idle_file_bytes": 2129825792, "idle_current_bytes": 2146697216, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 2147495936}
+epoch_ns 1798707710770467182
+warmup first_ns 219000 elapsed_ns 12014530320 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 1014578681 lag99_ns 0 pass true
+step5 first_ns 12025036023 elapsed_ns 30617709145 requests 150 errors 0 drops 0 incomplete 0 drained 3 p99_ns 1042131512 lag99_ns 2339327 pass true
+step10 first_ns 42652792894 elapsed_ns 30134521432 requests 300 errors 0 drops 0 incomplete 0 drained 1 p99_ns 1156869368 lag99_ns 1101996 pass true
+step25 first_ns 72797379635 elapsed_ns 30731269446 requests 750 errors 146 drops 0 incomplete 0 drained 10 p99_ns 2000000000 lag99_ns 1090753 pass false
+DONE tac-311-memcap-4g {"tag": "tac-311-memcap-4g", "engine": "tac", "seed": "311", "mode": "memcap", "memcap": "4g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 2.5529760680001345, "ready_seconds": 2.553370210000139, "warmed_bytes": 2149689266, "idle_anon_bytes": 2330624, "idle_file_bytes": 3848314880, "idle_current_bytes": 3871911936, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 4294975488}
+epoch_ns 1798707820556563713
+warmup first_ns 200625 elapsed_ns 6237853268 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 531423692 lag99_ns 0 pass true
+step5 first_ns 6248334428 elapsed_ns 30146184737 requests 150 errors 0 drops 0 incomplete 0 drained 1 p99_ns 559722429 lag99_ns 2354511 pass true
+step10 first_ns 36404581180 elapsed_ns 29956982068 requests 300 errors 0 drops 0 incomplete 0 drained 0 p99_ns 584678170 lag99_ns 1085482 pass true
+step25 first_ns 66371635566 elapsed_ns 30136066378 requests 750 errors 0 drops 0 incomplete 0 drained 2 p99_ns 811824073 lag99_ns 1080546 pass true
+step50 first_ns 96517839644 elapsed_ns 30520706447 requests 1500 errors 337 drops 0 incomplete 0 drained 21 p99_ns 2000000000 lag99_ns 1086372 pass false
+DONE tac-311-memcap-8g {"tag": "tac-311-memcap-8g", "engine": "tac", "seed": "311", "mode": "memcap", "memcap": "8g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 2.554280781000216, "ready_seconds": 2.5547229799999513, "warmed_bytes": 2149689266, "idle_anon_bytes": 2326528, "idle_file_bytes": 3789717504, "idle_current_bytes": 3813724160, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 8589938688}
+epoch_ns 1798707954096567931
+warmup first_ns 154544 elapsed_ns 2088721354 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 257790246 lag99_ns 0 pass true
+step5 first_ns 2099085237 elapsed_ns 29838496746 requests 150 errors 0 drops 0 incomplete 0 drained 0 p99_ns 197170639 lag99_ns 1643194 pass true
+step10 first_ns 31947634605 elapsed_ns 29913248306 requests 300 errors 0 drops 0 incomplete 0 drained 0 p99_ns 156305882 lag99_ns 1068247 pass true
+step25 first_ns 61870954690 elapsed_ns 29973310696 requests 750 errors 0 drops 0 incomplete 0 drained 0 p99_ns 107436454 lag99_ns 2138019 pass true
+step50 first_ns 91854419248 elapsed_ns 29982493984 requests 1500 errors 0 drops 0 incomplete 0 drained 0 p99_ns 87685052 lag99_ns 1122781 pass true
+step100 first_ns 121847226294 elapsed_ns 29995534895 requests 3000 errors 0 drops 0 incomplete 0 drained 0 p99_ns 97890662 lag99_ns 1072847 pass true
+step200 first_ns 151853296359 elapsed_ns 30156491871 requests 6000 errors 0 drops 0 incomplete 0 drained 2 p99_ns 150593937 lag99_ns 1069474 pass true
+=== [B2-2] Tachyon isolated peak8 under RAM caps (512m, 1g, 2g, 4g, 8g) ===
+DONE tac-311-peak8-512m {"tag": "tac-311-peak8-512m", "engine": "tac", "seed": "311", "mode": "peak8", "memcap": "512m", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 1.7065523839996786, "ready_seconds": 1.7069867139998678, "warmed_bytes": 456340265, "idle_anon_bytes": 2322432, "idle_file_bytes": 523440128, "idle_current_bytes": 536494080, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 536875008}
+epoch_ns 1798708142833057207
+warmup first_ns 195681 elapsed_ns 22243704348 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 2163416621 lag99_ns 0 pass true
+peak8 first_ns 22244235082 elapsed_ns 30928990378 requests 311 errors 2 drops 0 incomplete 0 drained 0 p99_ns 5121761471 lag99_ns 0 pass true
+DONE tac-311-peak8-1g {"tag": "tac-311-peak8-1g", "engine": "tac", "seed": "311", "mode": "peak8", "memcap": "1g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 1.934765571999833, "ready_seconds": 1.9351458390001426, "warmed_bytes": 912680530, "idle_anon_bytes": 2314240, "idle_file_bytes": 1058975744, "idle_current_bytes": 1073451008, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 1073758208}
+epoch_ns 1798708200982018743
+warmup first_ns 265828 elapsed_ns 17619173208 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 1597145110 lag99_ns 0 pass true
+peak8 first_ns 17619704193 elapsed_ns 30594131144 requests 417 errors 0 drops 0 incomplete 0 drained 0 p99_ns 3378162865 lag99_ns 0 pass true
+DONE tac-311-peak8-2g {"tag": "tac-311-peak8-2g", "engine": "tac", "seed": "311", "mode": "peak8", "memcap": "2g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 2.4648687320000136, "ready_seconds": 2.4652813129996503, "warmed_bytes": 1825361060, "idle_anon_bytes": 2318336, "idle_file_bytes": 2129907712, "idle_current_bytes": 2146783232, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 2147487744}
+epoch_ns 1798708254867717967
+warmup first_ns 181942 elapsed_ns 11838477980 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 1060631124 lag99_ns 0 pass true
+peak8 first_ns 11838849574 elapsed_ns 30471461935 requests 622 errors 0 drops 0 incomplete 0 drained 0 p99_ns 1898142762 lag99_ns 0 pass true
+DONE tac-311-peak8-4g {"tag": "tac-311-peak8-4g", "engine": "tac", "seed": "311", "mode": "peak8", "memcap": "4g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 2.6924362429999746, "ready_seconds": 2.6928238890000102, "warmed_bytes": 2149689266, "idle_anon_bytes": 2330624, "idle_file_bytes": 3909918720, "idle_current_bytes": 3933859840, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 4294971392}
+epoch_ns 1798708303078833692
+warmup first_ns 198535 elapsed_ns 6323307774 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 557544010 lag99_ns 0 pass true
+peak8 first_ns 6323778806 elapsed_ns 30441930939 requests 1135 errors 0 drops 0 incomplete 0 drained 0 p99_ns 1181213274 lag99_ns 0 pass true
+DONE tac-311-peak8-8g {"tag": "tac-311-peak8-8g", "engine": "tac", "seed": "311", "mode": "peak8", "memcap": "8g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "http_up_seconds": 2.669501195000066, "ready_seconds": 2.6702244370003427, "warmed_bytes": 2149689266, "idle_anon_bytes": 2330624, "idle_file_bytes": 3969380352, "idle_current_bytes": 3993518080, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 8589942784}
+epoch_ns 1798708346533422104
+warmup first_ns 273568 elapsed_ns 2108689037 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 241228963 lag99_ns 0 pass true
+peak8 first_ns 2109223546 elapsed_ns 30016707279 requests 7420 errors 0 drops 0 incomplete 0 drained 0 p99_ns 212802708 lag99_ns 0 pass true
+=== [B2-3] Same-host Capillary RAM-cap parity (peak8 at 512m, 1g, 2g, 4g) ===
+DONE cap-321-peak8-512m {"tag": "cap-321-peak8-512m", "engine": "cap", "seed": "321", "mode": "peak8", "memcap": "512m", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6329477930003122, "idle_anon_bytes": 1585152, "idle_file_bytes": 531087360, "idle_current_bytes": 536637440, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 536875008}
+epoch_ns 1798708384249750671
+warmup first_ns 213587 elapsed_ns 4435923261 requests 200 errors 0 drops 0 incomplete 1 drained 0 p99_ns 2023828228 lag99_ns 0 pass false
+peak8 first_ns 4436381557 elapsed_ns 30534269025 requests 1737 errors 0 drops 0 incomplete 18 drained 0 p99_ns 2206202020 lag99_ns 0 pass true
+DONE cap-321-peak8-1g {"tag": "cap-321-peak8-1g", "engine": "cap", "seed": "321", "mode": "peak8", "memcap": "1g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6350358370000322, "idle_anon_bytes": 1581056, "idle_file_bytes": 645591040, "idle_current_bytes": 651141120, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 1073745920}
+epoch_ns 1798708422659169150
+warmup first_ns 222099 elapsed_ns 2706024815 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 623959294 lag99_ns 0 pass true
+peak8 first_ns 2706468181 elapsed_ns 30424427473 requests 2651 errors 0 drops 0 incomplete 8 drained 0 p99_ns 1811346848 lag99_ns 0 pass true
+DONE cap-321-peak8-2g {"tag": "cap-321-peak8-2g", "engine": "cap", "seed": "321", "mode": "peak8", "memcap": "2g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6185514050002894, "idle_anon_bytes": 1589248, "idle_file_bytes": 645459968, "idle_current_bytes": 651333632, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 2147487744}
+epoch_ns 1798708459541677073
+warmup first_ns 194148 elapsed_ns 1527035762 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 591999720 lag99_ns 0 pass true
+peak8 first_ns 1527445910 elapsed_ns 31025575318 requests 3160 errors 0 drops 0 incomplete 1 drained 0 p99_ns 1151451728 lag99_ns 0 pass true
+DONE cap-321-peak8-4g {"tag": "cap-321-peak8-4g", "engine": "cap", "seed": "321", "mode": "peak8", "memcap": "4g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.5098660680000648, "idle_anon_bytes": 1585152, "idle_file_bytes": 645591040, "idle_current_bytes": 650944512, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 4294971392}
+epoch_ns 1798708496053398107
+warmup first_ns 218673 elapsed_ns 1518646531 requests 200 errors 0 drops 0 incomplete 0 drained 0 p99_ns 602502701 lag99_ns 0 pass true
+peak8 first_ns 1519086871 elapsed_ns 30466206252 requests 6447 errors 0 drops 0 incomplete 1 drained 0 p99_ns 553937542 lag99_ns 0 pass true
+=== PHASE B2 COMPLETE ===

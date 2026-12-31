@@ -1,5 +1,26 @@
 # Capillary benchmarks
 
+## Audited worldwide benchmark (31 December 2026 · Capillary 0.14.0 vs Tachyon `v0.2.21` & All Engines)
+
+Full worldwide OpenStreetMap planet comparison on a dedicated Hetzner Cloud CCX33 (4 dedicated AMD EPYC-Milan vCPUs pinned to each engine, 4 to the Go load generator, local NVMe SSD, zero swap, `mincore == 0` verified before every start) comparing **Capillary `0.14.0` (OSM)**, **Capillary `0.13.0` (same-host parity)**, and **Tachyon `v0.2.21`** on the exact same Dec 31 CCX33 host, cross-referenced with **Photon `1.3.0`**, **OpenGeocode `1.1.1`**, and **GeoRS (`d47fdc1`)** from the Dec 30 `v3` run:
+
+- **Full results & mandatory audit disclosures:** [`bench/world-20261231/REPORT.md`](../bench/world-20261231/REPORT.md)
+- **Tachyon `v0.2.21` baseline report:** [`bench/world-20261231/REPORT_TACHYON.md`](../bench/world-20261231/REPORT_TACHYON.md)
+- **Visual scorecard, JSON & 43 SHA-256-verified Dec 31 trials:** [`bench/world-20261231/README.md`](../bench/world-20261231/README.md)
+
+| Metric (4 dedicated vCPUs, full planet) | **Capillary 0.14.0** *(Dec 31)* | Capillary 0.13.0 *(Dec 31)* | Tachyon `v0.2.21` *(Dec 31)* | Photon 1.3.0 *(v3)* | OpenGeocode 1.1.1 *(v3)* | GeoRS *(v3)* |
+|---|---:|---:|---:|---:|---:|---:|
+| **Max cold-verified open-loop (≥99% ok, p99 < 1 s)** | **600 req/s** | 200 req/s | 400 req/s | 50 req/s | 25 req/s | < 1 req/s |
+| **Closed-loop peak saturation (`peak16`)** | **822.1 req/s** | 423.2 req/s | 499.3 req/s | 60.4 req/s | 49.0 req/s | 24.1 req/s |
+| **Forward latency p50 / p99 (`@25 req/s`)** | **1.6** / 65.8 ms | 2.4 / 221.9 ms | 4.6 / **31.3 ms** | 16.6 / 174.4 ms | 31.9 / 576.3 ms | — |
+| **Reverse latency p50 / p99 (6,000 pts `@100/s`)** | **0.98 / 3.14 ms** | 1.47 / 4.46 ms | 1.4 / 6.5 ms | 7.9 / 51.1 ms | 1.6 / 5.7 ms | 3.2 / 28.8 ms |
+| **Process RAM (Anon RSS: idle / med / quality peak)** | **1.6 / 20.5 / 65.8 MiB** | 1.5 / 20.3 / 220 MiB | 2.2 / 77.4 / 93.7 MiB | 419 / 990 / 2,024 MiB | 311 / 470 / 780 MiB | 622 / 667 / 710 MiB |
+| **Isolated `peak8` in 512 MiB / 1 GiB / 4 GiB RAM** | **94 / 150 / 301 req/s** | 56 / 87 / 212 req/s | 10 / 14 / 37 req/s *(8G: 247/s)* | 4 / 8 / 16 req/s | 4 / 16 / 45 req/s | — / 3 / 19 req/s |
+| **Overall accuracy Top-1 / Top-5 (12,000 queries)** | **71.39% / 81.00%** | 70.42% / 80.10% | 66.5% / 75.3% | 64.7% / 74.8% | 65.7% / 74.0% | 64.2% / 74.9% |
+| **Reverse house #1 (norm, 6,000 pts)** | **99.55%** *(5,973/6k)* | 98.77% | 96.1% *(NFKC 97.0%)* | 98.8% | **99.55%** *(5,973/6k)* | 91.3% |
+
+---
+
 ## Audited worldwide benchmark (30 December 2026 · Capillary 0.13.0)
 
 Full worldwide OpenStreetMap planet comparison on a dedicated Hetzner Cloud CCX33 (4 dedicated AMD EPYC Milan vCPUs pinned to each engine, 4 to the Go load generator, local NVMe SSD, zero swap, `mincore == 0` verified before every start) comparing **Capillary 0.13.0 (OSM & + registers)**, **Photon 1.3.0**, **OpenGeocode 1.1.1**, and **GeoRS (`d47fdc1`)**:

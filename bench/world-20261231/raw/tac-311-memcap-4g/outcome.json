@@ -1,0 +1,21 @@
+{
+  "tag": "tac-311-memcap-4g",
+  "engine": "tac",
+  "seed": "311",
+  "mode": "memcap",
+  "memcap": "4g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "http_up_seconds": 2.5529760680001345,
+  "ready_seconds": 2.553370210000139,
+  "warmed_bytes": 2149689266,
+  "idle_anon_bytes": 2330624,
+  "idle_file_bytes": 3848314880,
+  "idle_current_bytes": 3871911936,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 4294975488
+}

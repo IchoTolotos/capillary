@@ -1,0 +1,19 @@
+{
+  "tag": "cap-321-peak8-2g",
+  "engine": "cap",
+  "seed": "321",
+  "mode": "peak8",
+  "memcap": "2g",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.6185514050002894,
+  "idle_anon_bytes": 1589248,
+  "idle_file_bytes": 645459968,
+  "idle_current_bytes": 651333632,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 2147487744
+}

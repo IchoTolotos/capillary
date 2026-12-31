@@ -1,0 +1,19 @@
+{
+  "tag": "cap-701-houses",
+  "engine": "cap",
+  "seed": "701",
+  "mode": "houses",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.6625411809982324,
+  "idle_anon_bytes": 1634304,
+  "idle_file_bytes": 4960018432,
+  "idle_current_bytes": 4976242688,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 15806377984
+}

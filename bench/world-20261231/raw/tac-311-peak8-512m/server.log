@@ -1,0 +1,4 @@
+tachyon: /data opened in 0.927 s (220 shards, 95074519 entries, 474766045 house numbers, 12261.7 MB on disk)
+tachyon on http://0.0.0.0:2322
+tachyon: ready, 456.3 MB read ahead in 0.5 s
+tachyon: 456.3 MB read ahead in 0.5 s

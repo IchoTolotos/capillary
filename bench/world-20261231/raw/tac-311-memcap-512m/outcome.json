@@ -1,0 +1,21 @@
+{
+  "tag": "tac-311-memcap-512m",
+  "engine": "tac",
+  "seed": "311",
+  "mode": "memcap",
+  "memcap": "512m",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "http_up_seconds": 1.720121079999899,
+  "ready_seconds": 1.7205625950000467,
+  "warmed_bytes": 456340265,
+  "idle_anon_bytes": 2318336,
+  "idle_file_bytes": 523603968,
+  "idle_current_bytes": 536367104,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 536879104
+}

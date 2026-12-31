@@ -1,0 +1,54 @@
+=== START 2026-12-31T15:46:02Z: cap 701 quality none ===
+DONE cap-701-quality {"tag": "cap-701-quality", "engine": "cap", "seed": "701", "mode": "quality", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6590199120000761, "idle_anon_bytes": 1634304, "idle_file_bytes": 4992548864, "idle_current_bytes": 5009440768, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 15985418240}
+=== DONE  2026-12-31T15:46:28Z: cap 701 quality none ===
+=== START 2026-12-31T15:46:28Z: cap 701 houses none ===
+DONE cap-701-houses {"tag": "cap-701-houses", "engine": "cap", "seed": "701", "mode": "houses", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6625411809982324, "idle_anon_bytes": 1634304, "idle_file_bytes": 4960018432, "idle_current_bytes": 4976242688, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 15806377984}
+=== DONE  2026-12-31T15:47:33Z: cap 701 houses none ===
+=== START 2026-12-31T15:47:33Z: cap 701 peak16 none ===
+DONE cap-701-peak16 {"tag": "cap-701-peak16", "engine": "cap", "seed": "701", "mode": "peak16", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.5214704760001041, "idle_anon_bytes": 1642496, "idle_file_bytes": 4707737600, "idle_current_bytes": 4723978240, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 16054743040}
+=== DONE  2026-12-31T15:48:13Z: cap 701 peak16 none ===
+=== START 2026-12-31T15:48:13Z: cap 702 peak16 none ===
+DONE cap-702-peak16 {"tag": "cap-702-peak16", "engine": "cap", "seed": "702", "mode": "peak16", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.5152939350009547, "idle_anon_bytes": 1630208, "idle_file_bytes": 4697202688, "idle_current_bytes": 4713136128, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 16101412864}
+=== DONE  2026-12-31T15:48:51Z: cap 702 peak16 none ===
+=== START 2026-12-31T15:48:51Z: cap 703 peak16 none ===
+DONE cap-703-peak16 {"tag": "cap-703-peak16", "engine": "cap", "seed": "703", "mode": "peak16", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6371774139988702, "idle_anon_bytes": 1638400, "idle_file_bytes": 5097193472, "idle_current_bytes": 5113360384, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 16074620928}
+=== DONE  2026-12-31T15:49:31Z: cap 703 peak16 none ===
+=== START 2026-12-31T15:49:31Z: cap 701 ladder none ===
+DONE cap-701-ladder {"tag": "cap-701-ladder", "engine": "cap", "seed": "701", "mode": "ladder", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.644819973000267, "idle_anon_bytes": 1634304, "idle_file_bytes": 4915982336, "idle_current_bytes": 4931723264, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 16108269568}
+=== DONE  2026-12-31T15:54:10Z: cap 701 ladder none ===
+=== START 2026-12-31T15:54:10Z: cap 702 ladder none ===
+DONE cap-702-ladder {"tag": "cap-702-ladder", "engine": "cap", "seed": "702", "mode": "ladder", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6602803470013896, "idle_anon_bytes": 1630208, "idle_file_bytes": 5043912704, "idle_current_bytes": 5060009984, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 16069062656}
+=== DONE  2026-12-31T15:58:49Z: cap 702 ladder none ===
+=== START 2026-12-31T15:58:49Z: cap 703 ladder none ===
+DONE cap-703-ladder {"tag": "cap-703-ladder", "engine": "cap", "seed": "703", "mode": "ladder", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6378899139999703, "idle_anon_bytes": 1630208, "idle_file_bytes": 5029531648, "idle_current_bytes": 5046550528, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 16108740608}
+=== DONE  2026-12-31T16:03:29Z: cap 703 ladder none ===
+=== START 2026-12-31T16:03:29Z: cap 711 sustained none 400 180 ===
+DONE cap-711-sustained {"tag": "cap-711-sustained", "engine": "cap", "seed": "711", "mode": "sustained", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6397061969983042, "idle_anon_bytes": 1638400, "idle_file_bytes": 5154553856, "idle_current_bytes": 5171343360, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 16056238080}
+=== DONE  2026-12-31T16:06:38Z: cap 711 sustained none 400 180 ===
+=== START 2026-12-31T16:06:38Z: cap 712 sustained none 600 180 ===
+DONE cap-712-sustained {"tag": "cap-712-sustained", "engine": "cap", "seed": "712", "mode": "sustained", "memcap": "none", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.5128490589995636, "idle_anon_bytes": 1642496, "idle_file_bytes": 4583714816, "idle_current_bytes": 4599623680, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 16083902464}
+=== DONE  2026-12-31T16:09:48Z: cap 712 sustained none 600 180 ===
+=== START 2026-12-31T16:09:48Z: cap 701 memcap 512m ===
+DONE cap-701-memcap-512m {"tag": "cap-701-memcap-512m", "engine": "cap", "seed": "701", "mode": "memcap", "memcap": "512m", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6570232919984846, "idle_anon_bytes": 1613824, "idle_file_bytes": 531005440, "idle_current_bytes": 536838144, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 536879104}
+=== DONE  2026-12-31T16:12:29Z: cap 701 memcap 512m ===
+=== START 2026-12-31T16:12:29Z: cap 701 peak8 512m ===
+DONE cap-701-peak8-512m {"tag": "cap-701-peak8-512m", "engine": "cap", "seed": "701", "mode": "peak8", "memcap": "512m", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6555566299975908, "idle_anon_bytes": 1605632, "idle_file_bytes": 531140608, "idle_current_bytes": 536719360, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 536875008}
+=== DONE  2026-12-31T16:13:06Z: cap 701 peak8 512m ===
+=== START 2026-12-31T16:13:06Z: cap 701 memcap 1g ===
+DONE cap-701-memcap-1g {"tag": "cap-701-memcap-1g", "engine": "cap", "seed": "701", "mode": "memcap", "memcap": "1g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6496187759985332, "idle_anon_bytes": 1601536, "idle_file_bytes": 645640192, "idle_current_bytes": 651194368, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 1073999872}
+=== DONE  2026-12-31T16:16:16Z: cap 701 memcap 1g ===
+=== START 2026-12-31T16:16:16Z: cap 701 peak8 1g ===
+DONE cap-701-peak8-1g {"tag": "cap-701-peak8-1g", "engine": "cap", "seed": "701", "mode": "peak8", "memcap": "1g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.7133700199992745, "idle_anon_bytes": 1609728, "idle_file_bytes": 645509120, "idle_current_bytes": 651112448, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 1073922048}
+=== DONE  2026-12-31T16:16:52Z: cap 701 peak8 1g ===
+=== START 2026-12-31T16:16:52Z: cap 701 memcap 2g ===
+DONE cap-701-memcap-2g {"tag": "cap-701-memcap-2g", "engine": "cap", "seed": "701", "mode": "memcap", "memcap": "2g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.51735546800046, "idle_anon_bytes": 1601536, "idle_file_bytes": 645640192, "idle_current_bytes": 651300864, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 2147487744}
+=== DONE  2026-12-31T16:19:59Z: cap 701 memcap 2g ===
+=== START 2026-12-31T16:19:59Z: cap 701 peak8 2g ===
+DONE cap-701-peak8-2g {"tag": "cap-701-peak8-2g", "engine": "cap", "seed": "701", "mode": "peak8", "memcap": "2g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6724571900012961, "idle_anon_bytes": 1601536, "idle_file_bytes": 645640192, "idle_current_bytes": 651472896, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 2147487744}
+=== DONE  2026-12-31T16:20:35Z: cap 701 peak8 2g ===
+=== START 2026-12-31T16:20:35Z: cap 701 memcap 4g ===
+DONE cap-701-memcap-4g {"tag": "cap-701-memcap-4g", "engine": "cap", "seed": "701", "mode": "memcap", "memcap": "4g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6454707190023328, "idle_anon_bytes": 1609728, "idle_file_bytes": 645640192, "idle_current_bytes": 651218944, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 4294975488}
+=== DONE  2026-12-31T16:23:42Z: cap 701 memcap 4g ===
+=== START 2026-12-31T16:23:42Z: cap 701 peak8 4g ===
+DONE cap-701-peak8-4g {"tag": "cap-701-peak8-4g", "engine": "cap", "seed": "701", "mode": "peak8", "memcap": "4g", "started": true, "ready": true, "oom_killed": false, "exit_code": 0, "error": null, "ready_seconds": 0.6459475650008244, "idle_anon_bytes": 1593344, "idle_file_bytes": 645640192, "idle_current_bytes": 651456512, "running_after": true, "cgroup_oom_kill": 0, "peak_bytes": 4294971392}
+=== DONE  2026-12-31T16:24:19Z: cap 701 peak8 4g ===

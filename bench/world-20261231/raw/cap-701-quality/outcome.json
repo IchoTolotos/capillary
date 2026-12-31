@@ -1,0 +1,19 @@
+{
+  "tag": "cap-701-quality",
+  "engine": "cap",
+  "seed": "701",
+  "mode": "quality",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.6590199120000761,
+  "idle_anon_bytes": 1634304,
+  "idle_file_bytes": 4992548864,
+  "idle_current_bytes": 5009440768,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 15985418240
+}

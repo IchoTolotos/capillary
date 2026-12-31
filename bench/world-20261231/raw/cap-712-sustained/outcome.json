@@ -1,0 +1,19 @@
+{
+  "tag": "cap-712-sustained",
+  "engine": "cap",
+  "seed": "712",
+  "mode": "sustained",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "ready_seconds": 0.5128490589995636,
+  "idle_anon_bytes": 1642496,
+  "idle_file_bytes": 4583714816,
+  "idle_current_bytes": 4599623680,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 16083902464
+}

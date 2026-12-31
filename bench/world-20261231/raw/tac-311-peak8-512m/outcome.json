@@ -1,0 +1,21 @@
+{
+  "tag": "tac-311-peak8-512m",
+  "engine": "tac",
+  "seed": "311",
+  "mode": "peak8",
+  "memcap": "512m",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "http_up_seconds": 1.7065523839996786,
+  "ready_seconds": 1.7069867139998678,
+  "warmed_bytes": 456340265,
+  "idle_anon_bytes": 2322432,
+  "idle_file_bytes": 523440128,
+  "idle_current_bytes": 536494080,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 536875008
+}

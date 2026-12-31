@@ -1,0 +1,21 @@
+{
+  "tag": "tac-312-ladder",
+  "engine": "tac",
+  "seed": "312",
+  "mode": "ladder",
+  "memcap": "none",
+  "started": true,
+  "ready": true,
+  "oom_killed": false,
+  "exit_code": 0,
+  "error": null,
+  "http_up_seconds": 2.5583155770000303,
+  "ready_seconds": 2.558749922000061,
+  "warmed_bytes": 2149689266,
+  "idle_anon_bytes": 2330624,
+  "idle_file_bytes": 3879378944,
+  "idle_current_bytes": 3903143936,
+  "running_after": true,
+  "cgroup_oom_kill": 0,
+  "peak_bytes": 12419784704
+}
