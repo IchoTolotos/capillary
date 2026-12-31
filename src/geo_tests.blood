@@ -14,3 +14,34 @@ test "a point beside a line is measured to the line, not to its ends" {
     let d = line_distance(500010000, 80100000, lon_scale(500010000), line)
     assert d > 110.0 && d < 113.0
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_distance_zero_alloc(lat1: i32, lon1: i32, lat2: i32, lon2: i32, scale: f64) -> u64 {
+    distance_scaled(lat1, lon1, lat2, lon2, scale).to_u64()
+}
+
+test "verify distance_scaled agrees with distance_sq_scaled and allocates nothing" {
+    let scale = lon_scale(482_082_000)
+    assert run_distance_zero_alloc(482_082_000, 163_738_000, 482_100_000, 163_800_000, scale) > 0
+    verify.property(seed: 77, trials: 200) { mut t =>
+        let lat1 = 460_000_000i32 + t.uint_span(0, 30_000_000).to_i32()
+        let lon1 = 100_000_000i32 + t.uint_span(0, 70_000_000).to_i32()
+        let lat2 = 460_000_000i32 + t.uint_span(0, 30_000_000).to_i32()
+        let lon2 = 100_000_000i32 + t.uint_span(0, 70_000_000).to_i32()
+        let sc = lon_scale(lat1)
+        let d = distance_scaled(lat1, lon1, lat2, lon2, sc)
+        let sq = distance_sq_scaled(lat1, lon1, lat2, lon2, sc)
+        let diff = (d * d - sq).abs()
+        d >= 0.0 && distance_scaled(lat1, lon1, lat1, lon1, sc) == 0.0 && diff <= sq * 1.0e-9 + 1.0e-6
+    }
+}
+
+pub fn bench_distance_scaled(mut b: std.perf.Bencher) -> u64 {
+    let scale = lon_scale(482_082_000)
+    let acc: u64 = 0
+    while b.step() {
+        let d = distance_scaled(482_082_000, 163_738_000, 482_150_000, 163_900_000, scale)
+        acc = acc.wrapping_add(d.to_u64())
+    }
+    acc
+}

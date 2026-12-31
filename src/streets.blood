@@ -470,7 +470,7 @@ priv fn stands_for(first: [u8], second: [u8]) -> bool {
     let a = if std.bytes.eq(first, b"sankt") { std.bytes.of_str("st").view_of() } else { first }
     let b = if std.bytes.eq(second, b"sankt") { std.bytes.of_str("st").view_of() } else { second }
     if a[0] != b[0] || (a[0] >= '0' && a[0] <= '9') { return false }
-    if a.len() >= 5 && b.len() >= 5 { return capillary.search.edits(a, b, 1) <= 1 }
+    if a.len() >= 5 && b.len() >= 5 { return capillary.text.edits(a, b, 1) <= 1 }
     let short = if a.len() < b.len() { a } else { b }
     let long = if a.len() < b.len() { b } else { a }
     if short.len() > 4 { return false }

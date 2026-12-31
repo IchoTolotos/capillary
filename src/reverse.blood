@@ -1,13 +1,20 @@
-/// Finds what is nearest to a point: houses with a number, and named places.
+/// Finds houses, streets, and named places near a point, closest first.
 namespace capillary.reverse
 
-/// Photon's default search radius.
-priv const RADIUS_METRES: f64 = 1000.0
-/// The column of 180 degrees east, which is also 180 degrees west, column 0.
+priv const MAX_METRES: f64 = 50_000.0
+priv const METRES_PER_UNIT: f64 = 0.0111195
 priv const LAST_COLUMN: u64 = capillary.index.LAST_COLUMN
+priv const COLUMNS_PER_ROW: u64 = capillary.index.LAST_COLUMN + 1
+priv const HOUSE_LAST_COLUMN: u64 = capillary.index.HOUSE_LAST_COLUMN
+/// Small preference for houses/POIs right beside a street centerline when `kinds == 0`.
+priv const STREET_OFFSET_METRES: f64 = 5.0
+/// De-prioritize cycleways, footways, tracks, and route relations vs real roads when `kinds == 0`.
+priv const PATH_OFFSET_METRES: f64 = 25.0
+/// De-prioritize waterways vs roads/addresses when `kinds == 0`.
+priv const WATERWAY_OFFSET_METRES: f64 = 30.0
 
 @derive(Copy)
-priv struct Near { metres: f64, rank: u8, number: u32, doc: u32, house: u32 }
+priv struct Near { key: f64, metres_sq: f64, rank: u8, doc: u32, house: u32, osm: u64, number: u32 }
 
 /// Prefers primary building numbers ("50-6", "10號", "20/27") over floor/unit strings ("지상1층 101호", "1층 101호"),
 /// leading-zero parcel codes ("06-01"), and sub-units ("10之25號") when multiple address nodes sit at the same coordinate.
@@ -30,9 +37,15 @@ priv fn number_rank(text: [u8]) -> u8 {
     0
 }
 
-priv fn near_better(db: capillary.index.Db, a: Near, b: Near) -> bool {
-    if a.metres + 0.01 < b.metres { return true }
-    if b.metres + 0.01 < a.metres { return false }
+priv fn near_better(db: capillary.index.Db, a: Near, b: Near, dist_sort: bool) -> bool {
+    if !dist_sort {
+        if a.key != b.key { return a.key < b.key }
+    } else if a.key != b.key {
+        let ma = a.key.sqrt()
+        let mb = b.key.sqrt()
+        if ma + 0.01 < mb { return true }
+        if mb + 0.01 < ma { return false }
+    }
     if a.rank != b.rank { return a.rank < b.rank }
     if a.rank == 0 && a.number != 0 && b.number != 0 && a.number != b.number {
         let ta = db.string(a.number)
@@ -41,133 +54,605 @@ priv fn near_better(db: capillary.index.Db, a: Near, b: Near) -> bool {
         if ta.len() > tb.len() && ta[tb.len()] == '/' && std.bytes.starts_with(ta, tb) { return true }
         if tb.len() > ta.len() && tb[ta.len()] == '/' && std.bytes.starts_with(tb, ta) { return false }
     }
-    a.metres < b.metres
+    a.key < b.key
 }
 
-/// Leaves the nearest entries in `out`, nearest first. `kinds` as in `Request.kinds`.
-pub fn nearest(db: capillary.index.Db, at: capillary.search.Point, limit: u64, kinds: u32, mut fetcher: capillary.paging.Fetcher, mut out: Vec<capillary.search.Hit>) needs { capillary.paging.Ahead } {
-    out.clear()
-    let found: Vec<Near> = []
-    // Look at the closest cells first. If they already hold enough entries nearer than their own
-    // edge, nothing outside can be nearer. A cell is 222 m high; its width shrinks towards the north.
-    let width = std.f64.max(capillary.index.CELL_UNITS.to_f64() * capillary.geo.lon_scale(at.lat), 1.0)
-    let done = false
-    for step in 0..3 {
-        if done { break }
-        let rows: u64 = if step == 0 { 1 } else if step == 1 { 3 } else { 5 }
-        let columns: u64 = if step < 2 { rows } else { std.f64.ceil(RADIUS_METRES / width).to_u64() }
-        found.clear()
-        scan(db, at, rows, columns, limit, kinds, mut fetcher, mut found)
-        done = found.len() == limit && found[limit - 1].metres <= std.f64.min(rows.to_f64() * 222.0, columns.to_f64() * width)
+/// Reusable scratch buffers so `/reverse` performs zero heap allocations on hot paths.
+pub struct Scratch {
+    priv found: Vec<Near>,
+    priv seen_streets: Vec<u32>,
+    priv wanted_houses: Vec<u32>,
+    priv wanted_pois: Vec<u32>,
+    priv wanted_streets: Vec<(u64, u32)>,
+    priv items: Vec<u64>,
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        found: Vec.with_capacity(32),
+        seen_streets: Vec.with_capacity(64),
+        wanted_houses: Vec.with_capacity(256),
+        wanted_pois: Vec.with_capacity(256),
+        wanted_streets: Vec.with_capacity(256),
+        items: Vec.with_capacity(256),
     }
-    // The street of every house, and what a reader of the answer will need.
-    for n in found { if n.house != capillary.search.NONE { load_group(db, db.group_of_house(n.house) * capillary.index.BLOCK.to_u32(), mut fetcher) } }
-    for i in 0..found.len() { if found[i].house != capillary.search.NONE { found[i].doc = db.doc_of_house(found[i].house) } }
-    for n in found {
-        if n.metres > RADIUS_METRES { break }
-        let name: u32 = if n.house == capillary.search.NONE { capillary.index.text_key(db.letters(db.name(db.entry(n.doc).names))) } else { 0 }
-        out.push(capillary.search.Hit { score: 0, doc: n.doc, house: n.house, name })
+}
+
+/// Zero-allocation reverse lookup using caller-owned reusable `Scratch`.
+pub fn nearest_with(
+    db: capillary.index.Db,
+    at: capillary.search.Point,
+    request: capillary.search.Request,
+    mut scratch: Scratch,
+    mut fetcher: capillary.paging.Fetcher,
+    mut out: Vec<capillary.search.Hit>,
+) needs { capillary.paging.Ahead } {
+    out.clear()
+    let limit = request.limit
+    if limit == 0 { return }
+    let max_metres = std.num.clamp(request.radius_m, 1.0, MAX_METRES)
+    let scale = capillary.geo.lon_scale(at.lat)
+    scratch.found.clear()
+    scratch.seen_streets.clear()
+    // Start with a tight 25 m ring (1-4 fine 55 x 37 m cells for houses + POIs, 1-2 coarse cells for streets)
+    // and expand incrementally without rescanning inner cells.
+    let rings: [f64; 6] = [25.0, 65.0, 160.0, 450.0, 1_500.0, max_metres]
+    let has_prev_f = false
+    let pf_r_lo: u64 = 0
+    let pf_r_hi: u64 = 0
+    let pf_c_lo: u64 = 0
+    let pf_c_hi: u64 = 0
+    let has_prev_s = false
+    let ps_r_lo: u64 = 0
+    let ps_r_hi: u64 = 0
+    let ps_c_lo: u64 = 0
+    let ps_c_hi: u64 = 0
+    for r_raw in rings {
+        let radius = std.num.min(r_raw, max_metres)
+        let (fr_lo, fr_hi, fc_lo, fc_hi, f_wrap, sr_lo, sr_hi, sc_lo, sc_hi, s_wrap) = scan(
+            db, at, scale, radius, limit, request, max_metres,
+            has_prev_f, pf_r_lo, pf_r_hi, pf_c_lo, pf_c_hi,
+            has_prev_s, ps_r_lo, ps_r_hi, ps_c_lo, ps_c_hi,
+            mut fetcher, mut scratch,
+        )
+        if !f_wrap {
+            has_prev_f = true
+            pf_r_lo = fr_lo
+            pf_r_hi = fr_hi
+            pf_c_lo = fc_lo
+            pf_c_hi = fc_hi
+        }
+        if !s_wrap {
+            has_prev_s = true
+            ps_r_lo = sr_lo
+            ps_r_hi = sr_hi
+            ps_c_lo = sc_lo
+            ps_c_hi = sc_hi
+        }
+        if radius >= max_metres || (request.distance_sort && scratch.found.len() == limit && scratch.found[limit - 1].metres_sq <= radius * radius) { break }
+    }
+    // Prefetch every group that an answer needs for its street or its area.
+    for n in mut scratch.found {
+        if n.house != capillary.search.NONE {
+            n.doc = db.doc_of_house(n.house)
+            load_group(db, n.doc, mut fetcher)
+        }
+    }
+    let max_sq = max_metres * max_metres
+    for i in 0..scratch.found.len() {
+        let n = scratch.found[i]
+        if n.metres_sq > max_sq { continue }
+        let doc = n.doc
+        let name: u32 = if n.house == capillary.search.NONE { capillary.index.text_key(db.letters(db.name(db.entry(doc).names))) } else { 0 }
+        out.push(capillary.search.Hit { score: 0, doc, house: n.house, name })
     }
 }
 
 priv fn load_group(db: capillary.index.Db, doc: u32, mut fetcher: capillary.paging.Fetcher) needs { capillary.paging.Ahead } {
+    if fetcher.disabled { return }
     let (at, len) = db.whole_group(doc)
     fetcher.fetch(db.d, at, len)
 }
 
-priv fn scan(
-    db: capillary.index.Db, at: capillary.search.Point, rows: u64, columns: u64, limit: u64, kinds: u32, mut fetcher: capillary.paging.Fetcher,
-    mut found: Vec<Near>,
-) needs { capillary.paging.Ahead } {
-    let row = capillary.index.cell_row(at.lat)
-    let column = capillary.index.cell_column(at.lon)
-    let sides: Vec<(u64, u64)> = [(column.saturating_sub(columns), std.num.min(column + columns, LAST_COLUMN))]
-    // On both sides of the date line.
-    if column < columns { sides.push((LAST_COLUMN + column - columns, LAST_COLUMN)) }
-    if column + columns > LAST_COLUMN { sides.push((0, column + columns - LAST_COLUMN)) }
-    // Houses and entries of all cells.
-    let wanted: Vec<(u32, bool)> = []
-    let items: Vec<u64> = []
-    // Every step first says what it will read: the cells, then the places in them.
-    for pass in 0..2 {
-        for r in row.saturating_sub(rows)..row + rows + 1 { for (left, right) in sides {
-            let lo = capillary.index.cell_key(r, left)
-            let hi = capillary.index.cell_key(r, right) + 1
-            for houses in [true, false] {
-                if houses && kinds != 0 && kinds & 1 == 0 { continue }
-                let (section, guide) = if houses { (capillary.index.CELLS, capillary.index.CELL_GUIDE) } else { (capillary.index.DOC_CELLS, capillary.index.DOC_CELL_GUIDE) }
-                let (from, to) = db.bundles(guide, lo, hi)
-                if pass == 0 {
-                    let (start, len) = db.bundles_span(guide, section, from, to)
-                    fetcher.fetch(db.d, start, len)
-                    continue
-                }
-                items.clear()
-                for b in from..to { capillary.index.unpack_cells(db.d, db.l.spans[section].at, db.u64_at(guide, b), lo, hi, mut items) }
-                for x in items { wanted.push(((x & ((1u64 << capillary.index.CELL_NUMBER_BITS) - 1)).to_u32(), houses)) }
-            }
-        } }
-    }
-    for (id, is_house) in wanted {
-        if is_house {
-            let (start, len) = db.houses_span(id, 1)
-            fetcher.fetch(db.d, start, len)
-        } else {
-            load_group(db, id, mut fetcher)
-        }
-    }
-    for (id, is_house) in wanted {
-        if is_house {
-            let h = db.house(id)
-            let metres = capillary.geo.distance(at.lat, at.lon, h.lat, h.lon)
-            // An object with two tags is in the map data twice. One with several numbers ("121;123") is several houses.
-            let twice = false
-            for f in found {
-                // Houses of a register have no id of the map.
-                if h.osm == 0 || f.house == capillary.search.NONE { continue }
-                let other = db.house(f.house)
-                if other.osm == h.osm && other.number == h.number { twice = true }
-            }
-            if twice { continue }
-            let rank = number_rank(db.string(h.number))
-            insert(db, mut found, limit, Near { metres, rank, number: h.number, doc: capillary.search.NONE, house: id })
-            continue
-        }
-        let e = db.entry(id)
-        if kinds != 0 && kinds & (1u32 << e.kind.to_u32()) == 0 { continue }
-        let metres = capillary.geo.distance(at.lat, at.lon, e.lat, e.lon)
-        let own = db.doc(id)
-        // A café with its own number is stored as a house and as a café. The café says more.
-        let twin = false
-        for f in 0..found.len() {
-            let house = found[f].house
-            if house == capillary.search.NONE {
-                let other = db.doc(found[f].doc)
-                if other.osm != own.osm || other.number != own.number { continue }
+@inline
+priv fn is_minor_path(tag: [u8]) -> bool {
+    std.bytes.starts_with(tag, b"route\0")
+        || std.bytes.eq(tag, b"highway\0cycleway")
+        || std.bytes.eq(tag, b"highway\0footway")
+        || std.bytes.eq(tag, b"highway\0path")
+        || std.bytes.eq(tag, b"highway\0track")
+        || std.bytes.eq(tag, b"highway\0steps")
+        || std.bytes.eq(tag, b"highway\0bridleway")
+}
+
+/// Exact distance squared from `at` to a street's encoded polyline geometry (1.1 m precision), plus `offset_m`.
+@overflow(wrap)
+priv fn street_geom_distance_sq(at: capillary.search.Point, scale: f64, e_lat: i32, e_lon: i32, geom: [u8], offset_m: f64) -> f64 {
+    let pos: u64 = 0
+    let pieces = capillary.index.read_varint(geom, mut pos)
+    let plat = (e_lat / 100).to_i64()
+    let plon = (e_lon / 100).to_i64()
+    let at_lat = at.lat.to_i64()
+    let at_lon = at.lon.to_i64()
+    let sx = scale * METRES_PER_UNIT
+    let best_sq: f64 = 1.0e18
+    for _p in 0..pieces {
+        let cnt = capillary.index.read_varint(geom, mut pos)
+        if cnt == 0 { continue }
+        let ax = 0.0
+        let ay = 0.0
+        for i in 0..cnt {
+            plat += capillary.index.zigzag_decode(capillary.index.read_varint(geom, mut pos))
+            plon += capillary.index.zigzag_decode(capillary.index.read_varint(geom, mut pos))
+            let bx = (plon * 100 - at_lon).to_f64() * sx
+            let by = (plat * 100 - at_lat).to_f64() * METRES_PER_UNIT
+            if i == 0 {
+                let d2 = bx * bx + by * by
+                if d2 < best_sq { best_sq = d2 }
             } else {
-                let other = db.house(house)
-                if other.osm != own.osm || other.number != own.number { continue }
+                let abx = bx - ax
+                let aby = by - ay
+                let len2 = abx * abx + aby * aby
+                let t = if len2 > 0.0 { std.num.clamp(-(ax * abx + ay * aby) / len2, 0.0, 1.0) } else { 0.0 }
+                let px = ax + t * abx
+                let py = ay + t * aby
+                let d2 = px * px + py * py
+                if d2 < best_sq { best_sq = d2 }
             }
-            if house != capillary.search.NONE { found[f] = Near { metres: found[f].metres, rank: found[f].rank, number: found[f].number, doc: id, house: capillary.search.NONE } }
-            twin = true
-            break
+            ax = bx
+            ay = by
         }
-        if twin { continue }
-        let rank = if own.number == 0 { 4u8 } else { number_rank(db.string(own.number)) }
-        insert(db, mut found, limit, Near { metres, rank, number: own.number, doc: id, house: capillary.search.NONE })
+    }
+    let d = best_sq.sqrt() + offset_m
+    d * d
+}
+
+/// Minimum distance squared from `at` to a bounding box (0 if inside).
+@inline
+priv fn bbox_distance_sq(at: capillary.search.Point, scale: f64, south: i32, north: i32, west: i32, east: i32) -> f64 {
+    let clat = std.num.clamp(at.lat, south, north)
+    let clon = std.num.clamp(at.lon, west, east)
+    capillary.geo.distance_sq_scaled(at.lat, at.lon, clat, clon, scale)
+}
+
+priv fn street_cell_distance_sq(at: capillary.search.Point, scale: f64, cell: u64, e_lat: i32, e_lon: i32, south_d: i32, north_d: i32, west_d: i32, east_d: i32, offset_m: f64) -> f64 {
+    let cr = (cell / COLUMNS_PER_ROW).to_i64()
+    let cc = (cell % COLUMNS_PER_ROW).to_i64()
+    let step = capillary.index.CELL_UNITS
+    let c_south = cr * step - 900_000_000
+    let c_north = c_south + step
+    let c_west = cc * step - 1_800_000_000
+    let c_east = c_west + step
+    let south = std.num.max(c_south, south_d.to_i64())
+    let north = std.num.min(c_north, north_d.to_i64())
+    let west = std.num.max(c_west, west_d.to_i64())
+    let east = std.num.min(c_east, east_d.to_i64())
+    let clat = if south <= north { std.num.clamp(at.lat.to_i64(), south, north) } else { std.num.clamp(at.lat.to_i64(), c_south, c_north) }
+    let clon = if west <= east { std.num.clamp(at.lon.to_i64(), west, east) } else { std.num.clamp(at.lon.to_i64(), c_west, c_east) }
+    let d_box = capillary.geo.distance_scaled(at.lat, at.lon, clat.to_i32(), clon.to_i32(), scale)
+    let d_mid = capillary.geo.distance_scaled(at.lat, at.lon, e_lat, e_lon, scale)
+    let d = d_box + 0.02 * d_mid + offset_m
+    d * d
+}
+
+priv fn unpack_fine_span(
+    db: capillary.index.Db, guide_sec: u64, data_sec: u64, r: u64, left: u64, right: u64, pass: u64,
+    mut fetcher: capillary.paging.Fetcher, mut out: Vec<u32>,
+) needs { capillary.paging.Ahead } {
+    if left > right { return }
+    let lo = capillary.index.house_cell_key(r, left)
+    let hi = capillary.index.house_cell_key(r, right) + 1
+    let (from, to) = db.fine_bundles(guide_sec, lo, hi)
+    if pass == 0 {
+        let (start, len) = db.fine_bundles_span(guide_sec, data_sec, from, to)
+        fetcher.fetch(db.d, start, len)
+        return
+    }
+    let base = db.l.spans[data_sec].at
+    for b in from..to {
+        capillary.index.unpack_fine_cells_ids(
+            db.d, base,
+            db.u64_at(guide_sec, b * 2),
+            db.u64_at(guide_sec, b * 2 + 1),
+            lo, hi, mut out,
+        )
     }
 }
 
-priv fn insert(db: capillary.index.Db, mut found: Vec<Near>, limit: u64, n: Near) {
+priv fn unpack_street_span(
+    db: capillary.index.Db, r: u64, left: u64, right: u64, pass: u64,
+    mut fetcher: capillary.paging.Fetcher, mut items: Vec<u64>, mut wanted_streets: Vec<(u64, u32)>,
+) needs { capillary.paging.Ahead } {
+    if left > right { return }
+    let lo = capillary.index.cell_key(r, left)
+    let hi = capillary.index.cell_key(r, right) + 1
+    let mask = (1u64 << capillary.index.CELL_NUMBER_BITS) - 1
+    let (from, to) = db.bundles(capillary.index.STREET_CELL_GUIDE, lo, hi)
+    if pass == 0 {
+        let (start, len) = db.bundles_span(capillary.index.STREET_CELL_GUIDE, capillary.index.STREET_CELLS, from, to)
+        fetcher.fetch(db.d, start, len)
+        return
+    }
+    items.clear()
+    let base = db.l.spans[capillary.index.STREET_CELLS].at
+    for b in from..to { capillary.index.unpack_cells(db.d, base, db.u64_at(capillary.index.STREET_CELL_GUIDE, b), lo, hi, mut items) }
+    for x in items { wanted_streets.push((x >> capillary.index.CELL_NUMBER_BITS, (x & mask).to_u32())) }
+}
+
+@inline
+priv fn sort_u32_small(mut v: Vec<u32>) {
+    if v.len() <= 2048 { capillary.index.sort_small(mut v) { a, b => a > b } } else { v.sort_unstable() }
+}
+
+@inline
+priv fn sort_streets_small(mut v: Vec<(u64, u32)>) {
+    if v.len() <= 2048 {
+        capillary.index.sort_small(mut v) { a, b => a.1 > b.1 }
+    } else {
+        v.sort_unstable_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => a.1.cmp(b.1) }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn worst_key(found: Vec<Near>, limit: u64, dist_sort: bool, cutoff: f64) -> f64 {
+    if found.len() == limit { found[limit - 1].key } else if dist_sort { cutoff } else { 1.0e18 }
+}
+
+@inline
+priv fn approx_pruned(approx_sq: f64, cutoff: f64, worst: f64, full: bool, dist_sort: bool) -> bool {
+    if approx_sq > cutoff * 1.005 { return true }
+    if dist_sort && full && approx_sq > worst * 1.005 {
+        let lim = worst.sqrt() + 0.015
+        return approx_sq > lim * lim * 1.005
+    }
+    false
+}
+
+@inline
+priv fn key_pruned(key: f64, worst: f64, full: bool, dist_sort: bool) -> bool {
+    full && key > worst && (!dist_sort || key.sqrt() > worst.sqrt() + 0.01)
+}
+
+@inline
+@overflow(wrap)
+priv fn score_house_block_simd(
+    d: [u8], blk_at: u64, at: capillary.search.Point, scale: f64,
+    mut blk_lats: [i32; 64], mut blk_lons: [i32; 64], mut blk_d2: [f32; 64],
+) {
+    capillary.index.house_coords_block(d, blk_at, mut blk_lats, mut blk_lons)
+    let v_at_lat = std.simd.i32x8.splat(at.lat)
+    let v_at_lon = std.simd.i32x8.splat(at.lon)
+    let v_sy = std.simd.f32x8.splat(METRES_PER_UNIT.to_f32())
+    let v_sx = std.simd.f32x8.splat((scale * METRES_PER_UNIT).to_f32())
+    let cnt = d[blk_at].to_u64()
+    let b: u64 = 0
+    while b < cnt {
+        let dlat = std.simd.i32x8.wrapping_sub(std.simd.i32x8.load_slice(blk_lats, b), v_at_lat)
+        let dlon = std.simd.i32x8.wrapping_sub(std.simd.i32x8.load_slice(blk_lons, b), v_at_lon)
+        let dy = std.simd.f32x8.mul(std.simd.i32x8.to_f32(dlat), v_sy)
+        let dx = std.simd.f32x8.mul(std.simd.i32x8.to_f32(dlon), v_sx)
+        let d2 = std.simd.f32x8.fma(dx, dx, std.simd.f32x8.mul(dy, dy))
+        std.simd.f32x8.store_slice(d2, mut blk_d2, b)
+        b += 8
+    }
+}
+
+priv fn has_house_dup(found: Vec<Near>, osm: u64, number: u32) -> bool {
+    if osm == 0 { return false }
+    for f in found {
+        if f.osm == osm && f.number == number { return true }
+    }
+    false
+}
+
+/// Evaluates candidate houses using SIMD (8-wide AVX2/SSE) when 3+ houses share a 64-house block,
+/// or direct prefix-only coordinate decode for sparse 1-2 house hits in a block.
+@overflow(wrap)
+priv fn eval_houses(
+    db: capillary.index.Db, at: capillary.search.Point, scale: f64, limit: u64,
+    cutoff: f64, dist_sort: bool, mut scratch: Scratch,
+) {
+    let n = scratch.wanted_houses.len()
+    if n == 0 { return }
+    if n > 1 { sort_u32_small(mut scratch.wanted_houses) }
+    let cur_blk = std.u64.MAX
+    let blk_lats: [i32; 64] = [0i32; 64]
+    let blk_lons: [i32; 64] = [0i32; 64]
+    let blk_d2: [f32; 64] = [0.0f32; 64]
+    let last_hid = capillary.search.NONE
+    for i in 0..n {
+        let id = scratch.wanted_houses[i]
+        if id == last_hid { continue }
+        last_hid = id
+        let (blk_at, k) = db.house_block(id)
+        let full = scratch.found.len() == limit
+        let worst = worst_key(scratch.found, limit, dist_sort, cutoff)
+        let (hlat, hlon) = if blk_at == cur_blk || (i + 2 < n && scratch.wanted_houses[i + 2] - id < 64) {
+            if blk_at != cur_blk {
+                score_house_block_simd(db.d, blk_at, at, scale, mut blk_lats, mut blk_lons, mut blk_d2)
+                cur_blk = blk_at
+            }
+            if approx_pruned(blk_d2[k].to_f64(), cutoff, worst, full, dist_sort) { continue }
+            (blk_lats[k], blk_lons[k])
+        } else {
+            capillary.index.house_coord_at(db.d, blk_at, k)
+        }
+        let metres_sq = capillary.geo.distance_sq_scaled(at.lat, at.lon, hlat, hlon, scale)
+        if metres_sq > cutoff { continue }
+        let key = if dist_sort { metres_sq } else { 0.0 }
+        if key_pruned(key, worst, full, dist_sort) { continue }
+        let h = capillary.index.house_in(db.d, blk_at, k)
+        if has_house_dup(scratch.found, h.osm, h.number) { continue }
+        let rank = number_rank(db.string(h.number))
+        insert(db, mut scratch.found, limit, dist_sort, Near { key, metres_sq, rank, doc: capillary.search.NONE, house: id, osm: h.osm, number: h.number })
+    }
+}
+
+priv fn unpack_fine_row(
+    db: capillary.index.Db, r: u64, c_lo: u64, c_hi: u64, pass: u64,
+    want_houses: bool, want_pois: bool,
+    mut fetcher: capillary.paging.Fetcher, mut scratch: Scratch,
+) needs { capillary.paging.Ahead } {
+    if want_houses { unpack_fine_span(db, capillary.index.CELL_GUIDE, capillary.index.CELLS, r, c_lo, c_hi, pass, mut fetcher, mut scratch.wanted_houses) }
+    if want_pois { unpack_fine_span(db, capillary.index.DOC_CELL_GUIDE, capillary.index.DOC_CELLS, r, c_lo, c_hi, pass, mut fetcher, mut scratch.wanted_pois) }
+}
+
+priv fn scan_fine_grid(
+    db: capillary.index.Db, pass: u64, wrapped: bool, lon_lo: i64, lon_hi: i64,
+    fr_lo: u64, fr_hi: u64, fc_lo: u64, fc_hi: u64,
+    has_prev: bool, pf_r_lo: u64, pf_r_hi: u64, pf_c_lo: u64, pf_c_hi: u64,
+    want_houses: bool, want_pois: bool,
+    mut fetcher: capillary.paging.Fetcher, mut scratch: Scratch,
+) needs { capillary.paging.Ahead } {
+    if wrapped {
+        let s0_lo = if lon_lo < -1_800_000_000 { capillary.index.house_cell_column((lon_lo + 3_600_000_000).to_i32()) } else { capillary.index.house_cell_column(std.num.max(lon_lo, -1_800_000_000).to_i32()) }
+        let s1_hi = if lon_lo < -1_800_000_000 { capillary.index.house_cell_column(std.num.min(lon_hi, 1_800_000_000).to_i32()) } else { capillary.index.house_cell_column((lon_hi - 3_600_000_000).to_i32()) }
+        for r in fr_lo..fr_hi + 1 {
+            unpack_fine_row(db, r, s0_lo, HOUSE_LAST_COLUMN, pass, want_houses, want_pois, mut fetcher, mut scratch)
+            unpack_fine_row(db, r, 0, s1_hi, pass, want_houses, want_pois, mut fetcher, mut scratch)
+        }
+        return
+    }
+    for r in fr_lo..fr_hi + 1 {
+        if has_prev && r >= pf_r_lo && r <= pf_r_hi {
+            if fc_lo < pf_c_lo { unpack_fine_row(db, r, fc_lo, pf_c_lo - 1, pass, want_houses, want_pois, mut fetcher, mut scratch) }
+            if fc_hi > pf_c_hi { unpack_fine_row(db, r, pf_c_hi + 1, fc_hi, pass, want_houses, want_pois, mut fetcher, mut scratch) }
+        } else {
+            unpack_fine_row(db, r, fc_lo, fc_hi, pass, want_houses, want_pois, mut fetcher, mut scratch)
+        }
+    }
+}
+
+priv fn scan_street_grid(
+    db: capillary.index.Db, pass: u64, wrapped: bool, lon_lo: i64, lon_hi: i64,
+    sr_lo: u64, sr_hi: u64, sc_lo: u64, sc_hi: u64,
+    has_prev: bool, ps_r_lo: u64, ps_r_hi: u64, ps_c_lo: u64, ps_c_hi: u64,
+    mut fetcher: capillary.paging.Fetcher, mut scratch: Scratch,
+) needs { capillary.paging.Ahead } {
+    if wrapped {
+        let s0_lo = if lon_lo < -1_800_000_000 { capillary.index.cell_column((lon_lo + 3_600_000_000).to_i32()) } else { capillary.index.cell_column(std.num.max(lon_lo, -1_800_000_000).to_i32()) }
+        let s1_hi = if lon_lo < -1_800_000_000 { capillary.index.cell_column(std.num.min(lon_hi, 1_800_000_000).to_i32()) } else { capillary.index.cell_column((lon_hi - 3_600_000_000).to_i32()) }
+        for r in sr_lo..sr_hi + 1 {
+            unpack_street_span(db, r, s0_lo, LAST_COLUMN, pass, mut fetcher, mut scratch.items, mut scratch.wanted_streets)
+            unpack_street_span(db, r, 0, s1_hi, pass, mut fetcher, mut scratch.items, mut scratch.wanted_streets)
+        }
+        return
+    }
+    for r in sr_lo..sr_hi + 1 {
+        if has_prev && r >= ps_r_lo && r <= ps_r_hi {
+            if sc_lo < ps_c_lo { unpack_street_span(db, r, sc_lo, ps_c_lo - 1, pass, mut fetcher, mut scratch.items, mut scratch.wanted_streets) }
+            if sc_hi > ps_c_hi { unpack_street_span(db, r, ps_c_hi + 1, sc_hi, pass, mut fetcher, mut scratch.items, mut scratch.wanted_streets) }
+        } else {
+            unpack_street_span(db, r, sc_lo, sc_hi, pass, mut fetcher, mut scratch.items, mut scratch.wanted_streets)
+        }
+    }
+}
+
+priv fn prefetch_candidates(db: capillary.index.Db, scratch: Scratch, mut fetcher: capillary.paging.Fetcher) needs { capillary.paging.Ahead } {
+    if fetcher.disabled { return }
+    for id in scratch.wanted_houses {
+        let (start, len) = db.houses_span(id, 1)
+        fetcher.fetch(db.d, start, len)
+    }
+    for id in scratch.wanted_pois { load_group(db, id, mut fetcher) }
+    for (_cell, id) in scratch.wanted_streets { load_group(db, id, mut fetcher) }
+}
+
+@inline
+priv fn open_doc_point(
+    db: capillary.index.Db, id: u32,
+    mut eg: capillary.index.EntryGroup, mut dg: capillary.index.DetailsGroup,
+) -> (i32, i32, capillary.index.Details) {
+    let grp = id.to_u64() / capillary.index.BLOCK
+    let k = id.to_u64() % capillary.index.BLOCK
+    if eg.grp != grp { eg.open(db, grp) }
+    let (elat, elon) = eg.point(db.d, k)
+    if dg.grp != grp { dg.open(db, grp) }
+    (elat, elon, dg.get(k, elat, elon))
+}
+
+priv fn eval_one_poi(
+    db: capillary.index.Db, id: u32, at: capillary.search.Point, scale: f64, limit: u64,
+    cutoff: f64, request: capillary.search.Request,
+    mut eg: capillary.index.EntryGroup, mut dg: capillary.index.DetailsGroup, mut scratch: Scratch,
+) {
+    let kinds = request.kinds
+    let kind = ((db.standing(id) >> 11) & 15).to_u8()
+    if kinds != 0 && kinds & (1u32 << kind.to_u32()) == 0 { return }
+    let full = scratch.found.len() == limit
+    let worst = worst_key(scratch.found, limit, request.distance_sort, cutoff)
+    let grp = id.to_u64() / capillary.index.BLOCK
+    let k = id.to_u64() % capillary.index.BLOCK
+    if eg.grp != grp { eg.open(db, grp) }
+    let (elat, elon) = eg.point(db.d, k)
+    let d_sq = capillary.geo.distance_sq_scaled(at.lat, at.lon, elat, elon, scale)
+    if d_sq > cutoff || (request.distance_sort && key_pruned(d_sq, worst, full, true)) { return }
+    if dg.grp != grp { dg.open(db, grp) }
+    let more = dg.get(k, elat, elon)
+    let tag = db.string(more.tag)
+    if !request.osm_tags.is_empty() && !capillary.search.tag_matches(tag, request.osm_tags) { return }
+    let metres_sq = if kinds == 0 && std.bytes.starts_with(tag, b"waterway\0") {
+        let d = d_sq.sqrt() + WATERWAY_OFFSET_METRES
+        d * d
+    } else { d_sq }
+    if metres_sq > cutoff { return }
+    let e = db.entry(id)
+    let key = if request.distance_sort { metres_sq } else { -(e.importance.to_f64()) }
+    if key_pruned(key, worst, full, request.distance_sort) { return }
+    let rank = if e.number == 0 { 4u8 } else { number_rank(db.string(e.number)) }
+    keep_doc(db, mut scratch.found, limit, request.distance_sort, id, key, metres_sq, rank, dg.osm(db.d, k), e.number)
+}
+
+priv fn eval_pois(
+    db: capillary.index.Db, at: capillary.search.Point, scale: f64, limit: u64,
+    cutoff: f64, request: capillary.search.Request,
+    mut eg: capillary.index.EntryGroup, mut dg: capillary.index.DetailsGroup, mut scratch: Scratch,
+) {
+    if scratch.wanted_pois.len() > 1 { sort_u32_small(mut scratch.wanted_pois) }
+    let last_poi = capillary.search.NONE
+    for id in scratch.wanted_pois {
+        if id == last_poi { continue }
+        last_poi = id
+        eval_one_poi(db, id, at, scale, limit, cutoff, request, mut eg, mut dg, mut scratch)
+    }
+}
+
+priv fn eval_one_street(
+    db: capillary.index.Db, cell: u64, id: u32, at: capillary.search.Point, scale: f64, limit: u64,
+    cutoff: f64, request: capillary.search.Request,
+    mut eg: capillary.index.EntryGroup, mut dg: capillary.index.DetailsGroup, mut scratch: Scratch,
+) -> bool {
+    let full = scratch.found.len() == limit
+    let worst = worst_key(scratch.found, limit, request.distance_sort, cutoff)
+    let (elat, elon, more) = open_doc_point(db, id, mut eg, mut dg)
+    let tag = db.string(more.tag)
+    if !request.osm_tags.is_empty() && !capillary.search.tag_matches(tag, request.osm_tags) { return true }
+    let offset_m = if request.kinds != 0 { 0.0 } else if is_minor_path(tag) { PATH_OFFSET_METRES } else { STREET_OFFSET_METRES }
+    let min_d = bbox_distance_sq(at, scale, more.south, more.north, more.west, more.east).sqrt() + offset_m
+    let min_sq = min_d * min_d
+    if min_sq > cutoff || (request.distance_sort && key_pruned(min_sq, worst, full, true)) { return true }
+    let geom = db.street_geom(id)
+    let done = !geom.is_empty()
+    let metres_sq = if done {
+        scratch.seen_streets.push(id)
+        street_geom_distance_sq(at, scale, elat, elon, geom, offset_m)
+    } else {
+        street_cell_distance_sq(at, scale, cell, elat, elon, more.south, more.north, more.west, more.east, offset_m)
+    }
+    if metres_sq > cutoff { return done }
+    let key = if request.distance_sort { metres_sq } else { -(db.entry(id).importance.to_f64()) }
+    if key_pruned(key, worst, full, request.distance_sort) { return done }
+    keep_doc(db, mut scratch.found, limit, request.distance_sort, id, key, metres_sq, 4u8, dg.osm(db.d, id.to_u64() % capillary.index.BLOCK), 0)
+    done
+}
+
+priv fn eval_streets(
+    db: capillary.index.Db, at: capillary.search.Point, scale: f64, limit: u64,
+    cutoff: f64, request: capillary.search.Request,
+    mut eg: capillary.index.EntryGroup, mut dg: capillary.index.DetailsGroup, mut scratch: Scratch,
+) {
+    if scratch.wanted_streets.len() > 1 { sort_streets_small(mut scratch.wanted_streets) }
+    let last_done = capillary.search.NONE
+    for (cell, id) in scratch.wanted_streets {
+        if id == last_done { continue }
+        if scratch.seen_streets.contains(id) {
+            last_done = id
+            continue
+        }
+        if eval_one_street(db, cell, id, at, scale, limit, cutoff, request, mut eg, mut dg, mut scratch) {
+            last_done = id
+        }
+    }
+}
+
+priv fn scan(
+    db: capillary.index.Db, at: capillary.search.Point, scale: f64, radius: f64, limit: u64,
+    request: capillary.search.Request, max_metres: f64,
+    has_prev_f: bool, pf_r_lo: u64, pf_r_hi: u64, pf_c_lo: u64, pf_c_hi: u64,
+    has_prev_s: bool, ps_r_lo: u64, ps_r_hi: u64, ps_c_lo: u64, ps_c_hi: u64,
+    mut fetcher: capillary.paging.Fetcher, mut scratch: Scratch,
+) -> (u64, u64, u64, u64, bool, u64, u64, u64, u64, bool) needs { capillary.paging.Ahead } {
+    let kinds = request.kinds
+    let dlat = (radius / METRES_PER_UNIT).to_i64()
+    let dlon = (radius / std.num.max(scale * METRES_PER_UNIT, 1.0e-6)).to_i64()
+    let lat_lo = std.num.clamp(at.lat.to_i64() - dlat, -900_000_000, 900_000_000).to_i32()
+    let lat_hi = std.num.clamp(at.lat.to_i64() + dlat, -900_000_000, 900_000_000).to_i32()
+    let lon_lo = at.lon.to_i64() - dlon
+    let lon_hi = at.lon.to_i64() + dlon
+    let wrapped = lon_lo < -1_800_000_000 || lon_hi > 1_800_000_000
+
+    let fr_lo = capillary.index.house_cell_row(lat_lo)
+    let fr_hi = capillary.index.house_cell_row(lat_hi)
+    let fc_lo = if wrapped { 0u64 } else { capillary.index.house_cell_column(lon_lo.to_i32()) }
+    let fc_hi = if wrapped { 0u64 } else { capillary.index.house_cell_column(lon_hi.to_i32()) }
+    let sr_lo = capillary.index.cell_row(lat_lo)
+    let sr_hi = capillary.index.cell_row(lat_hi)
+    let sc_lo = if wrapped { 0u64 } else { capillary.index.cell_column(lon_lo.to_i32()) }
+    let sc_hi = if wrapped { 0u64 } else { capillary.index.cell_column(lon_hi.to_i32()) }
+
+    scratch.wanted_houses.clear()
+    scratch.wanted_pois.clear()
+    scratch.wanted_streets.clear()
+    let street_bit = 1u32 << capillary.dump.KIND_STREET.to_u32()
+    let want_houses = (kinds == 0 || kinds & 1 != 0) && capillary.search.tag_matches(b"", request.osm_tags)
+    let want_pois = kinds == 0 || (kinds & ~street_bit) != 0
+    let want_streets = kinds == 0 || (kinds & street_bit) != 0
+    let start_pass: u64 = if fetcher.disabled { 1 } else { 0 }
+    for pass in start_pass..2 {
+        if want_houses || want_pois {
+            scan_fine_grid(db, pass, wrapped, lon_lo, lon_hi, fr_lo, fr_hi, fc_lo, fc_hi, has_prev_f, pf_r_lo, pf_r_hi, pf_c_lo, pf_c_hi, want_houses, want_pois, mut fetcher, mut scratch)
+        }
+        if want_streets {
+            scan_street_grid(db, pass, wrapped, lon_lo, lon_hi, sr_lo, sr_hi, sc_lo, sc_hi, has_prev_s, ps_r_lo, ps_r_hi, ps_c_lo, ps_c_hi, mut fetcher, mut scratch)
+        }
+    }
+    prefetch_candidates(db, scratch, mut fetcher)
+    let cutoff = max_metres * max_metres
+    eval_houses(db, at, scale, limit, cutoff, request.distance_sort, mut scratch)
+    let eg = capillary.index.EntryGroup.none()
+    let dg = capillary.index.DetailsGroup.none()
+    eval_pois(db, at, scale, limit, cutoff, request, mut eg, mut dg, mut scratch)
+    eval_streets(db, at, scale, limit, cutoff, request, mut eg, mut dg, mut scratch)
+    (fr_lo, fr_hi, fc_lo, fc_hi, wrapped, sr_lo, sr_hi, sc_lo, sc_hi, wrapped)
+}
+
+priv fn keep_doc(db: capillary.index.Db, mut found: Vec<Near>, limit: u64, dist_sort: bool, id: u32, key: f64, metres_sq: f64, rank: u8, osm: u64, number: u32) {
+    let seen = for f in 0..found.len() {
+        if found[f].house == capillary.search.NONE && found[f].doc == id {
+            let cand = Near { key, metres_sq, rank, doc: id, house: capillary.search.NONE, osm, number }
+            if near_better(db, cand, found[f], dist_sort) {
+                found[f] = cand
+                bubble_up(db, mut found, f, dist_sort)
+            }
+            break true
+        }
+        if osm != 0 && found[f].osm == osm && found[f].number == number {
+            if found[f].house != capillary.search.NONE {
+                found[f] = Near { key: found[f].key, metres_sq: found[f].metres_sq, rank: found[f].rank, doc: id, house: capillary.search.NONE, osm, number }
+            }
+            break true
+        }
+    } else { false }
+    if !seen {
+        insert(db, mut found, limit, dist_sort, Near { key, metres_sq, rank, doc: id, house: capillary.search.NONE, osm, number })
+    }
+}
+
+priv fn bubble_up(db: capillary.index.Db, mut found: Vec<Near>, at: u64, dist_sort: bool) {
+    let i = at
+    while i > 0 && near_better(db, found[i], found[i - 1], dist_sort) {
+        found.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+priv fn insert(db: capillary.index.Db, mut found: Vec<Near>, limit: u64, dist_sort: bool, n: Near) {
     if found.len() == limit {
-        if !near_better(db, n, found[limit - 1]) { return }
+        if !near_better(db, n, found[limit - 1], dist_sort) { return }
         found[limit - 1] = n
     } else {
         found.push(n)
     }
-    let at = found.len() - 1
-    while at > 0 && near_better(db, found[at], found[at - 1]) {
-        found.swap(at, at - 1)
-        at -= 1
-    }
+    bubble_up(db, mut found, found.len() - 1, dist_sort)
 }

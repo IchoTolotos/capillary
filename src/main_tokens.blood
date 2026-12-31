@@ -8,11 +8,17 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("tokens: $path: $kind")
                 1
             },
+            u => cli.report(u),
         }
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+@derive(Copy, cli.Command)
+@cli.Command(name: "capillary-tokens", version: "0.14.0", about: "Print simplified search tokens of each stdin line joined by '|'")
+priv struct TokensArgs {}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, cli.Usage } {
+    let _ = cli.parse<TokensArgs>(std.os.args())?
     let text = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut text)? > 0 {}
     let tokens = capillary.text.Tokens.new()

@@ -3,7 +3,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."; data="$(realpath -m "${CAPILLARY_DATA:-../capillary-data}")"; bad=0
 check() { if [[ "$2" == "$3" ]]; then echo "ok    $1"; else echo "FAIL  $1: expected '$3', got '$2'"; bad=1; fi; }
-start() { docker rm -f capillary-faults >/dev/null 2>&1; docker run -d --name capillary-faults --user "$(id -u):$(id -g)" --memory=4g -v "$PWD:/repo:ro" -v "$data:/data:ro" capillary-blood:0.0.23 /repo/container/serve.sh /data/index/lux.geo 2 "$@" >/dev/null; address; }
+start() { docker rm -f capillary-faults >/dev/null 2>&1; docker run -d --name capillary-faults --user "$(id -u):$(id -g)" --memory=4g -v "$PWD:/repo:ro" -v "$data:/data:ro" capillary-blood:0.0.28 /repo/container/serve.sh /data/index/lux.geo 2 "$@" >/dev/null; address; }
 address() { url="http://$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' capillary-faults):2322"; for _ in $(seq 50); do [[ $(code /status) == 200 ]] && break; sleep 0.1; done; }
 code() { curl -s -o /dev/null -m 40 -w '%{http_code}' "$url$1"; }
 settle() { for _ in $(seq 12); do code "$1" >/dev/null; sleep 0.4; done; code "$1"; }

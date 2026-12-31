@@ -8,12 +8,22 @@ pub fn lon_scale(lat: i32) -> f64 {
     std.f64.cos(lat.to_f64() * 0.0000001 * 0.017453292519943295) * METRES_PER_UNIT
 }
 
-pub fn distance(lat1: i32, lon1: i32, lat2: i32, lon2: i32) -> f64 {
+@inline
+pub fn distance_sq_scaled(lat1: i32, lon1: i32, lat2: i32, lon2: i32, scale: f64) -> f64 {
     let dy = (lat2.to_i64() - lat1.to_i64()).to_f64() * METRES_PER_UNIT
     let turn = std.num.max(lon2.to_i64() - lon1.to_i64(), lon1.to_i64() - lon2.to_i64())
-    // The shorter way round, across the date line.
-    let dx = std.num.min(turn, 3_600_000_000 - turn).to_f64() * lon_scale(lat1)
-    std.f64.sqrt(dx * dx + dy * dy)
+    let dx = std.num.min(turn, 3_600_000_000 - turn).to_f64() * scale
+    dx * dx + dy * dy
+}
+
+@inline
+pub fn distance_scaled(lat1: i32, lon1: i32, lat2: i32, lon2: i32, scale: f64) -> f64 {
+    std.f64.sqrt(distance_sq_scaled(lat1, lon1, lat2, lon2, scale))
+}
+
+@inline
+pub fn distance(lat1: i32, lon1: i32, lat2: i32, lon2: i32) -> f64 {
+    distance_scaled(lat1, lon1, lat2, lon2, lon_scale(lat1))
 }
 
 /// Distance from a point to a line given as latitude, longitude pairs.

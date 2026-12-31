@@ -7,6 +7,7 @@ pub const MOST: u64 = 100
 /// Enough for so many of the longest.
 pub const LONGEST: u64 = 262_144
 
+@derive(Copy)
 pub enum BadBatch { Json, TooMany, Item { number: u64 } }
 
 /// `[ "Main Street 1, Springfield", {"street": "Main Street", "housenumber": 1, "city": "Springfield"} ]`. `options`: the query string that holds for all.
@@ -64,14 +65,9 @@ priv fn read(mut pull: std.json.Pull, options: [u8], mut out: Vec<std.bytes.Byte
 
 /// Writes a text as part of a query string.
 priv fn encode(text: [u8], mut out: std.bytes.Bytes) {
-    let digits = b"0123456789ABCDEF"
-    for b in text {
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { out.push_byte(b) } else {
-            out.push_byte('%')
-            out.push_byte(digits[(b >> 4).to_u64()])
-            out.push_byte(digits[(b & 15).to_u64()])
-        }
-    }
+    let s = ""
+    std.enc.push_percent_bytes(mut s, text, std.enc.PercentSet.Component)
+    out.push_str(s)
 }
 
 test "a batch becomes one request per address" {

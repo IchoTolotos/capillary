@@ -15,7 +15,7 @@ priv fn ask_in(dump: str, query: str, options: str) -> str needs { capillary.pag
 }
 
 /// Asks the index that the test has built.
-priv fn ask_index(query: str, options: str) -> str needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+priv fn ask_index(query: str, options: str) -> str needs { capillary.paging.Ahead, std.sys.Fs }
     fails { std.sys.IoError, capillary.index.BadIndex, capillary.params.BadRequest }
 {
     let d = std.sys.Fs.read("test.geo")?
@@ -28,7 +28,7 @@ priv fn ask_index(query: str, options: str) -> str needs { capillary.paging.Ahea
         let doc = db.doc(s.hits[i].doc)
         if i > 0 { out.push_str(" / ") }
         let house = s.hits[i].house
-        out.push_bytes(if house == NONE { capillary.reply.display_name(db, doc.names, p.request.lang) }
+        out.push_bytes(if house == NONE { capillary.index.display_name(db, doc.names, p.request.lang) }
             else { capillary.reply.street_name(db, doc.names, p.request.lang, house) })
         if house != NONE {
             out.push_byte(' ')
@@ -120,10 +120,10 @@ test "filters" {
 }
 
 test "edits count swaps once" {
-    assert edits(b"hambrug", b"hamburg", 2) == 1
-    assert edits(b"hamburg", b"hamburg", 2) == 0
-    assert edits(b"berlin", b"hamburg", 2) == 3
-    assert edits(b"", b"ab", 2) == 2
+    assert capillary.text.edits(b"hambrug", b"hamburg", 2) == 1
+    assert capillary.text.edits(b"hamburg", b"hamburg", 2) == 0
+    assert capillary.text.edits(b"berlin", b"hamburg", 2) == 3
+    assert capillary.text.edits(b"", b"ab", 2) == 2
 }
 
 test "a missing letter or a range still leads to the house that exists" {
@@ -254,11 +254,12 @@ test "a point far north finds what is a kilometre to the east" {
         let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
         let hits: Vec<Hit> = []
         let fetcher = capillary.paging.Fetcher.new()
-        capillary.reverse.nearest(db, Point { lat: 696_000_000, lon: 190_000_000 }, 5, 0, mut fetcher, mut hits)
+        let rev = capillary.reverse.Scratch.new()
+        capillary.reverse.nearest_with(db, Point { lat: 696_000_000, lon: 190_000_000 }, Request { limit: 5 }, mut rev, mut fetcher, mut hits)
         assert hits.len() == 2
-        assert std.bytes.eq(capillary.reply.display_name(db, db.doc(hits[0].doc).names, 0), b"East")
+        assert std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"East")
         // At the pole every column is near; it must still answer.
-        capillary.reverse.nearest(db, Point { lat: 900_000_000, lon: 1_800_000_000 }, 5, 0, mut fetcher, mut hits)
+        capillary.reverse.nearest_with(db, Point { lat: 900_000_000, lon: 1_800_000_000 }, Request { limit: 5 }, mut rev, mut fetcher, mut hits)
         assert hits.is_empty()
     }
 }
@@ -276,6 +277,11 @@ test "a place is found by its own street alone" {
 }
 
 /// Two towns with the same streets, one of them with a town name full of connecting words.
+priv fn add_town_street(mut dump: str, id: u64, street: str, area: str, lon: str, lat: str, number: str) {
+    dump.push(capillary.fixture.place(id, "highway", "x", "street", "0.05", "\"name\":{\"name\":\"$street\"},${area.replace("\"street\":\"@\",", "")}", lon, lat))
+    dump.push(capillary.fixture.place(id + 1, "building", "yes", "house", "0.0", "\"housenumber\":\"$number\",${area.replace("@", street)}", lon, lat))
+}
+
 priv fn two_towns() -> str {
     let weiden = capillary.fixture.area("Weiden in der Oberpfalz", "", "", "92637")
     let berlin = capillary.fixture.area("Berlin", "", "", "10117")
@@ -283,16 +289,10 @@ priv fn two_towns() -> str {
     let dump = capillary.fixture.header()
     let id: u64 = 10
     for street in ["Friedrichstraße", "Berliner Straße"] {
-        for k in 0..3 {
-            let area = if k == 0 { weiden.clone() } else if k == 1 { berlin.clone() } else { other.clone() }
-            let lon = if k == 0 { "12.16" } else if k == 1 { "13.38" } else { "13.39" }
-            let lat = if k == 0 { "49.67" } else if k == 1 { "52.52" } else { "52.50" }
-            dump.push(capillary.fixture.place(id, "highway", "x", "street", "0.05", "\"name\":{\"name\":\"$street\"},${area.replace("\"street\":\"@\",", "")}", lon, lat))
-            // In Berlin only the part with 10117 has number 100.
-            let number = if k == 2 { "3" } else { "100" }
-            dump.push(capillary.fixture.place(id + 1, "building", "yes", "house", "0.0", "\"housenumber\":\"$number\",${area.replace("@", street)}", lon, lat))
-            id += 2
-        }
+        add_town_street(mut dump, id, street, weiden, "12.16", "49.67", "100")
+        add_town_street(mut dump, id + 2, street, berlin, "13.38", "52.52", "100")
+        add_town_street(mut dump, id + 4, street, other, "13.39", "52.50", "3")
+        id += 6
     }
     dump
 }
@@ -458,8 +458,8 @@ test "a street is found under the name its houses give it" {
 }
 
 test "typos are counted in letters, in every script" {
-    assert edits(std.bytes.of_str("бузллуджа"), std.bytes.of_str("бузлуджа"), 2) == 1
-    assert edits(std.bytes.of_str("средц"), std.bytes.of_str("средец"), 2) == 1
+    assert capillary.text.edits(std.bytes.of_str("бузллуджа"), std.bytes.of_str("бузлуджа"), 2) == 1
+    assert capillary.text.edits(std.bytes.of_str("средц"), std.bytes.of_str("средец"), 2) == 1
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
         let dump = capillary.fixture.dump()
         dump.push(capillary.fixture.place(80, "place", "town", "city", "0.4", "\"name\":{\"name\":\"Славяново\"},\"country_code\":\"bg\"", "24.8", "43.4"))
@@ -718,7 +718,8 @@ test "near a point every house number counts, but nothing twice" {
         let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
         let hits: Vec<Hit> = []
         let fetcher = capillary.paging.Fetcher.new()
-        capillary.reverse.nearest(db, Point { lat: 507_900_000, lon: 87_900_000 }, 5, 0, mut fetcher, mut hits)
+        let rev = capillary.reverse.Scratch.new()
+        capillary.reverse.nearest_with(db, Point { lat: 507_900_000, lon: 87_900_000 }, Request { limit: 5 }, mut rev, mut fetcher, mut hits)
         assert hits.len() == 4
         assert hits[0].house != NONE && hits[1].house != NONE && hits[2].house == NONE && hits[3].house == NONE
     }
@@ -1104,7 +1105,7 @@ test "a prefix may match an entry through its name, its street or its town" {
             s.tokens.clear()
             let text = std.bytes.of_str(query)
             capillary.text.tokenize(text, mut s.tokens)
-            read_words(db, text, true, mut s)
+            read_words(db, capillary.index.Blooms.empty(), text, true, mut s)
             mark_matches(db, Request {}, s.words[0], true, true, mut s)
             assert s.matches.has(cafe) == (query != "Hambur")
             mark_matches(db, Request {}, s.words[0], true, false, mut s)
@@ -1176,7 +1177,7 @@ test "long address, split postcode and unit prefix keep their distinct readings"
             s.tokens.clear()
             let text = std.bytes.of_str(query)
             capillary.text.tokenize(text, mut s.tokens)
-            read_words(db, text, true, mut s)
+            read_words(db, capillary.index.Blooms.empty(), text, true, mut s)
             assert (typed_codes(s).0 != 0) == (query == "HD8 8JG")
         }
         let from = BitSet.new()
@@ -1206,14 +1207,177 @@ test "compound CJK, Russian, slash-letter and 5-digit house numbers parse cleanl
             s.tokens.clear()
             let text = std.bytes.of_str(q)
             capillary.text.tokenize(text, mut s.tokens)
-            read_words(db, text, false, mut s)
+            read_words(db, capillary.index.Blooms.empty(), text, false, mut s)
             assert !s.numbers.is_empty()
         }
         // "East 14th Place 13675, Aurora" recognizes 13675 as a 5-digit house candidate.
         s.tokens.clear()
         let us = b"East 14th Place 13675, Aurora"
         capillary.text.tokenize(us, mut s.tokens)
-        read_words(db, us, false, mut s)
+        read_words(db, capillary.index.Blooms.empty(), us, false, mut s)
         assert has_five_digit(s)
+    }
+}
+@budget(max_heap_allocs: 0)
+priv fn run_search_zero_alloc(db: capillary.index.Db, query: [u8], request: Request, mut s: Searcher, mut out: std.bytes.Bytes) -> u64
+    needs { capillary.paging.Ahead }
+{
+    out.clear()
+    search(db, query, request, mut s)
+    capillary.reply.features(db, s.hits, request.lang, s.cut_short, false, mut s.fetcher, mut out)
+    s.tidy()
+    out.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_reverse_zero_alloc(db: capillary.index.Db, at: Point, request: Request, mut rev: capillary.reverse.Scratch, mut s: Searcher, mut out: std.bytes.Bytes) -> u64
+    needs { capillary.paging.Ahead }
+{
+    out.clear()
+    capillary.reverse.nearest_with(db, at, request, mut rev, mut s.fetcher, mut s.hits)
+    capillary.reply.features(db, s.hits, request.lang, false, false, mut s.fetcher, mut out)
+    out.len()
+}
+
+test "steady-state forward and reverse searches allocate nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let dump = capillary.fixture.dump()
+        let area = capillary.fixture.area("Wien", "", "", "1010").replace("\"street\":\"@\",", "")
+        dump.push(capillary.fixture.place(10, "highway", "residential", "street", "0.3", "\"name\":{\"name\":\"Stephansplatz\"},$area", "16.3738", "48.2082"))
+        dump.push(capillary.fixture.place(11, "building", "yes", "house", "0.1", "\"housenumber\":\"1\",\"street\":\"Stephansplatz\",$area", "16.3739", "48.2083"))
+        dump.push(capillary.fixture.place(12, "amenity", "cafe", "house", "0.2", "\"name\":{\"name\":\"Cafe Dom\"},\"housenumber\":\"2\",\"street\":\"Stephansplatz\",$area", "16.3740", "48.2081"))
+        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "budget.geo")?
+        let d = std.sys.Fs.read("budget.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        s.fetcher.disabled = true
+        let rev = capillary.reverse.Scratch.new()
+        let out = std.bytes.Bytes.with_capacity(4096)
+        let req = Request { limit: 5, near: .Some(Point { lat: 482_082_000, lon: 163_738_000 }) }
+        // Warmup once to populate reusable buffers and Bloom handles.
+        search(db, b"Stephansplatz 1 Wien", req, mut s)
+        s.tidy()
+        capillary.reverse.nearest_with(db, Point { lat: 482_082_000, lon: 163_738_000 }, req, mut rev, mut s.fetcher, mut s.hits)
+        assert run_search_zero_alloc(db, b"Stephansplatz 1 Wien", req, mut s, mut out) > 40
+        assert run_reverse_zero_alloc(db, Point { lat: 482_082_000, lon: 163_738_000 }, req, mut rev, mut s, mut out) > 40
+    }
+}
+
+test "verify BitSet agrees with bool reference across set, mark_range, copy, collect, and reset" {
+    verify.property(seed: 91, trials: 100) { mut t =>
+        let docs = 1 + t.pick(4096)
+        let fb = BitSet.new()
+        let src = BitSet.new()
+        for _round in 0..3 {
+            fb.reset(docs)
+            let model: Vec<bool> = Vec.filled(docs, false)
+            let ops = t.pick(24)
+            for _op in 0..ops {
+                match t.pick(3) {
+                    0 => {
+                        let id = t.pick(docs)
+                        fb.set(id)
+                        model[id] = true
+                    },
+                    1 => {
+                        let a = t.pick(docs)
+                        let b = a + t.pick(docs - a + 1)
+                        fb.mark_range(a.to_u32(), b.to_u32())
+                        for i in a..b { model[i] = true }
+                    },
+                    _ => {
+                        src.reset(docs)
+                        let s_model: Vec<bool> = Vec.filled(docs, false)
+                        for _k in 0..t.pick(8) {
+                            let id = t.pick(docs)
+                            src.set(id)
+                            s_model[id] = true
+                        }
+                        let a = t.pick(docs)
+                        let b = a + t.pick(docs - a + 1)
+                        copy_bit_ranges([Range { from: a.to_u32(), to: b.to_u32() }], src, mut fb)
+                        if a < b {
+                            let w_lo = a / 64
+                            let w_hi = (b - 1) / 64 + 1
+                            for w in w_lo..w_hi {
+                                for bit in 0..64 {
+                                    let idx = w * 64 + bit
+                                    if idx < docs && s_model[idx] { model[idx] = true }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+            for i in 0..docs {
+                if fb.has(i) != model[i] { return false }
+            }
+            let collected: Vec<u32> = []
+            if collect_bitset_docs(fb, BitSet.new(), false, [], false, docs + 1, mut collected) {
+                collected.sort_unstable()
+                let want: Vec<u32> = []
+                for i in 0..docs { if model[i] { want.push(i.to_u32()) } }
+                if collected != want { return false }
+            }
+        }
+        true
+    }
+}
+
+@derive(Show)
+priv struct FixtureDiffCase {
+    q: str,
+    limit: u64,
+    kinds: u32,
+    whole: bool,
+    houses: bool,
+}
+
+priv fn fixture_scores(db: capillary.index.Db, inp: FixtureDiffCase, full_scan: bool) -> Vec<i64> {
+    let s = Searcher.new()
+    s.fetcher.disabled = true
+    let req = Request { limit: inp.limit, kinds: inp.kinds, whole_name: inp.whole, houses: inp.houses, full_scan }
+    provide { capillary.paging.Ahead.Off } {
+        search(db, std.bytes.of_str(inp.q), req, mut s)
+    }
+    [h.score for h in s.hits]
+}
+
+test "verify EntryGroup, DetailsGroup, and search fast vs full_scan agree on fixture index" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let _ = capillary.build.build_from_text(std.bytes.of_str(capillary.fixture.dump()), "verify_fixture.geo")?
+        let d = std.sys.Fs.read("verify_fixture.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        // Cross-check EntryGroup and DetailsGroup against Db.entry / Db.entry_point / Db.details for every doc.
+        let eg = capillary.index.EntryGroup.none()
+        let dg = capillary.index.DetailsGroup.none()
+        for id in 0..db.l.docs {
+            let doc_id = id.to_u32()
+            if !db.has(doc_id) { continue }
+            let grp = id / capillary.index.BLOCK
+            let k = id % capillary.index.BLOCK
+            if eg.grp != grp { eg.open(db, grp) }
+            if dg.grp != grp { dg.open(db, grp) }
+            let e1 = db.entry(doc_id)
+            let e2 = eg.entry(db, doc_id, k)
+            assert e1 == e2
+            let (p1_lat, p1_lon) = db.entry_point(doc_id)
+            let (p2_lat, p2_lon) = eg.point(db.d, k)
+            assert p1_lat == e1.lat && p1_lon == e1.lon && p2_lat == e1.lat && p2_lon == e1.lon
+            let d1 = db.details(doc_id, e1.lat, e1.lon)
+            let d2 = dg.get(k, e1.lat, e1.lon)
+            assert d1.tag == d2.tag && d1.west == d2.west && d1.north == d2.north && d1.east == d2.east && d1.south == d2.south && dg.osm(db.d, k) == d1.osm
+        }
+        // Differential verify.compare: fast search vs full_scan on fixture queries & random filters.
+        let queries: [view str; 10] = [
+            "Hauptstraße 12", "Halle", "Halle Hauptstraße", "Berlin", "Bahnhof",
+            "Hauptstr 1", "Neustadt", "München", "Am Markt", "Halle (Saale)",
+        ]
+        verify.compare(
+            verify.TrialOptions { seed: 73, trials: 80, shrink_replays: 4, replay: "", regress: [], name: "fixture_fast_vs_full" },
+            { mut t => FixtureDiffCase { q: queries[t.pick(10)].to_owned(), limit: 1 + t.pick(8), kinds: if t.bool() { 0u32 } else { 1u32 << t.pick(9).to_u32() }, whole: t.bool(), houses: t.bool() } },
+            { inp => fixture_scores(db, inp, false) },
+            { inp => fixture_scores(db, inp, true) },
+        )
     }
 }

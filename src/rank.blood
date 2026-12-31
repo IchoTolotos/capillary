@@ -141,18 +141,32 @@ pub const NO_ANSWER: i64 = 450
 
 /// Points for a name of `total` letters of which `typed` were typed. `growing` letters are missing only because the
 /// last word is unfinished.
+@inline
+@overflow(wrap)
 pub fn name_points(typed: u64, growing: u64, total: u64) -> u64 {
     let all = std.num.max(total, 1)
+    let hit = std.num.min(typed + growing, all)
     // The most lies somewhere in between if few letters are missing, see `most_name_points`.
-    NAME_POINTS * std.num.min(typed + growing, all) / all - std.num.min(growing, MOST_MISSING_LETTERS) * MISSING_LETTER_PENALTY * std.num.min(typed + growing, all) / all
+    NAME_POINTS * hit / all - std.num.min(growing, MOST_MISSING_LETTERS) * MISSING_LETTER_PENALTY * hit / all
 }
 
 /// The most `name_points` can give when up to `missing` letters may belong to the unfinished word. Exact, because
 /// thousands of streets share a name: with one point too much, a search would have to look at all of them.
+@inline
+@overflow(wrap)
 pub fn most_name_points(typed: u64, missing: u64, total: u64) -> u64 {
-    // From ten missing letters on, every further one of them that belongs to the word gives more.
+    // f(g) = (600 - 20*g) * (typed + g) / total is concave on 0..=min(missing, 10) with peak near (30 - typed) / 2.
     let most = name_points(typed, missing, total)
-    for growing in 0..std.num.min(missing, MOST_MISSING_LETTERS + 1) { most = std.num.max(most, name_points(typed, growing, total)) }
+    let cap = std.num.min(missing, MOST_MISSING_LETTERS)
+    most = std.num.max(most, name_points(typed, 0, total))
+    if cap == 0 { return most }
+    most = std.num.max(most, name_points(typed, cap, total))
+    if typed < 30 {
+        let peak = std.num.min((30 - typed) / 2, cap)
+        most = std.num.max(most, name_points(typed, peak, total))
+        if peak > 0 { most = std.num.max(most, name_points(typed, peak - 1, total)) }
+        if peak < cap { most = std.num.max(most, name_points(typed, peak + 1, total)) }
+    }
     most
 }
 

@@ -1,14 +1,17 @@
 Package {
     name: "capillary"
     version: "0.14.0"
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
     ffi: Ffi { symbols: ["madvise"] }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "metrics", source: .Blood }
+        Dep { name: "sketch", source: .Blood }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

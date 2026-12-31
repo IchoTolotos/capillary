@@ -1,6 +1,7 @@
 /// Where a postcode is: the middle and the bounds of all that has it in its address.
 namespace capillary.postcode
 
+@derive(Copy)
 pub struct Area {
     pub lat: i32,
     pub lon: i32,
@@ -46,13 +47,7 @@ pub fn find(db: capillary.index.Db, code: [u8], country: u32, mut fetcher: capil
             if docs.len() < MOST_ENTRIES { docs.push(doc) }
         }
     }
-    let group = std.u64.MAX
-    for doc in docs {
-        if doc.to_u64() / capillary.index.BLOCK == group { continue }
-        group = doc.to_u64() / capillary.index.BLOCK
-        let (at, len) = db.group(doc)
-        fetcher.fetch(db.d, at, len)
-    }
+    prefetch_groups(db, docs, mut fetcher)
     let lats: Vec<i64> = []
     let lons: Vec<i64> = []
     let one: u32 = 0
@@ -73,13 +68,7 @@ pub fn find(db: capillary.index.Db, code: [u8], country: u32, mut fetcher: capil
     })
 }
 
-/// Entries further apart than this belong to different places of the same name.
-priv const ONE_PLACE_METRES: f64 = 60_000.0
-
-/// The places that some entries belong to, the one with the most of them first: "Springfield" is many towns, and "75015" is in Paris and in Bretten.
-/// At most `most`; what has more parts than that is one big place.
-pub fn places_of(db: capillary.index.Db, docs: Vec<u32>, most: u64, mut fetcher: capillary.paging.Fetcher) -> Vec<Middle> needs { capillary.paging.Ahead } {
-    let out: Vec<Middle> = []
+priv fn prefetch_groups(db: capillary.index.Db, docs: Vec<u32>, mut fetcher: capillary.paging.Fetcher) needs { capillary.paging.Ahead } {
     let group = std.u64.MAX
     for doc in docs {
         if doc.to_u64() / capillary.index.BLOCK == group { continue }
@@ -87,6 +76,16 @@ pub fn places_of(db: capillary.index.Db, docs: Vec<u32>, most: u64, mut fetcher:
         let (at, len) = db.group(doc)
         fetcher.fetch(db.d, at, len)
     }
+}
+
+/// Entries further apart than this belong to different places of the same name.
+priv const ONE_PLACE_METRES: f64 = 60_000.0
+
+/// The places that some entries belong to, the one with the most of them first: "Springfield" is many towns, and "75015" is in Paris and in Bretten.
+/// At most `most`; what has more parts than that is one big place.
+pub fn places_of(db: capillary.index.Db, docs: Vec<u32>, most: u64, mut fetcher: capillary.paging.Fetcher) -> Vec<Middle> needs { capillary.paging.Ahead } {
+    let out: Vec<Middle> = []
+    prefetch_groups(db, docs, mut fetcher)
     let points: Vec<(i32, i32, u32)> = []
     for doc in docs {
         let e = db.entry(doc)

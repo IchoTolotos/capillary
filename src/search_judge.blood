@@ -1,0 +1,1538 @@
+/// Candidate scoring, house-number resolution, and hit deduplication.
+namespace capillary.search
+
+/// A round of blocks reaches from the best one down by so many points, unless that would be too many blocks.
+priv const WIDEST: i64 = 160
+priv const MOST_PARTS: u64 = 128
+
+@overflow(wrap)
+priv fn round_top_and_floor(s: Searcher, next: u64) -> (i64, i64, u64) {
+    let top = if next < s.parts.len() { s.parts[next].most } else { std.i64.MIN }
+    for x in s.waiting { top = std.num.max(top, x.most + x.near) }
+    for x in s.rough { top = std.num.max(top, x.most + x.near) }
+    // In RAM (no disk seeks to amortize), start with 1-2 blocks so bar(s) rises immediately before unpacking dominated blocks.
+    let widest = if s.fetcher.disabled { if s.hits.len() < s.room { 16i64 } else { 32i64 } } else { WIDEST }
+    let most_parts = if s.fetcher.disabled { if s.hits.len() < s.room { 2u64 } else { 4u64 } } else { MOST_PARTS }
+    let floor = if top == std.i64.MAX { std.i64.MIN } else { top - widest }
+    while top != std.i64.MAX && top - floor > 8 && next + most_parts < s.parts.len() && s.parts[next + most_parts].most >= floor {
+        floor = top - (top - floor) / 2
+    }
+    (top, floor, most_parts)
+}
+
+priv fn prefetch_round_parts(db: capillary.index.Db, request: Request, floor: i64, cur_bar: i64, next: u64, most_parts: u64, mut s: Searcher) -> u64 needs { capillary.paging.Ahead } {
+    let end = next
+    let max_end = if request.full_scan { s.parts.len() } else { std.num.min(s.parts.len(), next + most_parts * 2) }
+    while end < max_end && s.parts[end].most >= floor && (s.parts[end].most > cur_bar || request.full_scan) {
+        if !s.fetcher.disabled {
+            s.fetcher.fetch(db.d, db.block_data(s.parts[end].at.to_u64() / capillary.index.BLOCK), capillary.index.MOST_BLOCK)
+        }
+        end += 1
+    }
+    end
+}
+
+@inline
+@overflow(wrap)
+priv fn filter_doc_loss(filter: Filter, num_absent: bool, primary_hit: bool, house_absent: bool, may_code: bool) -> i64 {
+    let extra = if house_absent {
+        if may_code { filter.code_loss } else { filter.miss_loss }
+    } else if num_absent {
+        if filter.split_houses && !primary_hit { filter.second_loss } else { filter.hit_loss }
+    } else {
+        0i64
+    }
+    filter.typo_loss + extra
+}
+
+@inline
+@overflow(wrap)
+priv fn scan_part_doc(
+    db: capillary.index.Db, request: Request, doc: u32, off: u64,
+    b: capillary.index.Block, hints: capillary.index.Hints, has_street: bool,
+    near: i64, cur_bar: i64, inside: bool, filter: Filter, lim_done: Limit, lim_num: Limit,
+    mut used: u64, mut s: Searcher,
+) {
+    let doc_u = doc.to_u64()
+    if filter.req_mask != 0 && !s.matches.has(doc_u) { return }
+    if inside && !in_ranges(s.ranges, doc) { return }
+    let num_absent = filter.num_mask != 0 && !s.addresses.has(doc_u)
+    let primary_hit = num_absent && filter.split_houses && s.primary.has(doc_u)
+    let second_hit = num_absent && filter.has_houses && s.second.has(doc_u)
+    let house_absent = num_absent && filter.has_houses && !primary_hit && !second_hit
+    let may_code = house_absent && filter.has_code && in_ranges(s.code_lands, doc)
+    if house_absent && !may_code {
+        if filter.all_five || !has_street { return }
+        if filter.req_when_no_house && !s.matches.has(doc_u) { return }
+    }
+    if !num_absent || primary_hit || (!filter.split_houses && second_hit) { used += 1 }
+    if request.full_scan {
+        s.rough.push(Waiting { id: doc, most: 0, near })
+        return
+    }
+    let (less, more) = hints.get(db.d, off)
+    let letters = std.num.min(b.letters.to_u64() + more, 63)
+    let loss = filter_doc_loss(filter, num_absent, primary_hit, house_absent, may_code)
+    let pts = if num_absent { lim_num.points[letters] } else { lim_done.points[letters] }
+    let most = b.standing.to_i64() - less + pts - loss
+    if most + near + MOST_PLACE_POINTS <= cur_bar { return }
+    most += place_points(s, doc, doc + 1)
+    if most + near > cur_bar {
+        s.rough.push(Waiting { id: doc, num_absent, only_street: house_absent && !may_code, loss: loss.to_i32(), most, near })
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn scan_part_block(
+    db: capillary.index.Db, request: Request, p: Part, cur_bar: i64,
+    inside: bool, filter: Filter, lim_done: Limit, lim_num: Limit, mut s: Searcher,
+) -> u64 {
+    let used: u64 = 0
+    let block = p.at.to_u64() / capillary.index.BLOCK
+    let b = db.block(block)
+    let hints = db.hints(block)
+    let has_street = b.kinds.to_u32() & (1u32 << capillary.dump.KIND_STREET.to_u32()) != 0
+    if s.block_at != block {
+        db.unpack(block, mut s.block)
+        s.block_at = block
+    }
+    let start_off = p.at.to_u64() % capillary.index.BLOCK
+    let end_off = start_off + (p.end - p.at).to_u64()
+    for off in start_off..end_off {
+        scan_part_doc(db, request, s.block[off], off, b, hints, has_street, p.near, cur_bar, inside, filter, lim_done, lim_num, mut used, mut s)
+    }
+    used
+}
+
+@overflow(wrap)
+priv fn round_threshold(floor: i64, filter: Filter, next: u64, s: Searcher) -> i64 {
+    if filter.num_mask == 0 || next >= s.parts.len() { return floor }
+    let step = if filter.split_houses { filter.second_loss } else { filter.hit_loss }
+    let threshold = floor - step
+    if s.rough.len() > MOST_PARTS * capillary.index.BLOCK {
+        threshold -= filter.miss_loss - step
+    }
+    threshold
+}
+
+/// Looks at the noted blocks and the entries that wait, the most promising first; `inside`: only at entries in `s.ranges`.
+@overflow(wrap)
+priv fn look_at_parts(db: capillary.index.Db, query: [u8], request: Request, done: u32, inside: bool, filter: Filter, mut s: Searcher) needs { capillary.paging.Ahead } {
+    let active = filter.req_mask != 0 || filter.num_mask != 0
+    best_parts_first(mut s)
+    let lim_done = limit_for(done, mut s)
+    let lim_num = if filter.num_mask != 0 { limit_for(done | filter.num_mask, mut s) } else { lim_done }
+    let next: u64 = 0
+    s.rough.clear()
+    while (next < s.parts.len() || !s.waiting.is_empty() || !s.rough.is_empty()) && !s.cut_short {
+        let cur_bar = bar(s)
+        let (top, floor, most_parts) = round_top_and_floor(s, next)
+        if !request.full_scan && top <= cur_bar { break }
+        let end = prefetch_round_parts(db, request, floor, cur_bar, next, most_parts, mut s)
+        let scanned: u64 = 0
+        while next < end {
+            let p = s.parts[next]
+            next += 1
+            if p.most <= cur_bar { continue }
+            let used = scan_part_block(db, request, p, cur_bar, inside, filter, lim_done, lim_num, mut s)
+            // Filtered blocks reject absent entries with a single bit test in RAM.
+            // Charge those together like mark_numbers, plus full weight for matching candidates.
+            if active { scanned += capillary.index.BLOCK + used * 12 }
+            else { s.work += 4 }
+        }
+        s.work += scanned / 256
+        // Score promising candidates early so `s.rough` never accumulates millions of entries
+        // behind a loose bound and `bar(s)` rises quickly to prune remaining blocks.
+        let threshold = round_threshold(floor, filter, next, s)
+        look_at_rough(db, request, threshold, s.numbers.is_empty(), done, filter.num_mask, mut s)
+        // No block that follows can be good enough any more.
+        if next < s.parts.len() && s.parts[next].most <= bar(s) { next = s.parts.len() }
+        judge_waiting(db, query, request, threshold, mut s)
+    }
+    s.waiting.clear()
+    s.rough.clear()
+}
+
+/// Sorts the noted blocks by the most they can hold (highest first, stable on ties).
+@overflow(wrap)
+priv fn best_parts_first(mut s: Searcher) {
+    let n = s.parts.len()
+    if n < 2 { return }
+    s.work += n / 16
+    if n <= 32 {
+        for i in 1..n {
+            let p = s.parts[i]
+            let j = i
+            while j > 0 && s.parts[j - 1].most < p.most {
+                s.parts[j] = s.parts[j - 1]
+                j -= 1
+            }
+            s.parts[j] = p
+        }
+        return
+    }
+    let min_r = std.u64.MAX
+    let max_r: u64 = 0
+    s.noted.clear()
+    s.sorting.clear()
+    for i in 0..n {
+        let p = s.parts[i]
+        s.noted.push(p)
+        let rank = if p.most == std.i64.MAX { 0u64 } else { std.num.clamp(1_000_000 - p.most, 1, 2_000_000).to_u64() }
+        if rank < min_r { min_r = rank }
+        if rank > max_r { max_r = rank }
+        s.sorting.push((rank << 32) | i)
+    }
+    let span = max_r - min_r + 1
+    if span <= 512 {
+        let counts: [u32; 512] = [0u32; 512]
+        for x in s.sorting { counts[(x >> 32) - min_r] += 1 }
+        let acc: u32 = 0
+        for b in 0..span {
+            let c = counts[b]
+            counts[b] = acc
+            acc += c
+        }
+        for i in 0..n {
+            let b = (s.sorting[i] >> 32) - min_r
+            let dst = counts[b].to_u64()
+            counts[b] = (dst + 1).to_u32()
+            s.parts[dst] = s.noted[i]
+        }
+        return
+    }
+    sort_u64_fast(mut s.sorting)
+    for i in 0..n { s.parts[i] = s.noted[s.sorting[i] & 0xffff_ffff] }
+}
+
+/// Entry ranges of all areas that hold the word, in order, without overlap, in the wanted countries.
+priv fn fill_ranges(db: capillary.index.Db, w: Word, mut s: Searcher) needs { capillary.paging.Ahead } {
+    s.sorting.clear()
+    load_ranges(db, w, mut s)
+    add_ranges_span(db, w.spans.r_lo.to_u64(), w.spans.r_hi.to_u64(), mut s.sorting)
+    for k in 0..w.also.to_u64() {
+        let sp = s.also[w.also_at.to_u64() + k].spans
+        add_ranges_span(db, sp.r_lo.to_u64(), sp.r_hi.to_u64(), mut s.sorting)
+    }
+    s.work += s.sorting.len() / 8
+    if w.also != 0 || (w.to > w.from + 1) { sort_u64_fast(mut s.sorting) }
+    s.ranges.clear()
+    for pair in s.sorting {
+        let from = (pair >> 32).to_u32()
+        let to = (pair & 0xffff_ffff).to_u32()
+        let n = s.ranges.len()
+        if n > 0 && from <= s.ranges[n - 1].to {
+            s.ranges[n - 1].to = std.num.max(s.ranges[n - 1].to, to)
+        } else {
+            s.ranges.push(Range { from, to })
+        }
+    }
+    if s.lands.is_empty() { return }
+    s.sorting.clear()
+    for r in s.ranges {
+        for l in s.lands {
+            let from = std.num.max(r.from, l.from)
+            let to = std.num.min(r.to, l.to)
+            if from < to { s.sorting.push((from.to_u64() << 32) | to.to_u64()) }
+        }
+    }
+    sort_u64_fast(mut s.sorting)
+    s.ranges.clear()
+    for pair in s.sorting { s.ranges.push(Range { from: (pair >> 32).to_u32(), to: (pair & 0xffff_ffff).to_u32() }) }
+}
+
+/// Loads the ranges of the areas that hold the word.
+priv fn load_ranges(db: capillary.index.Db, w: Word, mut s: Searcher) needs { capillary.paging.Ahead } {
+    if s.fetcher.disabled { return }
+    for k in 0..w.also.to_u64() + 1 {
+        let sp = spans_of(s, w, k)
+        let (lo, hi) = (sp.r_lo.to_u64(), sp.r_hi.to_u64())
+        if hi > lo { load(db, capillary.index.AREA_RANGES, 8, lo, hi - lo, mut s) }
+    }
+}
+
+priv fn add_ranges_span(db: capillary.index.Db, from: u64, to: u64, mut out: Vec<u64>) {
+    for i in from..to {
+        out.push((db.u32_at(capillary.index.AREA_RANGES, i * 2).to_u64() << 32) | db.u32_at(capillary.index.AREA_RANGES, i * 2 + 1).to_u64())
+    }
+}
+
+/// 0 does not fit, 1 is a typo, 2 begins with the word, 3 is the word.
+@inline
+priv fn fit(s: Searcher, w: Word, term: u32) -> u8 {
+    if term == w.exact { return 3 }
+    // "Str" is short for "Straße", which also begins with it.
+    if term >= w.from && term < w.to && w.also == 0 { return 2 }
+    for k in 0..w.also.to_u64() {
+        let a = s.also[w.also_at.to_u64() + k]
+        if a.term == term && !a.typo { return 3 }
+        if a.term == term && (term < w.from || term >= w.to) { return 1 }
+    }
+    if term >= w.from && term < w.to { 2 } else { 0 }
+}
+
+/// Notes in `s.sieve` which terms can fit at all.
+priv fn fill_sieve(mut s: Searcher) {
+    for idx in s.sieve_used { s.sieve[idx.to_u64()] = 0 }
+    s.sieve_used.clear()
+    s.open_ended = 0
+    for i in 0..s.words.len() {
+        let w = s.words[i]
+        let bit = 1u32 << i.to_u32()
+        if w.to > w.from { s.open_ended |= bit }
+        if w.exact != NONE {
+            let slot = w.exact.to_u64() & 1023
+            if s.sieve[slot] == 0 { s.sieve_used.push(slot.to_u16()) }
+            s.sieve[slot] |= bit
+        }
+        for k in 0..w.also.to_u64() {
+            let slot = s.also[w.also_at.to_u64() + k].term.to_u64() & 1023
+            if s.sieve[slot] == 0 { s.sieve_used.push(slot.to_u16()) }
+            s.sieve[slot] |= bit
+        }
+    }
+}
+
+/// The words that `term` may fit; the others it does not.
+@inline
+priv fn may_fit(s: Searcher, term: u32) -> u32 { s.sieve[term.to_u64() % 1024] | s.open_ended }
+
+/// Words that fit an area, as a bit set.
+@inline(never)
+priv fn area_fits(db: capillary.index.Db, area: u64, mut s: Searcher) -> u32 {
+    let id = area
+    if s.area == id { return s.area_fits }
+    let fits: u32 = 0
+    let near: u32 = 0
+    let spelled: u32 = 0
+    for k in 0..3 {
+        let list = db.area_terms(area, k)
+        for i in 1..db.word(list).to_u64() + 1 {
+            let word = db.word(list + i * 4)
+            let term = db.rank(word)
+            let left = may_fit(s, term)
+            while left != 0 {
+                let w = left.trailing_zeros().to_u64()
+                left &= left - 1
+                let quality = fit(s, s.words[w], term)
+                if quality == 0 { continue }
+                fits |= 1u32 << w.to_u32()
+                if quality != 1 { spelled |= 1u32 << w.to_u32() }
+                if quality == 3 && word & capillary.index.NEAR_TERM != 0 { near |= 1u32 << w.to_u32() }
+            }
+        }
+    }
+    // "Baden-Baden" is not Baden.
+    for w in 1..s.words.len() {
+        let pair = 3u32 << (w - 1).to_u32()
+        if s.words[w].exact == NONE || s.words[w].exact != s.words[w - 1].exact || near & pair != pair { continue }
+        if !town_says_twice(db, area, s.words[w].exact, mut s.tmp_tokens) { near &= ~(1u32 << w.to_u32()) }
+    }
+    s.area = id
+    s.area_fits = fits
+    s.area_near = near
+    s.area_typos = fits & ~spelled
+    s.area_part_mask = 0
+    fits
+}
+
+priv fn town_says_twice(db: capillary.index.Db, area: u64, term: u32, mut tokens: capillary.text.Tokens) -> bool {
+    for part in [capillary.dump.CITY, capillary.dump.DISTRICT] {
+        tokens.clear()
+        capillary.text.tokenize(db.text(db.area_part(area, part, capillary.dump.LOCAL)), mut tokens)
+        let n: u64 = 0
+        for i in 0..tokens.len() { if std.bytes.eq(tokens.token(i), db.term(term)) { n += 1 } }
+        if n > 1 { return true }
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+priv fn look_missing_words(db: capillary.index.Db, id: u32, word: u64, done: u32, s: Searcher) -> Option<u32> {
+    let missing = done
+    let some = false
+    let only_fillers = true
+    let wm = word >> capillary.index.OWN_BITS.to_u32()
+    for i in 0..s.words.len() {
+        let m1 = s.marks1[i]
+        let m2 = s.marks2[i]
+        let there = (m1 == 0 || (m1 & wm) != 0) && (m2 == 0 || (m2 & wm) != 0)
+        if !there { missing |= 1u32 << i.to_u32() }
+        if !s.words[i].filler {
+            only_fillers = false
+            if there { some = true }
+        }
+    }
+    if (!some && !only_fillers) || (s.last_in_name && missing & (1u32 << (s.words.len() - 1).to_u32()) != 0) { return .None }
+    // A word that is not in the name must be around, or for a named place in its street.
+    for i in 0..s.words.len() {
+        if missing >> i.to_u32() & 1 == 1 && must_fit(s, i) && (word & capillary.index.AT_STREET.to_u64() == 0 || beside_count(db, s, s.words[i]) == 0) && is_elsewhere(i, id, s) {
+            return .None
+        }
+    }
+    .Some(missing)
+}
+
+@inline
+@overflow(wrap)
+priv fn look_box_check(
+    db: capillary.index.Db, request: Request, id: u32, kind: u32,
+    refine_near: bool, points: i64, near: i64, cur_bar: i64, mut s: Searcher,
+) -> Option<(i64, bool)> {
+    let have_box = false
+    let ebox: [u16; 4] = [0u16; 4]
+    let final_near = near
+    let exact_box = s.numbers.is_empty() || kind != capillary.dump.KIND_STREET.to_u32()
+    if refine_near && exact_box && request.near is .Some(p) {
+        ebox = place_of(db, id, mut s)
+        have_box = true
+        final_near = near_box(s.near_curve, p, s.near_scale, ebox)
+        if points + final_near <= cur_bar { return .None }
+    }
+    // Keep the candidate in the same position for tie-breaking and the work limit,
+    // but avoid fetching its details if the compact standings rule it out.
+    let skip = block_kinds(request, s) & (1u32 << kind) == 0
+    // The box in the standings covers the entry itself. A numbered house can lie
+    // outside its street's box, so in that case wait for the exact coordinates.
+    if exact_box && request.box is .Some(want) {
+        let b = if have_box { ebox } else { place_of(db, id, mut s) }
+        if b[2] < capillary.index.box_x(want.west) || b[0] > capillary.index.box_x(want.east)
+            || b[3] < capillary.index.box_y(want.south) || b[1] > capillary.index.box_y(want.north) { skip = true }
+    }
+    .Some((final_near, skip))
+}
+
+/// Judges an entry unless its importance, kind and shortest name already rule it out. An equal score is
+/// no gain: that keeps "Hauptstraße" (over 100,000 entries) fast.
+@inline
+@overflow(wrap)
+priv fn look(db: capillary.index.Db, request: Request, id: u32, word: u64, done: u32, near: i64, loss: i64, only_street: bool, refine_near: bool, mut s: Searcher) {
+    if !request.full_scan && (word & 0x7ff) < s.min_standing.to_u64() { return }
+    let kind = ((word >> 11) & 15).to_u32()
+    // A neighbouring piece can only help if it has the missing house, and a non-street cannot match a missing house.
+    if !request.full_scan && (s.close_to is .Some(_) || only_street) && kind != capillary.dump.KIND_STREET.to_u32() { return }
+    let points = (word & 0x7ff).to_i64() - loss + place_points(s, id, id + 1)
+    let letters = (word >> 15) & 63
+    let cur_bar = bar(s)
+    if !request.full_scan && points + most_without(done, letters, mut s) + near <= cur_bar { return }
+    if kind != capillary.dump.KIND_STREET.to_u32() && request.kinds != 0 && request.kinds & (1u32 << kind) == 0 { return }
+    if request.full_scan {
+        s.waiting.push(Waiting { id, most: 0, near })
+        return
+    }
+    let .Some(missing) = look_missing_words(db, id, word, done, s) else { return }
+    points += most_without(missing, letters, mut s)
+    if points + near <= cur_bar { return }
+    let .Some((final_near, skip)) = look_box_check(db, request, id, kind, refine_near, points, near, cur_bar, mut s) else { return }
+    s.waiting.push(Waiting { id, skip, most: points, near: final_near })
+}
+
+/// Works out where the entries are whose areas have each word, if that is worth it.
+priv fn learn_around(db: capillary.index.Db, mut s: Searcher) needs { capillary.paging.Ahead } {
+    let most = if s.looked_at > MANY_LOOKED_AT { LONG_LIST } else { SHORT_LIST }
+    for i in 0..s.words.len() {
+        if s.around[i].asked >= most || !must_fit(s, i) { continue }
+        s.around[i].asked = most
+        let w = s.words[i]
+        let n = area_count(db, s, w)
+        if s.around[i].known || n > most { continue }
+        load_ranges(db, w, mut s)
+        s.sorting.clear()
+        for k in 0..w.also.to_u64() + 1 {
+            let sp = spans_of(s, w, k)
+            add_ranges_span(db, sp.r_lo.to_u64(), sp.r_hi.to_u64(), mut s.sorting)
+        }
+        if w.also != 0 || (w.to > w.from + 1) { sort_u64_fast(mut s.sorting) }
+        s.around[i].known = true
+        s.around[i].ranges.clear()
+        for pair in s.sorting {
+            let (from, to) = ((pair >> 32).to_u32(), (pair & 0xffff_ffff).to_u32())
+            let last = s.around[i].ranges.len()
+            if last > 0 && from <= s.around[i].ranges[last - 1].to { s.around[i].ranges[last - 1].to = std.num.max(s.around[i].ranges[last - 1].to, to) }
+            else { s.around[i].ranges.push(Range { from, to }) }
+        }
+        s.work += n / 32
+    }
+}
+
+/// Whether an entry surely lies in no area that has word `i`.
+@inline
+priv fn is_elsewhere(i: u64, id: u32, s: Searcher) -> bool { s.around[i].known && !in_ranges(s.around[i].ranges, id) }
+
+/// Cached `Limit` table for a set of already-matched words.
+@inline
+priv fn limit_for(done: u32, mut s: Searcher) -> Limit {
+    for i in 0..s.limits.len() { if s.limits[i].0 == done { return s.limits[i].1 } }
+    let l = limit(s, done)
+    s.limits.push((done, l))
+    l
+}
+
+/// `limit` for a name of so many letters, worked out only once for every set of words.
+@inline
+priv fn most_without(done: u32, letters: u64, mut s: Searcher) -> i64 {
+    limit_for(done, mut s).points[letters]
+}
+
+priv fn partition_waiting(request: Request, floor: i64, sort_min: u64, mut s: Searcher) {
+    s.ready.clear()
+    let kept: u64 = 0
+    let enough = if request.full_scan { std.i64.MIN } else { bar(s) }
+    s.work += s.waiting.len() / 64
+    for i in 0..s.waiting.len() {
+        let x = s.waiting[i]
+        if x.most + x.near <= enough && !request.full_scan { continue }
+        if x.most + x.near >= floor {
+            s.ready.push(x)
+        } else {
+            s.waiting[kept] = x
+            kept += 1
+        }
+    }
+    s.waiting.truncate(kept)
+    if s.ready.len() <= sort_min { return }
+    s.sorting.clear()
+    for i in 0..s.ready.len() {
+        let x = s.ready[i]
+        let rank = std.num.clamp(1_000_000 - (x.most + x.near), 0, 2_000_000).to_u64()
+        s.sorting.push((rank << 32) | i)
+    }
+    sort_u64_fast(mut s.sorting)
+    s.turned.clear()
+    for k in 0..s.sorting.len() { s.turned.push(s.ready[s.sorting[k] & 0xffff_ffff]) }
+    std.mem.swap(mut s.ready, mut s.turned)
+}
+
+priv fn prefetch_ready_houses(db: capillary.index.Db, request: Request, from: u64, to: u64, mut s: Searcher) needs { capillary.paging.Ahead } {
+    if s.fetcher.disabled || s.numbers.is_empty() { return }
+    for i in from..to {
+        let x = s.ready[i]
+        if x.skip || (!request.full_scan && x.most + x.near <= bar(s)) { continue }
+        let doc = db.entry(x.id)
+        if doc.kind == capillary.dump.KIND_STREET && doc.houses > 0 && doc.houses < 4000 { load_houses(db, doc, mut s) }
+    }
+}
+
+/// Judges the entries that wait and may reach `floor`, the most promising first, until no other can be good enough.
+priv fn judge_waiting(db: capillary.index.Db, query: [u8], request: Request, floor: i64, mut s: Searcher) needs { capillary.paging.Ahead } {
+    let sort_min = if s.fetcher.disabled { 8u64 } else { TOGETHER }
+    partition_waiting(request, floor, sort_min, mut s)
+    let from: u64 = 0
+    let many = sort_min
+    while from < s.ready.len() && !s.cut_short {
+        if !request.full_scan && s.ready[from].most + s.ready[from].near <= bar(s) && s.ready.len() > sort_min { break }
+        let to = std.num.min(from + many, s.ready.len())
+        many = std.num.min(many * 2, MOST_TOGETHER)
+        load_entries(db, from, to, mut s)
+        prefetch_ready_houses(db, request, from, to, mut s)
+        for i in from..to {
+            if s.cut_short { break }
+            let x = s.ready[i]
+            // A better answer may have come since.
+            if !request.full_scan && x.most + x.near <= bar(s) { continue }
+            judge(db, query, request, x, mut s)
+        }
+        from = to
+    }
+    s.ready.clear()
+}
+
+/// Loads the groups of the entries `from..to` that are ready. Neighbouring groups are one read.
+priv fn load_entries(db: capillary.index.Db, from: u64, to: u64, mut s: Searcher) needs { capillary.paging.Ahead } {
+    if s.fetcher.disabled || to <= from { return }
+    if to - from == 1 {
+        if !s.ready[from].skip {
+            let (at, len) = db.group(s.ready[from].id)
+            s.fetcher.fetch(db.d, at, len)
+        }
+        return
+    }
+    s.sorting.clear()
+    for i in from..to {
+        if !s.ready[i].skip { s.sorting.push((s.ready[i].id.to_u64() / capillary.index.BLOCK) * capillary.index.BLOCK) }
+    }
+    sort_u64_fast(mut s.sorting)
+    let start: u64 = 0
+    let end: u64 = 0
+    for i in 0..s.sorting.len() {
+        let (at, len) = db.group(s.sorting[i].to_u32())
+        if at + len <= end { continue }
+        if at > end {
+            s.fetcher.fetch(db.d, start, end - start)
+            start = at
+        }
+        end = at + len
+    }
+    s.fetcher.fetch(db.d, start, end - start)
+}
+
+priv struct NameMatch {
+    hit: u32 = 0
+    taken: u32 = 0
+    wanted: u64 = 0
+    typed: u64 = 0
+    growing: u64 = 0
+    total: u64 = 0
+    typos: u64 = 0
+    known_typos: u64 = 0
+    exact: u64 = 0
+    shortened: bool = false
+    begun: bool = false
+    torn: bool = false
+    starts: bool = false
+    apart: bool = false
+    furthest: u64 = 0
+    previous: u64 = 0xffff_ffff
+}
+
+@derive(Copy)
+priv struct BestName {
+    score: i64 = -1
+    found: bool = false
+    is_cat: bool = false
+    name_at: u64 = 0
+    house: u32 = NONE
+    begun: bool = false
+    missed: bool = false
+    loose: bool = false
+    lost: i64 = 0
+    whole: bool = false
+    hit: u32 = 0
+}
+
+@inline
+@overflow(wrap)
+priv fn record_term_fit(s: Searcher, term: u32, len: u64, t: u64, is_cat: bool, w: u64, quality: u8, mut m: NameMatch) {
+    let bit = 1u32 << w.to_u32()
+    m.taken |= bit
+    m.hit |= bit
+    if term == s.words[w].with_next && w + 1 < s.words.len() && s.words[w + 1].joined {
+        m.taken |= 2u32 << w.to_u32()
+        m.hit |= 2u32 << w.to_u32()
+    }
+    m.typed += if quality == 2 { std.num.min(s.words[w].len.to_u64(), len) } else { len }
+    if quality == 2 { m.growing += len.saturating_sub(s.words[w].len.to_u64()) }
+    if quality == 1 {
+        m.typos += 1
+        if s.words[w].exact != NONE { m.known_typos += 1 }
+    }
+    if quality == 3 { m.exact += 1 }
+    if quality == 2 && bit == s.w_last { m.begun = true }
+    if is_cat {
+        if w == 0 { m.starts = true }
+        return
+    }
+    if s.w_fillers & bit == 0 {
+        if w < m.furthest { m.apart = true }
+        m.furthest = w
+    }
+    if t == 0 && (w == 0 || (w == 1 && s.words[0].numeric)) { m.starts = true }
+    // "Weststraße" is not the "straße" of Berlinstraße.
+    if s.words[w].joined && m.previous + 1 != w { m.torn = true }
+}
+
+@inline
+@overflow(wrap)
+priv fn match_name_terms(db: capillary.index.Db, one: capillary.index.Name, is_cat: bool, s: Searcher) -> NameMatch {
+    let m = NameMatch {}
+    for t in 0..one.count {
+        let (word_id, minor) = db.name_term(one, t)
+        let (term, len) = db.rank_and_len(word_id)
+        let quality: u8 = 0
+        let fitting = NONE.to_u64()
+        let left = may_fit(s, term) & ~m.taken
+        while left != 0 {
+            let w = left.trailing_zeros().to_u64()
+            left &= left - 1
+            quality = fit(s, s.words[w], term)
+            if quality == 0 { continue }
+            record_term_fit(s, term, len, t, is_cat, w, quality, mut m)
+            fitting = w
+            break
+        }
+        if is_cat {
+            if quality != 0 {
+                m.total += len
+                m.wanted += 1
+            }
+        } else if !minor || quality != 0 {
+            m.total += len
+            m.wanted += 1
+        } else {
+            m.shortened = true
+        }
+        m.previous = fitting
+    }
+    m
+}
+
+@inline
+@overflow(wrap)
+priv fn check_gap_and_comma(is_street: bool, kind: u8, s: Searcher, hit: u32, around: u32, apart: bool) -> (bool, bool) {
+    let gap = false
+    let real_hit = hit & ~s.w_fillers
+    if around & ~real_hit != 0 && real_hit & (real_hit - 1) != 0 {
+        for w in 1..s.words.len() {
+            let bit = 1u32 << w.to_u32()
+            if (around & ~(hit | s.w_fillers)) & bit != 0 && !s.words[w].numeric && real_hit & (bit - 1) != 0 && real_hit & ~(bit - 1) != 0 { gap = true }
+        }
+    }
+    // "High Street, Oxford" is not the High Oxford Street of another town.
+    // "Akkerstraat, Genk" is not the bus stop Genk Akkerstraat, but "Hotel Adlon, Berlin" may be the Hotel Adlon Berlin.
+    let comma = false
+    if is_street || (apart && kind == capillary.dump.KIND_HOUSE) {
+        for w in 1..s.words.len() {
+            if s.words[w].after_comma && real_hit & ((1u32 << w.to_u32()) - 1) != 0 && real_hit >> w.to_u32() != 0 { comma = true }
+        }
+    }
+    (gap, if is_street { apart || comma } else { apart && comma })
+}
+
+@inline
+@overflow(wrap)
+priv fn find_twins_and_codes(s: Searcher, hit: u32, shape: u8, mut open: u32) -> (u32, u32) {
+    let twins: u32 = 0
+    if open != 0 {
+        for w in 0..s.words.len() {
+            let twin = s.words[w].twin
+            if twin != 0 && open & (1u32 << w.to_u32()) != 0 && open & (1u32 << (twin - 1)) == 0 { twins |= 1u32 << w.to_u32() }
+        }
+        open &= ~twins
+    }
+    let codes: u32 = 0
+    if s.numbers.len() > 0 && shape != 0 {
+        for w in 0..s.words.len() { if s.words[w].code & shape != 0 { codes |= 1u32 << w.to_u32() } }
+        codes &= ~hit
+    }
+    (twins, codes)
+}
+
+@inline
+@overflow(wrap)
+priv fn whole_name_bonus(query: [u8], doc_kind: u8, name: [u8], one_count: u64, is_cat: bool, m: NameMatch, share: u64, length: u64, apart: bool, s: Searcher) -> i64 {
+    // "Rüdesheim" is all of "Rüdesheim am Rhein" that anybody says.
+    let is_whole = if is_cat { m.exact == m.wanted && m.wanted > 0 } else { m.exact == one_count || (m.shortened && m.exact == m.wanted) }
+    if !is_whole { return 0 }
+    let bonus = (capillary.rank.WHOLE_POINTS * share / std.num.max(length, 1)).to_i64()
+    if !is_cat && (m.hit | s.w_fillers) == s.w_all && s.w_real > 1 && !apart {
+        bonus += (if doc_kind == capillary.dump.KIND_HOUSE { capillary.rank.EVERY_WORD_HOUSE_POINTS } else { capillary.rank.EVERY_WORD_POINTS }).to_i64()
+    }
+    // "Bürgstraße" before "Burgstraße" if the user typed the umlaut, and the other way round.
+    let spell = if is_cat { s.accents || (m.hit | s.w_fillers) == s.w_all }
+        else if name.len() == query.len() && same_number(name, query) { true }
+        else { s.accents && holds(query, name) }
+    if spell { bonus += s.spelling.to_i64() }
+    bonus
+}
+
+@inline
+@overflow(wrap)
+priv fn apply_name_tag_penalties(
+    request: Request, doc_importance: u16, name: [u8], one_count: u64, tag: u32,
+    is_cat: bool, translatable: bool, m: NameMatch, score: i64,
+) -> i64 {
+    let out = score
+    let is_foreign = tag == capillary.dump.FOREIGN || (tag == capillary.dump.IT && request.lang != capillary.dump.IT)
+    if tag == capillary.dump.OLD { out -= capillary.rank.OLD_NAME_PENALTY.to_i64() }
+    if (!is_cat && tag == capillary.dump.ALT) || (is_foreign && !translatable) { out -= capillary.rank.ALT_NAME_PENALTY.to_i64() }
+    if translatable && ((tag > 0 && tag.to_u64() <= capillary.dump.IT) || is_foreign) { out -= capillary.rank.translated_penalty(doc_importance).to_i64() }
+    // While somebody types "S", Germany is not meant, though it is Saksa in Finnish. Nor is Munich with "Monaco".
+    if is_foreign && !request.finished && !request.whole_name { out -= capillary.rank.foreign_typing_penalty(capillary.text.letters(name)).to_i64() }
+    if is_foreign && (m.begun || (translatable && m.exact < one_count)) && out > 0 { out = std.num.max(out - capillary.rank.FOREIGN_BEGUN_PENALTY.to_i64(), 0) }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn score_words_around(s: Searcher, hit: u32, around: u32, beside: u32, as_number: u32, twins: u32, code_price: i64) -> (u64, u64, i64, u64) {
+    let share: u64 = 0
+    let extra: i64 = -code_price
+    let besides: u64 = 0
+    let length: u64 = 0
+    for w in 0..s.words.len() {
+        let len = s.words[w].len.to_u64()
+        length += len
+        let bit = 1u32 << w.to_u32()
+        if hit & bit != 0 { share += len }
+        else if s.w_fillers & bit != 0 { extra -= s.words[w].price }
+        // A house number that is also a district ("1. Bezirk") counts once.
+        else if (as_number | twins) & bit != 0 { continue }
+        else if s.area_near & bit != 0 { extra += capillary.rank.TOWN_POINTS.to_i64() }
+        else if around & bit == 0 && beside & bit != 0 { besides += 1 }
+    }
+    extra -= (std.num.min(besides, capillary.rank.MOST_BESIDE) * capillary.rank.BESIDE_PENALTY).to_i64()
+    (share, length, extra, besides)
+}
+
+@inline
+@overflow(wrap)
+priv fn record_best_name(
+    request: Request, cur_k: u64, tag: u32, is_cat: bool, score: i64,
+    m: NameMatch, house: u32, house_points: i64, code_price: i64, besides: u64,
+    s: Searcher, mut best: BestName,
+) {
+    if score <= best.score { return }
+    // "Marienplatz 1, Hamburg" is hardly the one in Camburg.
+    let other_town = false
+    let no_town = s.area_near & ~m.hit == 0
+    for w in 0..s.words.len() {
+        if no_town && s.area_typos & ~m.hit & (1u32 << w.to_u32()) != 0 && s.words[w].exact != NONE { other_town = true }
+    }
+    best.score = score
+    best.found = true
+    best.is_cat = is_cat
+    best.name_at = cur_k
+    best.house = house
+    best.begun = m.begun
+    best.missed = house == NONE && house_points < 0
+    best.loose = house != NONE && house_points <= capillary.rank.HOUSE_CLOSE_POINTS.to_i64()
+    best.lost = code_price + (m.typos * capillary.rank.TYPO_PENALTY).to_i64()
+        + (std.num.min(besides, capillary.rank.MOST_BESIDE) * capillary.rank.BESIDE_PENALTY).to_i64()
+        + (if other_town { capillary.rank.OTHER_TOWN_LOSS } else { 0 })
+    best.whole = m.exact == m.wanted && m.hit == s.w_all && (tag != capillary.dump.FOREIGN || request.finished)
+    best.hit = m.hit
+}
+
+@inline
+@overflow(wrap)
+priv fn resolve_name_house(
+    db: capillary.index.Db, query: [u8], request: Request, doc: capillary.index.Entry,
+    is_street: bool, hit: u32, open: u32, codes: u32, s: Searcher,
+) -> Option<(u32, i64, u32, i64)> {
+    if open == 0 && !(is_street && s.numbers.len() > 0) { return .Some((NONE, 0, 0, 0)) }
+    let (found, points, explained) = find_house(db, query, request, doc, s, hit, open, codes)
+    let code_price: i64 = 0
+    // Another postcode than the one on the map.
+    if open & codes & ~explained != 0 && !s.sure_code {
+        explained |= open & codes
+        code_price = wrong_code_price(db, doc.area, s, codes)
+    }
+    if open & ~explained != 0 { return .None }
+    .Some((found, points, explained, code_price))
+}
+
+@inline
+@overflow(wrap)
+priv fn compute_name_score(
+    query: [u8], request: Request, doc: capillary.index.Entry, name: [u8], one: capillary.index.Name,
+    is_cat: bool, translatable: bool, m: NameMatch, around: u32, beside: u32,
+    as_number: u32, twins: u32, code_price: i64, house_points: i64, gap: bool, apart: bool, s: Searcher,
+) -> (i64, u64) {
+    let (share, length, extra, besides) = score_words_around(s, m.hit, around, beside, as_number, twins, code_price)
+    if m.starts { extra += capillary.rank.FIRST_POINTS.to_i64() }
+    extra += whole_name_bonus(query, doc.kind, name, one.count, is_cat, m, share, length, apart, s)
+    if m.shortened { extra -= capillary.rank.SHORTENED_PENALTY.to_i64() }
+    if gap { extra -= capillary.rank.GAP_PENALTY.to_i64() }
+    if apart { extra -= capillary.rank.APART_PENALTY.to_i64() }
+    if m.torn { extra -= capillary.rank.TORN_PENALTY.to_i64() }
+    let raw = capillary.rank.name_points(m.typed, m.growing, m.total).to_i64()
+        + (capillary.rank.SHARE_POINTS * share / std.num.max(length, 1)).to_i64()
+        - (m.typos * capillary.rank.TYPO_PENALTY + m.known_typos * capillary.rank.KNOWN_WORD_PENALTY).to_i64()
+        + house_points + extra
+    let score = apply_name_tag_penalties(request, doc.importance, name, one.count, one.tag, is_cat, translatable, m, raw)
+    (score, besides)
+}
+
+@inline
+@overflow(wrap)
+priv fn evaluate_name(
+    db: capillary.index.Db, query: [u8], request: Request, doc: capillary.index.Entry,
+    cur_k: u64, one: capillary.index.Name, is_street: bool, translatable: bool,
+    mut have_around: bool, mut around: u32, mut shape: u8, mut beside: u32,
+    mut best: BestName, mut s: Searcher,
+) {
+    if one.len == 0 && one.count == 0 { return }
+    let is_cat = one.len == 0
+    let name = db.letters(one)
+    let m = match_name_terms(db, one, is_cat, s)
+    if (m.hit & ~s.w_fillers == 0 && s.w_fillers != s.w_all) || (s.last_in_name && m.hit & s.w_last == 0) { return }
+    // "King Road" is not "Queen Road" just because both are roads.
+    if s.w_telling != 0 && m.hit & ~(s.w_fillers | s.w_ways) == 0 && (m.typed < m.total || s.left_out) { return }
+    if !have_around {
+        around = area_fits(db, doc.area, mut s)
+        if !s.numbers.is_empty() { shape = code_shape(db.area_country(doc.area)) }
+        if doc.beside != 0 { beside = street_fits(db, s, doc.beside) }
+        have_around = true
+    }
+    // With "King Road, Dallas" cut down to "Dallas", that is the town and not some Dallas Street in it.
+    if s.lost_street && (is_street || doc.kind == capillary.dump.KIND_HOUSE) && m.hit & ~(s.w_fillers | s.w_ways | around) == 0 && !named_as_street(s, m.hit) { return }
+    let open = s.w_all & ~(m.hit | around | beside | s.w_fillers)
+    let (gap, apart) = check_gap_and_comma(is_street, doc.kind, s, m.hit, around, m.apart)
+    let (twins, codes) = find_twins_and_codes(s, m.hit, shape, mut open)
+    if s.needs_town && !town_fits(s, m.hit) { return }
+    let .Some((house, house_points, as_number, code_price)) = resolve_name_house(db, query, request, doc, is_street, m.hit, open, codes, s) else { return }
+    if request.whole_name && m.typed < m.total { return }
+    let (score, besides) = compute_name_score(query, request, doc, name, one, is_cat, translatable, m, around, beside, as_number, twins, code_price, house_points, gap, apart, s)
+    record_best_name(request, cur_k, one.tag, is_cat, score, m, house, house_points, code_price, besides, s, mut best)
+}
+
+@inline
+@overflow(wrap)
+priv fn street_kind_ok(request: Request, doc_standing: u32, mut best_house: u32) -> bool {
+    // Without a number, the village itself is the answer.
+    if doc_standing & capillary.index.VILLAGE != 0 && (best_house == NONE || !kind_wanted(request, capillary.dump.KIND_HOUSE)) { return false }
+    let kind = if best_house == NONE { capillary.dump.KIND_STREET } else { capillary.dump.KIND_HOUSE }
+    if kind_wanted(request, kind) { return true }
+    // Only streets wanted: the number is ignored.
+    if best_house == NONE || !kind_wanted(request, capillary.dump.KIND_STREET) { return false }
+    best_house = NONE
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn hit_coords_and_tags_ok(
+    db: capillary.index.Db, request: Request, id: u32, doc: capillary.index.Entry,
+    best_house: u32, has_estimate: bool, s: Searcher,
+) -> Option<(u32, i32, i32)> {
+    let hit_number = doc.number
+    let (lat, lon) = if best_house == NONE { (doc.lat, doc.lon) } else {
+        let h = db.house_no_osm(best_house)
+        hit_number = h.number
+        (h.lat, h.lon)
+    }
+    if s.close_to is .Some(p) && (best_house == NONE || capillary.geo.distance(p.lat, p.lon, lat, lon) > NEXT_PIECE_METRES) { return .None }
+    if !in_box(request, lat, lon) { return .None }
+    if !request.osm_tags.is_empty() {
+        let ok = if best_house != NONE || has_estimate { tag_matches(b"", request.osm_tags) } else { tag_matches(db.string(db.doc(id).tag), request.osm_tags) }
+        if !ok { return .None }
+    }
+    .Some((hit_number, lat, lon))
+}
+
+@inline
+@overflow(wrap)
+priv fn build_hit_place(db: capillary.index.Db, request: Request, doc: capillary.index.Entry, hit_number: u32, lat: i32, lon: i32) -> Place {
+    let area_lang = if request.lang < capillary.dump.LANGS { request.lang } else { capillary.dump.LOCAL }
+    Place {
+        kind: doc.kind, country: db.area_country(doc.area),
+        town: capillary.index.text_key(db.text(db.area_part(doc.area, capillary.dump.CITY, area_lang))),
+        postcode: capillary.index.text_key(db.text(db.area_postcode(doc.area))), street: doc.street,
+        number: hit_number, lat, lon, long: doc.standing & capillary.index.LONG != 0,
+        municipality: doc.standing & capillary.index.MUNICIPALITY != 0,
+        county: capillary.index.text_key(db.text(db.area_part(doc.area, capillary.dump.COUNTY, area_lang))), importance: doc.importance,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn finish_judge(
+    db: capillary.index.Db, query: [u8], request: Request, id: u32,
+    doc: capillary.index.Entry, standing: i64, is_street: bool, mut best: BestName, mut s: Searcher,
+) {
+    if is_street && !street_kind_ok(request, doc.standing, mut best.house) { return }
+    // Most entries end here: only their importance and home are missing.
+    best.score += standing - s.penalty
+    if at_home(db, doc.area) { best.score += capillary.rank.HOME_POINTS.to_i64() }
+    if !request.full_scan && best.score + near_limit(request) <= bar(s) { return }
+    // Of the pieces of a street the one where the number would be.
+    let (closest, estimate): (u32, Option<Estimate>) = if best.missed && is_street { closest_house(db, query, doc, s, best.hit) } else { (NONE, Option.None) }
+    if best.missed && is_street && estimate is .None { best.score -= other_house_price(db, s, best.hit, closest) }
+    let .Some((hit_number, lat, lon)) = hit_coords_and_tags_ok(db, request, id, doc, best.house, estimate is .Some(_), s) else { return }
+    if request.near is .Some(p) { best.score += near_points_scaled(s.near_curve, p, s.near_scale, lat, lon) }
+    if !request.full_scan && best.score <= bar(s) { return }
+    if part_of_name(db, doc.area, s.area_near & ~best.hit, mut s) {
+        best.score -= capillary.rank.PART_PENALTY.to_i64()
+        if !request.full_scan && best.score <= bar(s) { return }
+    }
+    let place = build_hit_place(db, request, doc, hit_number, lat, lon)
+    if !kind_wanted(request, capillary.dump.KIND_HOUSE) { estimate = .None }
+    let shown = if best.is_cat { capillary.index.display_name(db, doc.names, request.lang) } else { db.letters(db.name(best.name_at)) }
+    let shown_key = capillary.index.text_key(shown)
+    let best_name = if shown_key != 0 { shown_key } else { 1 }
+    keep(mut s, Hit {
+        score: best.score, doc: id, house: best.house, name: best_name, begun: best.begun, missed: best.missed,
+        closest, estimate, loose: best.loose, lost: best.lost + s.penalty, whole: best.whole, place,
+    }, request.dedupe)
+}
+
+/// Decides whether an entry fits all words and how well.
+@overflow(wrap)
+priv fn judge(db: capillary.index.Db, query: [u8], request: Request, candidate: Waiting, mut s: Searcher) {
+    s.looked_at += 1
+    s.work += 1
+    if s.looked_at & 63 == 1 && std.perf.now_ns() - s.started > request.patience_ns { s.work += MOST_WORK }
+    if s.work > s.allowed && !request.full_scan {
+        s.cut_short = true
+        return
+    }
+    if candidate.skip { return }
+    let (id, most) = (candidate.id, candidate.most)
+    if !request.full_scan && s.numbers.is_empty() && request.near is .Some(p) {
+        let (elat, elon) = db.entry_point(id)
+        if most + near_points_scaled(s.near_curve, p, s.near_scale, elat, elon) <= bar(s) { return }
+    }
+    let doc = db.entry(id)
+    let standing = (doc.standing & 0x7ff).to_i64()
+    if !request.osm_tags.is_empty() && s.numbers.is_empty() && !tag_matches(db.string(db.doc(id).tag), request.osm_tags) { return }
+    let is_street = doc.kind == capillary.dump.KIND_STREET
+    let have_around = s.words.len() == 1
+    let around: u32 = 0
+    let shape: u8 = 0
+    let beside: u32 = 0
+    if have_around { s.area_near = 0 }
+    let best = BestName {}
+    // A village whose own name has Latin letters. The Latin name of a Bulgarian village is no translation.
+    let own_name = db.letters(db.name(doc.names))
+    let translatable = doc.kind >= capillary.dump.KIND_LOCALITY && doc.kind <= capillary.dump.KIND_CITY && own_name.len() > 0 && own_name[0] < 0xcd
+    let k = doc.names
+    while k != 0 {
+        let cur_k = k
+        let one = db.name(k)
+        k = one.next
+        evaluate_name(db, query, request, doc, cur_k, one, is_street, translatable, mut have_around, mut around, mut shape, mut beside, mut best, mut s)
+    }
+    if !best.found { return }
+    finish_judge(db, query, request, id, doc, standing, is_street, mut best, mut s)
+}
+
+/// What it costs that the postcode of an area is not the typed one, the words `codes`.
+@inline(never)
+priv fn wrong_code_price(db: capillary.index.Db, area: u64, s: Searcher, codes: u32) -> i64 {
+    let code = db.text(db.area_postcode(area))
+    if code.len() == 0 { return capillary.rank.WRONG_CODE_PENALTY.to_i64() }
+    let same: u64 = 0
+    let typed: u64 = 0
+    let at: u64 = 0
+    let differs = false
+    for w in 0..s.words.len() {
+        if codes >> w.to_u32() & 1 == 0 { continue }
+        for b in s.tokens.token(s.words[w].at.to_u64()) {
+            typed += 1
+            while at < code.len() && (code[at] == ' ' || code[at] == '-') { at += 1 }
+            if at >= code.len() || std.text.ascii_lower(code[at]) != b { differs = true }
+            at += 1
+            if !differs { same += 1 }
+        }
+    }
+    capillary.rank.code_penalty(same, typed).to_i64()
+}
+
+/// How far the next piece of a street may be, if the house has another postcode than the one typed.
+priv const NEXT_PIECE_METRES: f64 = 2_000.0
+
+/// A word that is not in the name is exactly the town or district.
+priv fn town_fits(s: Searcher, hit: u32) -> bool {
+    for w in 0..s.words.len() {
+        if !s.words[w].numeric && !s.words[w].filler && s.area_near & ~hit & (1u32 << w.to_u32()) != 0 { return true }
+    }
+    false
+}
+
+priv fn name_covers_near(db: capillary.index.Db, s: Searcher, near: u32) -> u32 {
+    let covers: u32 = 0
+    for t in 0..s.tmp_tokens.len() {
+        let tok = s.tmp_tokens.token(t)
+        if is_filler(tok, false) { continue }
+        let found = false
+        for w in 0..s.words.len() {
+            if near & (1u32 << w.to_u32()) == 0 || !is_word(db, s, s.words[w], tok) { continue }
+            covers |= 1u32 << w.to_u32()
+            found = true
+        }
+        if !found { return 0 }
+    }
+    covers
+}
+
+/// Whether one of the words `near` is only a part of the town's or district's name, like "Paris" of "Faubourg de Paris".
+@inline(never)
+priv fn part_of_name(db: capillary.index.Db, area: u64, near: u32, mut s: Searcher) -> bool {
+    let open: u32 = 0
+    for w in 0..s.words.len() { if !s.words[w].numeric && !s.words[w].filler { open |= near & (1u32 << w.to_u32()) } }
+    if open == 0 { return false }
+    if s.area == area && s.area_part_mask == open { return s.area_part_val }
+    let init_open = open
+    for part in [capillary.dump.CITY, capillary.dump.DISTRICT, capillary.dump.LOCALITY] {
+        for lang in 0..capillary.dump.LANGS {
+            let name = db.area_part(area, part, lang)
+            if lang > 0 && name == db.area_part(area, part, 0) { continue }
+            s.tmp_tokens.clear()
+            capillary.text.tokenize(db.text(name), mut s.tmp_tokens)
+            open &= ~name_covers_near(db, s, near)
+            if open == 0 {
+                if s.area == area {
+                    s.area_part_mask = init_open
+                    s.area_part_val = false
+                }
+                return false
+            }
+        }
+    }
+    if s.area == area {
+        s.area_part_mask = init_open
+        s.area_part_val = true
+    }
+    true
+}
+
+/// Whether a text is the word or a short form of it. The same as a quality of 3 in `fit`, without a look into the terms.
+priv fn is_word(db: capillary.index.Db, s: Searcher, w: Word, text: [u8]) -> bool {
+    if w.exact != NONE && std.bytes.eq(db.term(w.exact), text) { return true }
+    for k in 0..w.also.to_u64() {
+        let a = s.also[w.also_at.to_u64() + k]
+        if !a.typo && (a.term < w.from || a.term >= w.to) && std.bytes.eq(db.term(a.term), text) { return true }
+    }
+    false
+}
+
+@inline
+priv fn near_points_scaled(c: NearCurve, p: Point, scale: f64, lat: i32, lon: i32) -> i64 {
+    let metres = capillary.geo.distance_scaled(p.lat, p.lon, lat, lon, scale)
+    (c.far_pts / (1.0 + metres / c.far_half) + c.close_pts / (1.0 + metres / c.close_half)).to_i64()
+}
+
+
+priv fn before(a: Hit, b: Hit) -> bool {
+    if a.score != b.score { a.score > b.score } else if a.doc != b.doc { a.doc < b.doc } else { a.house < b.house }
+}
+
+priv fn find_insert_slot(mut s: Searcher, hit: Hit, dedupe: bool) -> Option<u64> {
+    for i in 0..s.hits.len() {
+        if before(hit, s.hits[i]) { return .Some(i) }
+        if s.hits[i].doc == hit.doc { return .None }
+        if dedupe && repeats(s.hits[i], hit) {
+            s.hidden.push((hit, s.hits[i].doc))
+            return .None
+        }
+    }
+    .Some(s.hits.len())
+}
+
+/// Keeps the best `room` hits in order. A hit is hidden if a better one that is shown would read the same.
+/// Hidden hits stay known: when their better hit is hidden itself, they may show again. That way the
+/// result does not depend on the order in which entries are looked at.
+@inline(never)
+priv fn keep(mut s: Searcher, first: Hit, dedupe: bool) {
+    s.moving.clear()
+    s.moving.push(first)
+    while !s.moving.is_empty() {
+        let hit = s.moving[s.moving.len() - 1]
+        s.moving.truncate(s.moving.len() - 1)
+        let .Some(at) = find_insert_slot(mut s, hit, dedupe) else { continue }
+        s.hits.push(hit)
+        let i = s.hits.len() - 1
+        while i > at {
+            s.hits.swap(i, i - 1)
+            i -= 1
+        }
+        let kept = at + 1
+        for k in at + 1..s.hits.len() {
+            let other = s.hits[k]
+            let same = other.doc == hit.doc
+            if !same && (!dedupe || !repeats(hit, other)) {
+                s.hits[kept] = other
+                kept += 1
+                continue
+            }
+            show_again(mut s, other.doc)
+            if !same { s.hidden.push((other, hit.doc)) }
+        }
+        s.hits.truncate(std.num.min(kept, s.room))
+    }
+}
+
+/// Everything that was hidden by `doc` gets another chance.
+priv fn show_again(mut s: Searcher, doc: u32) {
+    let kept: u64 = 0
+    for i in 0..s.hidden.len() {
+        let pair = s.hidden[i]
+        if pair.1 == doc {
+            s.moving.push(pair.0)
+        } else {
+            s.hidden[kept] = pair
+            kept += 1
+        }
+    }
+    s.hidden.truncate(kept)
+}
+
+/// Whether `b`, the lower hit, is the same place as `a`. A long street has one entry per district and
+/// postcode; the best one is enough.
+priv fn repeats(a: Hit, b: Hit) -> bool {
+    let x = a.place
+    let y = b.place
+    if x.kind != y.kind || x.country != y.country { return false }
+    let same_town = x.town == y.town && x.postcode == y.postcode
+    let metres = capillary.geo.distance(x.lat, x.lon, y.lat, y.lon)
+    if x.kind == capillary.dump.KIND_STREET {
+        // Many villages of one town have their own Dorfstraße.
+        if x.street != y.street && !(a.name == b.name && same_town && metres < 1000.0) { return false }
+        // The street itself repeats the house found in it.
+        if b.house == NONE { return true }
+        if a.house == NONE || x.number != y.number { return false }
+        // One road through two towns can have the same number in each.
+        return same_town || metres < 100.0
+    }
+    if a.name != b.name { return false }
+    // Bad Hersfeld is mapped as a municipality and as a town, with different centres.
+    if x.municipality != y.municipality && x.kind == capillary.dump.KIND_CITY && x.county == y.county && x.postcode == y.postcode
+        && x.importance == y.importance { return true }
+    // One of two entries for a station often has no house number.
+    let same_number = x.number == y.number || ((x.number == 0 || y.number == 0) && metres < 200.0)
+    same_number && same_town && metres < (if x.long { 2000.0 } else { 200.0 })
+}
+
+@inline
+priv fn in_box(request: Request, lat: i32, lon: i32) -> bool {
+    let .Some(b) = request.box else { return true }
+    lat >= b.south && lat <= b.north && lon >= b.west && lon <= b.east
+}
+
+/// Whether houses may stand in for a street typed without a number.
+@inline
+priv fn offers_houses(request: Request) -> bool { request.houses && kind_wanted(request, capillary.dump.KIND_HOUSE) }
+
+@inline
+@overflow(wrap)
+priv fn kind_wanted(request: Request, kind: u8) -> bool {
+    request.kinds == 0 || request.kinds & (1u32 << kind.to_u32()) != 0
+}
+
+priv const MOST_PLACE_POINTS: i64 = (capillary.rank.HOME_POINTS + capillary.rank.TOWN_POINTS).to_i64()
+
+/// The most any of the entries `from..to` can get for its country, and for a town or district that is exactly the unfinished word.
+@inline
+priv fn place_points(s: Searcher, from: u32, to: u32) -> i64 {
+    let points: i64 = 0
+    for r in s.home { if r.from < to && from < r.to { points = capillary.rank.HOME_POINTS.to_i64() } }
+    if s.unsure != 0 && touches(s.exactly, from, to) { points += capillary.rank.TOWN_POINTS.to_i64() }
+    points
+}
+
+priv fn at_home(db: capillary.index.Db, area: u64) -> bool {
+    let cc = db.area_country(area)
+    cc == 0x6465 || cc == 0x6174 || cc == 0x6368
+}
+
+/// Words that fit the street of a named place ("Café Kranz, Hauptstraße").
+priv fn street_fits(db: capillary.index.Db, s: Searcher, at: u64) -> u32 {
+    let name = db.name(at)
+    let fits: u32 = 0
+    for t in 0..name.count {
+        let term = db.rank(db.name_term(name, t).0)
+        let left = may_fit(s, term)
+        while left != 0 {
+            let w = left.trailing_zeros()
+            left &= left - 1
+            if fit(s, s.words[w.to_u64()], term) != 0 { fits |= 1u32 << w }
+        }
+    }
+    fits
+}
+
+/// Reads open words as a house number of this street. Returns the house, its points and the words
+/// it explains. A number the street does not have explains itself, at a price. Words in `codes` look like a postcode.
+@inline(never)
+priv fn find_house(
+    db: capillary.index.Db, query: [u8], request: Request, doc: capillary.index.Entry, s: Searcher, in_name: u32, open: u32, codes: u32,
+) -> (u32, i64, u32) {
+    let is_street = doc.kind == capillary.dump.KIND_STREET
+    let house = NONE
+    let land = db.area_country(doc.area)
+    let america = land == 0x7573 || land == 0x6361
+    // 1: the number without its letter or one end of a range, 3: the second number of "727/39", 4: the number, 6: a number of
+    // two words.
+    let best: u64 = 0
+    let first: u64 = 0
+    let explained: u32 = 0
+    for n in s.numbers {
+        if n.direction && america { continue }
+        let mask = number_words(n)
+        // "17" in "Straße des 17. Juni" is taken.
+        if in_name & mask != 0 { continue }
+        // The "8" of "HD8 8JG" is no house. "98-102" may be one, if the street has exactly that.
+        let as_code = codes & mask == mask
+        if as_code && ((n.first > 0 && codes & (1u32 << (n.first - 1).to_u32()) != 0) || codes & (1u32 << (n.first + n.words).to_u32()) != 0) { continue }
+        let text = query[n.from.to_u64()..n.to.to_u64()]
+        // "101 Reykjavík Laugavegur" begins with the postcode.
+        if n.first == 0 && mask & open == 0 && std.bytes.eq(db.text(db.area_postcode(doc.area)), text) { continue }
+        if !is_street {
+            // A named place with its own number.
+            if doc.number != 0 && same_number(db.string(doc.number), text) { return (NONE, capillary.rank.HOUSE_POINTS.to_i64(), mask) }
+            continue
+        }
+        let unit_first = land == 0x6175 || land == 0x6e7a || land == 0x6361
+        let second = if n.last == 0 { text } else { query[s.tokens.from_at(s.words[n.first + 1].at.to_u64())..n.to.to_u64()] }
+        for end in 0..2 {
+            let value = if end == 0 { n.value } else { n.last }
+            if end == 1 && value == 0 { break }
+            let end_of_two = end == 1
+            let end = doc.first_house + doc.houses
+            let at = first_house(db, doc.first_house, end, value)
+            while at < end.to_u64() && db.house_value(at.to_u32()) == value {
+                let number = db.string(db.house_no_osm(at.to_u32()).number)
+                if !in_box(request, db.house_no_osm(at.to_u32()).lat, db.house_no_osm(at.to_u32()).lon) {
+                    at += 1
+                    continue
+                }
+                let quality: u64 = if same_number(number, text) { n.words * 2 + 2 } else { 1 }
+                // "7/76 Pacific Drive" is flat 7 of number 76.
+                if quality == 1 && end_of_two && unit_first && same_number(number, second) { quality = 5 }
+                let words = mask
+                // "бл. 7" and "ev. 7" have a word in front that belongs to the number.
+                if quality == 1 && n.first > 0 && in_name & (1u32 << (n.first - 1).to_u32()) == 0 && names_house(s.tokens.token(s.words[n.first - 1].at.to_u64())) && (number[0] < '0' || number[0] > '9')
+                    && same_number(number, query[s.tokens.from_at(s.words[n.first - 1].at.to_u64())..n.to.to_u64()]) {
+                    quality = n.words * 2 + 4
+                    words |= 1u32 << (n.first - 1).to_u32()
+                }
+                // "39" is all people say of "727/39", see `street_number` in the builder.
+                let cut = number.find_byte(0, number.len(), '/')
+                if quality == 1 && cut < number.len() && value != first_number(number) && same_number(number[cut + 1..number.len()], text) { quality = n.words * 2 + 1 }
+                if quality == 1 && (n.exact || as_code) { quality = 0 }
+                // Of "7 a" and "7 b" for "7", the nearer one.
+                let nearer = false
+                if quality == best && best > 0 && n.first == first && request.near is .Some(p) {
+                    let (one, other) = (db.house_no_osm(house), db.house_no_osm(at.to_u32()))
+                    nearer = capillary.geo.distance_sq_scaled(p.lat, p.lon, other.lat, other.lon, s.near_scale) < capillary.geo.distance_sq_scaled(p.lat, p.lon, one.lat, one.lon, s.near_scale)
+                }
+                // In "101 Reykjavík Laugavegur 20" the area has the 101 already, so the house is 20.
+                let free = mask & open != 0
+                let held = best > 0 && explained & open != 0
+                if quality > 0 && (best == 0 || (free && !held) || (free == held && (quality > best || nearer))) {
+                    house = at.to_u32()
+                    best = quality
+                    first = n.first
+                    explained = words
+                }
+                at += 1
+            }
+        }
+    }
+    if best != 0 {
+        // "7 b" and "7-9" where there is only 7: that house is the answer to both words.
+        for n in s.numbers {
+            if n.direction && america { continue }
+            if n.words == 2 && n.first == first && best < 5 && in_name & (1u32 << (first + 1).to_u32()) == 0 {
+                explained |= number_words(n)
+                best = 1
+            }
+        }
+        let points = if best == 1 { capillary.rank.HOUSE_CLOSE_POINTS.to_i64() } else { capillary.rank.HOUSE_POINTS.to_i64() }
+        if best % 2 == 1 && best > 1 { points -= capillary.rank.SECOND_NUMBER_PENALTY.to_i64() }
+        // "Friedrichstraße 100, 2. Etage": the first number is the house, any other is something else.
+        for n in s.numbers {
+            let more = number_words(n) & open & ~explained & ~codes
+            if more == 0 || n.five || (n.direction && america) { continue }
+            explained |= more
+            // "15, корп. 1"
+            if n.first > 0 && names_house(s.tokens.token(s.words[n.first - 1].at.to_u64())) { explained |= open & (1u32 << (n.first - 1).to_u32()) }
+            points -= if n.first < first { capillary.rank.EARLIER_NUMBER_PENALTY.to_i64() } else { capillary.rank.OTHER_NUMBER_PENALTY.to_i64() }
+        }
+        if first > 0 && says_number(query, s, first - 1) { explained |= 1u32 << (first - 1).to_u32() }
+        return (house, points, explained)
+    }
+    if open == 0 || !is_street { return (NONE, 0, 0) }
+    for n in s.numbers {
+        let mask = number_words(n) & ~codes
+        if !n.five && !(n.direction && america) && mask & open != 0 && in_name & mask == 0 {
+            explained |= mask
+            if n.first > 0 && says_number(query, s, n.first - 1) { explained |= 1u32 << (n.first - 1).to_u32() }
+        }
+    }
+    // A lettered word that is something else, like a postcode, is no missing house.
+    if explained == 0 { return (NONE, 0, 0) }
+    (NONE, -capillary.rank.NO_HOUSE_PENALTY.to_i64(), explained)
+}
+
+/// Whether word `i` only says that a number follows: "No. 5", "N° 5", "дом 5".
+priv fn says_number(query: [u8], s: Searcher, i: u64) -> bool {
+    let at = s.words[i].at.to_u64()
+    let t = s.tokens.token(at)
+    let words: [view str; 9] = ["no", "nr", "num", "numero", "numer", "дом", "casa", "haus", "house"]
+    for w in words { if std.bytes.eq(t, w) { return true } }
+    if !std.bytes.eq(t, b"n") && !std.bytes.eq(t, "д") { return false }
+    let to = s.tokens.to_at(at)
+    to < query.len() && query[to] != ' ' && query[to] != ','
+}
+
+/// The house of a street whose number is closest to the typed one, which the street does not have, and where that must be. `in_name`:
+/// words of the name.
+@inline(never)
+priv fn closest_house(db: capillary.index.Db, query: [u8], doc: capillary.index.Entry, s: Searcher, in_name: u32) -> (u32, Option<Estimate>) {
+    for n in s.numbers {
+        if n.words > 1 || n.five || n.value == 0 || in_name & number_words(n) != 0 { continue }
+        let end = doc.first_house + doc.houses
+        if doc.houses == 0 { return (NONE, .None) }
+        let at = first_house(db, doc.first_house, end, n.value).to_u32()
+        if at == end { return (end - 1, .None) }
+        if at == doc.first_house { return (at, .None) }
+        let closest = if n.value - db.house_value(at - 1) <= db.house_value(at) - n.value { at - 1 } else { at }
+        // For "4 b" the place of a 4 would say too much.
+        let land = db.area_country(doc.area)
+        let more = false
+        for other in s.numbers { if other.first == n.first && other.words > 1 && !(other.direction && (land == 0x7573 || land == 0x6361)) { more = true } }
+        return (closest, if !more && capillary.index.is_plain(query[n.from.to_u64()..n.to.to_u64()], n.value) { between(db, doc, at, n.value) } else { .None })
+    }
+    (NONE, .None)
+}
+
+/// The further the closest number of a street is from the typed one, the less likely the house is there.
+@inline(never)
+priv fn other_house_price(db: capillary.index.Db, s: Searcher, in_name: u32, closest: u32) -> i64 {
+    if closest == NONE { return capillary.rank.MOST_OTHER_HOUSE.to_i64() }
+    for n in s.numbers {
+        if n.five || n.value == 0 || in_name & number_words(n) != 0 { continue }
+        let there = db.house_value(closest)
+        let apart = if there > n.value { there - n.value } else { n.value - there }
+        let price: u64 = 0
+        while apart > 0 && price < capillary.rank.MOST_OTHER_HOUSE {
+            apart /= 2
+            price += capillary.rank.OTHER_HOUSE_PENALTY
+        }
+        return price.to_i64()
+    }
+    0
+}
+
+/// The two numbers around an unknown one may be this far apart, and so may their houses.
+priv const ESTIMATE_NUMBERS: u32 = 10
+priv const ESTIMATE_METRES: f64 = 250.0
+/// All houses with one number must be this close together, or it is not clear which one is meant.
+priv const ESTIMATE_SAME_METRES: f64 = 100.0
+
+/// Where the number `value` must be, which the street does not have: between the next lower and the next higher one on the same side, as
+/// far from them as their numbers say. `at`: the first house with a higher number.
+priv fn between(db: capillary.index.Db, doc: capillary.index.Entry, at: u32, value: u32) -> Option<Estimate> {
+    // In Japan numbers go around a block or by age.
+    if db.area_country(doc.area) == 0x6a70 { return .None }
+    let below = neighbour(db, doc, at, value, false)?
+    let above = neighbour(db, doc, at, value, true)?
+    if above.0 - below.0 > ESTIMATE_NUMBERS { return .None }
+    let (a, b) = (below.1, above.1)
+    if capillary.geo.distance(a.lat, a.lon, b.lat, b.lon) > ESTIMATE_METRES { return .None }
+    let share = (value - below.0).to_i64()
+    let whole = (above.0 - below.0).to_i64()
+    let est = Point { lat: (a.lat.to_i64() + (b.lat.to_i64() - a.lat.to_i64()) * share / whole).to_i32(), lon: (a.lon.to_i64() + (b.lon.to_i64() - a.lon.to_i64()) * share / whole).to_i32() }
+    .Some(Estimate { number: value, at: est })
+}
+
+/// The next lower or higher number on the same side of the street that is nothing but a number, and its place, if that is clear.
+priv fn neighbour(db: capillary.index.Db, doc: capillary.index.Entry, at: u32, value: u32, up: bool) -> Option<(u32, Point)> {
+    let found: Option<(u32, Point)> = .None
+    let i = at
+    loop {
+        if if up { i == doc.first_house + doc.houses } else { i == doc.first_house } { break }
+        let h = db.house_no_osm(if up { i } else { i - 1 })
+        i = if up { i + 1 } else { i - 1 }
+        if (if up { h.value - value } else { value - h.value }) >= ESTIMATE_NUMBERS { break }
+        if found is .Some(f) {
+            if h.value != f.0 { break }
+            if capillary.index.is_plain_text(db.string(h.number)) && capillary.geo.distance(h.lat, h.lon, f.1.lat, f.1.lon) > ESTIMATE_SAME_METRES { return .None }
+            continue
+        }
+        if (h.value ^ value) & 1 == 1 || h.value == 0 || !capillary.index.is_plain_text(db.string(h.number)) { continue }
+        found = .Some((h.value, Point { lat: h.lat, lon: h.lon }))
+    }
+    found
+}
+
+/// The number a house number begins with.
+priv fn first_number(s: [u8]) -> u32 {
+    let n: u32 = 0
+    for b in s {
+        if b < '0' || b > '9' || n > 1_000_000 { break }
+        n = n * 10 + (b - '0').to_u32()
+    }
+    n
+}
+
+priv fn number_words(n: Number) -> u32 { ((1u32 << n.words.to_u32()) - 1) << n.first.to_u32() }
+
+/// Puts the two houses nearest to the middle of a street in place of the first two streets that were typed
+/// without a number: only a house can be chosen as an address.
+priv fn show_houses(db: capillary.index.Db, request: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
+    s.moving.clear()
+    let left: u64 = 2
+    for i in 0..std.num.min(s.hits.len(), 2) {
+        let doc = db.entry(s.hits[i].doc)
+        load_houses(db, doc, mut s)
+    }
+    for hit in s.hits {
+        let doc = db.entry(hit.doc)
+        if left == 0 || doc.kind != capillary.dump.KIND_STREET || hit.house != NONE || hit.missed || doc.houses == 0 {
+            s.moving.push(hit)
+            continue
+        }
+        let near: [(f64, u32); 2] = [(1.0e18, NONE), (1.0e18, NONE)]
+        for h in doc.first_house..doc.first_house + doc.houses {
+            let house = db.house_no_osm(h)
+            if !in_box(request, house.lat, house.lon) { continue }
+            let metres = capillary.geo.distance(doc.lat, doc.lon, house.lat, house.lon)
+            // A building and its entrance can have the same number.
+            let same = near[0].1 != NONE && db.house_no_osm(near[0].1).number == house.number
+            if metres < near[0].0 {
+                if !same { near[1] = near[0] }
+                near[0] = (metres, h)
+            } else if metres < near[1].0 && !same {
+                near[1] = (metres, h)
+            }
+        }
+        if near[0].1 == NONE { s.moving.push(hit) } else { left -= 1 }
+        for n in near { if n.1 != NONE { s.moving.push(Hit { house: n.1, ..hit }) } }
+    }
+    s.hits.clear()
+    for hit in s.moving {
+        // Only houses wanted, and this street could offer none in the box.
+        if hit.place.kind == capillary.dump.KIND_STREET && hit.house == NONE && hit.estimate is .None && !kind_wanted(request, capillary.dump.KIND_STREET) { continue }
+        if s.hits.len() < request.limit { s.hits.push(hit) }
+    }
+    s.moving.clear()
+}
+
+/// First house of the street whose number is not below `value`.
+priv fn first_house(db: capillary.index.Db, from: u32, to: u32, value: u32) -> u64 {
+    let lo = from.to_u64()
+    let hi = to.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if db.house_value(mid.to_u32()) < value { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The character at `i` in lower case, Latin or Russian, or a dash, and its length.
+priv fn small_letter(s: [u8], i: u64) -> (u32, u64) {
+    // The long dash of "42–44".
+    if i + 2 < s.len() && s[i] == 0xe2 && s[i + 1] == 0x80 && s[i + 2] == 0x93 { return (0x2d, 3) }
+    if (s[i] != 0xd0 && s[i] != 0xd1) || i + 1 >= s.len() { return (std.text.ascii_lower(s[i]).to_u32(), 1) }
+    let c = ((s[i] & 0x1f).to_u32() << 6) | (s[i + 1] & 0x3f).to_u32()
+    (if c >= 0x410 && c < 0x430 { c + 0x20 } else { c }, 2)
+}
+
+/// Whether `name` stands in `query`, letter by letter; only A to Z may differ in case.
+priv fn holds(query: [u8], name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    let at: u64 = 0
+    while at + name.len() <= query.len() {
+        let n: u64 = 0
+        while n < name.len() && std.text.ascii_lower(query[at + n]) == std.text.ascii_lower(name[n]) { n += 1 }
+        if n == name.len() { return true }
+        at += 1
+    }
+    false
+}
+
+/// A blank, a dot, or the slash of "26/B".
+priv fn says_nothing(s: [u8], i: u64) -> bool {
+    s[i] == ' ' || s[i] == '.' || ((s[i] == '/' || s[i] == '-') && i + 1 < s.len() && s[i + 1] >= 0x41)
+}
+
+/// "7 B", "7/B" and "7b" are the same number, and so are "ev.7" and "EV 7".
+priv fn same_number(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        while i < a.len() && says_nothing(a, i) { i += 1 }
+        while j < b.len() && says_nothing(b, j) { j += 1 }
+        if i == a.len() || j == b.len() { break i == a.len() && j == b.len() }
+        let (x, x_len) = small_letter(a, i)
+        let (y, y_len) = small_letter(b, j)
+        if x != y { break false }
+        i += x_len
+        j += y_len
+    }
+}
+

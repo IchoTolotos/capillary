@@ -2,39 +2,51 @@
 /// a name and a query are always simplified the same way.
 namespace capillary.text
 
-/// Tokens of one text. `bytes[ends[i - 1]..ends[i]]` is token `i`; `from[i]..to[i]` is where it
+/// Per-token byte span and parenthetical flag, stored in SoA columns.
+@derive(Copy, Eq, std.SoA)
+pub struct TokenSpan {
+    pub end: u32,
+    pub from: u32,
+    pub to: u32,
+    pub aside: bool,
+}
+
+/// Tokens of one text. `bytes[end[i - 1]..end[i]]` is token `i`; `from[i]..to[i]` is where it
 /// stood in the source text.
 pub struct Tokens {
     pub bytes: std.bytes.Bytes,
-    pub ends: Vec<u32>,
-    pub from: Vec<u32>,
-    pub to: Vec<u32>,
-    /// The token stood inside parentheses.
-    pub aside: Vec<bool>,
+    pub spans: TokenSpan.SoA,
     /// Keep "ae", "oe" and "ue" as typed. Only for finding typos.
     pub as_typed: bool,
 }
 
 pub fn Tokens.new() -> Tokens {
-    Tokens { bytes: std.bytes.Bytes.with_capacity(256), ends: [], from: [], to: [], aside: [], as_typed: false }
+    Tokens { bytes: std.bytes.Bytes.with_capacity(256), spans: TokenSpan.SoA.new(), as_typed: false }
 }
 
 pub fn Tokens.clear(mut t: Tokens) {
     t.bytes.clear()
-    t.ends.clear()
-    t.from.clear()
-    t.to.clear()
-    t.aside.clear()
+    t.spans.clear()
 }
 
-pub fn Tokens.len(t: Tokens) -> u64 { t.ends.len() }
+@inline
+pub fn Tokens.len(t: Tokens) -> u64 { t.spans.len() }
 
 @inline
-pub fn Tokens.start(t: Tokens, i: u64) -> u64 { if i == 0 { 0 } else { t.ends[i - 1].to_u64() } }
+pub fn Tokens.from_at(t: Tokens, i: u64) -> u64 { t.spans.view_of().from[i].to_u64() }
+
+@inline
+pub fn Tokens.to_at(t: Tokens, i: u64) -> u64 { t.spans.view_of().to[i].to_u64() }
+
+@inline
+pub fn Tokens.aside_at(t: Tokens, i: u64) -> bool { t.spans.view_of().aside[i] }
+
+@inline
+pub fn Tokens.start(t: Tokens, i: u64) -> u64 { if i == 0 { 0 } else { t.spans.view_of().end[i - 1].to_u64() } }
 
 pub fn Tokens.token(t: Tokens, i: u64) -> [u8] {
     let lo = t.start(i)
-    let hi = t.ends[i].to_u64()
+    let hi = t.spans.view_of().end[i].to_u64()
     t.bytes.view_range(lo, hi)
 }
 
@@ -136,8 +148,8 @@ priv fn finish(mut t: Tokens, start: u64, from: u64, to: u64, aside: bool) {
     let len = if t.as_typed { t.bytes.len() - start } else { german(mut t.bytes, start) }
     if len > MAX_TOKEN {
         // Never leave half a character behind.
-        len = MAX_TOKEN
-        while t.bytes.byte(start + len) & 0xc0 == 0x80 { len -= 1 }
+        let cut_at = std.bytes.utf8_rewind_incomplete(t.bytes.view_of(), start + MAX_TOKEN)
+        len = if cut_at > start { cut_at - start } else { 0 }
         t.bytes.truncate(start + len)
     }
     let end = start + len
@@ -160,10 +172,7 @@ priv fn finish(mut t: Tokens, start: u64, from: u64, to: u64, aside: bool) {
 }
 
 priv fn push_end(mut t: Tokens, from: u64, to: u64, aside: bool) {
-    t.ends.push(t.bytes.len().to_u32())
-    t.from.push(from.to_u32())
-    t.to.push(to.to_u32())
-    t.aside.push(aside)
+    t.spans.push(TokenSpan { end: t.bytes.len().to_u32(), from: from.to_u32(), to: to.to_u32(), aside })
 }
 
 priv fn ends_with(b: std.bytes.Bytes, start: u64, end: u64, tail: [u8]) -> bool {
@@ -210,14 +219,122 @@ pub fn next_letter(s: [u8], at: u64) -> u64 {
     i
 }
 
-/// A stable 64-bit hash (FNV-1a with a final mix), written into index files.
-@overflow(wrap)
+/// A stable 64-bit hash (FNV-1a finished with Murmur3 mix64), written into index files.
+@inline
 pub fn hash(b: [u8]) -> u64 {
-    let h: u64 = 0xcbf2_9ce4_8422_2325
-    for x in b {
-        h = (h ^ x.to_u64()) * 0x100_0000_01b3
+    std.hash.mix64(std.hash.fnv1a(b))
+}
+
+priv fn letters_of(s: [u8], mut out: [u32; 40]) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < s.len() {
+        let next = next_letter(s, at)
+        if n < 40 {
+            let code: u32 = 0
+            for k in at..next { code = (code << 8) | s[k].to_u32() }
+            out[n] = code
+        }
+        n += 1
+        at = next
     }
-    h = h ^ (h >> 32)
-    h = h * 0x9e37_79b9_7f4a_7c15
-    h ^ (h >> 29)
+    n
+}
+
+/// Fast O(N) zero-array check for <= 1 Damerau-Levenshtein edit on ASCII bytes.
+@inline
+priv fn edits_ascii_one(a: [u8], b: [u8]) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    let p: u64 = 0
+    let limit = std.num.min(n, m)
+    while p < limit && a[p] == b[p] { p += 1 }
+    if p == n && p == m { return 0 }
+    if n == m {
+        if p + 1 < n && a[p] == b[p + 1] && a[p + 1] == b[p] {
+            return if std.bytes.eq(a[p + 2..n], b[p + 2..n]) { 1 } else { 2 }
+        }
+        return if std.bytes.eq(a[p + 1..n], b[p + 1..n]) { 1 } else { 2 }
+    }
+    if n == m + 1 { return if std.bytes.eq(a[p + 1..n], b[p..m]) { 1 } else { 2 } }
+    if m == n + 1 { return if std.bytes.eq(a[p..n], b[p + 1..m]) { 1 } else { 2 } }
+    2
+}
+
+@inline
+@overflow(wrap)
+priv fn dl_cell(eq: bool, up: u8, left: u8, diag: u8, swapped: bool, two_back: u8) -> u8 {
+    let v = std.num.min(std.num.min(up + 1, left + 1), diag + if eq { 0 } else { 1 })
+    if swapped { std.num.min(v, two_back + 1) } else { v }
+}
+
+/// Banded OSA Damerau-Levenshtein up to `most` edits on slices of length <= 40.
+@inline
+@overflow(wrap)
+priv fn banded_dl<T: std.Eq + std.Copy>(a: [T], b: [T], most: u64) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    if n == 0 { return std.num.min(m, most + 1) }
+    if m == 0 { return std.num.min(n, most + 1) }
+    let inf = std.num.min(most + 1, 250).to_u8()
+    let two: [u8; 41] = [inf; 41]
+    let one: [u8; 41] = [inf; 41]
+    let band = most + 1
+    for j in 0..std.num.min(m, band) + 1 { one[j] = j.to_u8() }
+    for i in 1..n + 1 {
+        let row: [u8; 41] = [inf; 41]
+        let lo = if i > band { i - band } else { 1 }
+        let hi = std.num.min(m, i + band)
+        if lo == 1 { row[0] = i.to_u8() }
+        let least = if lo == 1 { i.to_u8() } else { inf }
+        let ai = a[i - 1]
+        for j in lo..hi + 1 {
+            let bj = b[j - 1]
+            let swapped = i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == bj
+            let tb = if j >= 2 { two[j - 2] } else { inf }
+            let v = dl_cell(ai == bj, one[j], row[j - 1], one[j - 1], swapped, tb)
+            row[j] = v
+            if v < least { least = v }
+        }
+        if least.to_u64() > most { return most + 1 }
+        two = one
+        one = row
+    }
+    std.num.min(one[m].to_u64(), most + 1)
+}
+
+/// Fast O(N) banded Damerau-Levenshtein for <= 2 edits on ASCII bytes (strips common prefix/suffix first).
+@inline
+priv fn edits_ascii_two(first: [u8], second: [u8]) -> u64 {
+    let n = first.len()
+    let m = second.len()
+    let p: u64 = 0
+    let min_nm = std.num.min(n, m)
+    while p < min_nm && first[p] == second[p] { p += 1 }
+    if p == n && p == m { return 0 }
+    let s: u64 = 0
+    while s < min_nm - p && first[n - 1 - s] == second[m - 1 - s] { s += 1 }
+    let a = first[p..n - s]
+    let b = second[p..m - s]
+    let diff = if a.len() > b.len() { a.len() - b.len() } else { b.len() - a.len() }
+    if diff > 2 { return 3 }
+    banded_dl(a, b, 2)
+}
+
+/// Number of single-letter edits (a swap of neighbours counts as one), or more than `most`.
+@overflow(wrap)
+pub fn edits(first: [u8], second: [u8], most: u64) -> u64 {
+    if most <= 2 && first.len() <= 40 && second.len() <= 40 && std.bytes.is_ascii(first) && std.bytes.is_ascii(second) {
+        let diff = if first.len() > second.len() { first.len() - second.len() } else { second.len() - first.len() }
+        if diff > most { return most + 1 }
+        if most == 0 { return if std.bytes.eq(first, second) { 0 } else { 1 } }
+        if most == 1 { return edits_ascii_one(first, second) }
+        return edits_ascii_two(first, second)
+    }
+    let a: [u32; 40] = [0u32; 40]
+    let b: [u32; 40] = [0u32; 40]
+    let n = letters_of(first, mut a)
+    let m = letters_of(second, mut b)
+    if n > 40 || m > 40 || (if n > m { n - m } else { m - n }) > most { return most + 1 }
+    banded_dl(a[0..n], b[0..m], most)
 }

@@ -1,9 +1,6 @@
 /// Prepares a typed address: takes out what no map knows, like floors and flats, and writes postcodes as maps do.
 namespace capillary.tidy
 
-/// Words before the number of a flat, a floor or an office. The first five also number houses in some places, so they need another number.
-priv const HOUSE_LIKE: u64 = 5
-
 priv fn is_one_of(t: [u8], words: [view str]) -> bool {
     for w in words { if std.bytes.eq(t, w) { return true } }
     false
@@ -36,108 +33,123 @@ priv fn is_ordinal(t: [u8]) -> bool { t.len() > 2 && t[0] >= '0' && t[0] <= '9' 
 /// Writes `query` to `out`, better prepared. `tokens` are those of the query. Returns false if there is nothing to do.
 pub fn clean(query: [u8], tokens: capillary.text.Tokens, mut out: std.bytes.Bytes) -> bool {
     let n = tokens.len()
-    let gone: Vec<bool> = []
-    for _i in 0..n { gone.push(false) }
+    if n == 0 { return false }
+    if n > 64 { return false }
+    let gone: [bool; 64] = [false; 64]
+    let some = mark_web_noise(query, tokens, n, mut gone)
+    for i in 0..n {
+        if !gone[i] && mark_address_noise(query, tokens, n, i, mut gone) { some = true }
+    }
+    for i in 0..n { if !gone[i] && split_at(raw(query, tokens, i)) != 0 { some = true } }
+    if !some { return false }
+    rebuild_clean(query, tokens, n, gone, mut out)
+    true
+}
+
+priv fn mark_web_noise(query: [u8], tokens: capillary.text.Tokens, n: u64, mut gone: [bool; 64]) -> bool {
     let some = false
-    // "<br/>" and "https://…" come from copied web pages.
     let tag = false
     for i in 0..n {
-        let before = if i == 0 { 0u64 } else { tokens.to[i - 1].to_u64() }
-        for at in before..std.num.max(tokens.from[i].to_u64(), before) { if query[at] == '<' { tag = true } else if query[at] == '>' { tag = false } }
+        let before = if i == 0 { 0u64 } else { tokens.to_at(i - 1) }
+        for at in before..std.num.max(tokens.from_at(i), before) {
+            if query[at] == '<' { tag = true } else if query[at] == '>' { tag = false }
+        }
         let link = i > 0 && gone[i - 1] && is_link(query, tokens, i)
         if tag || link || std.bytes.eq(tokens.token(i), b"https") || std.bytes.eq(tokens.token(i), b"http") {
             gone[i] = true
             some = true
         }
     }
-    for i in 0..n {
-        if gone[i] { continue }
-        let t = tokens.token(i)
-        let typed = raw(query, tokens, i)
-        let numeric = typed.len() > 0 && typed[0] >= '0' && typed[0] <= '9'
-        // "Avenida Sarmiento 2645,2647,2645 BIS, Montevideo" / "1678,1678 BIS,1678 A Voltead": keep the first of tight comma-joined house numbers.
-        if numeric && i > 0 && tokens.from[i] == tokens.to[i - 1] + 1 && query[tokens.to[i - 1].to_u64()] == ','
-            && starts_with_digit(raw(query, tokens, i - 1)) && has_other(query, tokens, i - 1, i) {
-            let k = i
-            while k < n {
-                gone[k] = true
-                if k + 1 < n && (is_one_of(tokens.token(k + 1), ["bis", "ter", "quater"])
-                    || (tokens.token(k + 1).len() == 1 && !starts_with_digit(raw(query, tokens, k + 1)) && k + 2 < n)) {
-                    k += 1
-                    gone[k] = true
-                }
-                if k + 1 < n && tokens.from[k + 1] == tokens.to[k] + 1 && query[tokens.to[k].to_u64()] == ','
-                    && starts_with_digit(raw(query, tokens, k + 1)) {
-                    k += 1
-                } else { break }
-            }
-            some = true
-            continue
-        }
-        // "17602-1234" is the postcode 17602.
-        if numeric && i > 0 && typed.len() == 4 && all_digits(typed) && raw(query, tokens, i - 1).len() == 5 && all_digits(raw(query, tokens, i - 1))
-            && tokens.from[i] == tokens.to[i - 1] + 1 && query[tokens.to[i - 1].to_u64()] == '-' {
-            gone[i] = true
-            some = true
-            continue
-        }
-        // "5 Main Street, 75007 Paris, 75007 Paris": a second time says nothing new.
-        if i > 0 && repeated(tokens, i) > 0 {
-            for k in i..i + repeated(tokens, i) { gone[k] = true }
-            some = true
-            continue
-        }
-        // "#1600 Miami", "12 Main Street #4". "Calle 5 # 23" is a house.
-        if numeric && n > 2 && follows_hash(query, tokens.from[i].to_u64()) && (i == 0 || (i > 1 && starts_with_digit(raw(query, tokens, 0)))) {
-            gone[i] = true
-            some = true
-            continue
-        }
-        // "BP 40009", "P.O. Box 255"
-        if i + 1 < n && is_one_of(t, ["bp", "cs", "tsa", "box", "postfach"]) && starts_with_digit(raw(query, tokens, i + 1)) && has_other(query, tokens, i, i + 1) {
-            let first = i
-            if std.bytes.eq(t, b"box") {
-                while first > 0 && is_one_of(tokens.token(first - 1), ["p", "o", "po"]) { first -= 1 }
-                if first == i { continue }
-            }
-            for k in first..i + 2 { gone[k] = true }
-            some = true
-            continue
-        }
-        let next = i + 1
-        // "Shop No 4"
-        if next + 1 < n && is_one_of(tokens.token(next), ["no", "nr", "n"]) { next += 1 }
-        let way = before_number(t)
-        let floor = after_number(t)
-        let ahead = next < n && is_unit(raw(query, tokens, next)) && !(floor && comma_between(query, tokens, i, next))
-        if floor && i > 0 && starts_with_digit(raw(query, tokens, i - 1)) && raw(query, tokens, i - 1).len() < 5 && !gone[i - 1] && (!ahead || is_ordinal(raw(query, tokens, i - 1))) {
-            if !has_other(query, tokens, i - 1, i) { continue }
-            gone[i - 1] = true
-            gone[i] = true
-            some = true
-            continue
-        }
-        // "Ste" begins many a French name.
-        if way == 0 || !ahead || (i == 0 && std.bytes.eq(t, b"ste") && !all_digits(raw(query, tokens, next))) { continue }
-        if way == 1 && !has_house(query, tokens, i, next) { continue }
-        if !has_other(query, tokens, i, next) { continue }
-        for k in i..next + 1 { gone[k] = true }
-        some = true
+    some
+}
+
+priv fn mark_box_noise(query: [u8], tokens: capillary.text.Tokens, n: u64, i: u64, t: [u8], mut gone: [bool; 64]) -> bool {
+    if i + 1 >= n || !is_one_of(t, ["bp", "cs", "tsa", "box", "postfach"]) || !starts_with_digit(raw(query, tokens, i + 1)) || !has_other(query, tokens, i, i + 1) {
+        return false
     }
-    for i in 0..n { if !gone[i] && split_at(raw(query, tokens, i)) != 0 { some = true } }
-    if !some { return false }
+    let first = i
+    if std.bytes.eq(t, b"box") {
+        while first > 0 && is_one_of(tokens.token(first - 1), ["p", "o", "po"]) { first -= 1 }
+        if first == i { return false }
+    }
+    for k in first..i + 2 { gone[k] = true }
+    true
+}
+
+priv fn mark_unit_noise(query: [u8], tokens: capillary.text.Tokens, n: u64, i: u64, t: [u8], mut gone: [bool; 64]) -> bool {
+    let next = i + 1
+    if next + 1 < n && is_one_of(tokens.token(next), ["no", "nr", "n"]) { next += 1 }
+    let way = before_number(t)
+    let floor = after_number(t)
+    let ahead = next < n && is_unit(raw(query, tokens, next)) && !(floor && comma_between(query, tokens, i, next))
+    if floor && i > 0 && starts_with_digit(raw(query, tokens, i - 1)) && raw(query, tokens, i - 1).len() < 5 && !gone[i - 1] && (!ahead || is_ordinal(raw(query, tokens, i - 1))) {
+        if !has_other(query, tokens, i - 1, i) { return false }
+        gone[i - 1] = true
+        gone[i] = true
+        return true
+    }
+    if way == 0 || !ahead || (i == 0 && std.bytes.eq(t, b"ste") && !all_digits(raw(query, tokens, next))) { return false }
+    if (way == 1 && !has_house(query, tokens, i, next)) || !has_other(query, tokens, i, next) { return false }
+    for k in i..next + 1 { gone[k] = true }
+    true
+}
+
+priv fn mark_comma_houses(query: [u8], tokens: capillary.text.Tokens, n: u64, i: u64, mut gone: [bool; 64]) -> bool {
+    // "Avenida Sarmiento 2645,2647,2645 BIS, Montevideo" / "1678,1678 BIS,1678 A Voltead": keep the first of tight comma-joined house numbers.
+    if i == 0 || tokens.from_at(i) != tokens.to_at(i - 1) + 1 || query[tokens.to_at(i - 1)] != ','
+        || !starts_with_digit(raw(query, tokens, i - 1)) || !has_other(query, tokens, i - 1, i) {
+        return false
+    }
+    let k = i
+    while k < n {
+        gone[k] = true
+        if k + 1 < n && (is_one_of(tokens.token(k + 1), ["bis", "ter", "quater"])
+            || (tokens.token(k + 1).len() == 1 && !starts_with_digit(raw(query, tokens, k + 1)) && k + 2 < n)) {
+            k += 1
+            gone[k] = true
+        }
+        if k + 1 < n && tokens.from_at(k + 1) == tokens.to_at(k) + 1 && query[tokens.to_at(k)] == ','
+            && starts_with_digit(raw(query, tokens, k + 1)) {
+            k += 1
+        } else { break }
+    }
+    true
+}
+
+priv fn mark_address_noise(query: [u8], tokens: capillary.text.Tokens, n: u64, i: u64, mut gone: [bool; 64]) -> bool {
+    let t = tokens.token(i)
+    let typed = raw(query, tokens, i)
+    let numeric = typed.len() > 0 && typed[0] >= '0' && typed[0] <= '9'
+    if numeric && mark_comma_houses(query, tokens, n, i, mut gone) { return true }
+    if numeric && i > 0 && typed.len() == 4 && all_digits(typed) && raw(query, tokens, i - 1).len() == 5 && all_digits(raw(query, tokens, i - 1))
+        && tokens.from_at(i) == tokens.to_at(i - 1) + 1 && query[tokens.to_at(i - 1)] == '-' {
+        gone[i] = true
+        return true
+    }
+    let rep = if i > 0 { repeated(tokens, i) } else { 0 }
+    if rep > 0 {
+        for k in i..i + rep { gone[k] = true }
+        return true
+    }
+    if numeric && n > 2 && follows_hash(query, tokens.from_at(i)) && (i == 0 || (i > 1 && starts_with_digit(raw(query, tokens, 0)))) {
+        gone[i] = true
+        return true
+    }
+    if mark_box_noise(query, tokens, n, i, t, mut gone) { return true }
+    mark_unit_noise(query, tokens, n, i, t, mut gone)
+}
+
+priv fn rebuild_clean(query: [u8], tokens: capillary.text.Tokens, n: u64, gone: [bool; 64], mut out: std.bytes.Bytes) {
     let last = false
     let comma = false
     for i in 0..n {
-        if i > 0 && comma_between(query, tokens, i - 1, i) && !(gone[i] && tokens.from[i] == tokens.to[i - 1] + 1) { comma = true }
-        // "Hauptstraße" is two words in one place.
-        if gone[i] || (i > 0 && tokens.from[i] == tokens.from[i - 1]) { continue }
-        let from = tokens.from[i].to_u64()
-        let to = tokens.to[i].to_u64()
-        let start = if i == 0 { 0u64 } else { tokens.to[i - 1].to_u64() }
-        let gap = query[start..from]
+        if i > 0 && comma_between(query, tokens, i - 1, i) && !(gone[i] && tokens.from_at(i) == tokens.to_at(i - 1) + 1) { comma = true }
+        if gone[i] || (i > 0 && tokens.from_at(i) == tokens.from_at(i - 1)) { continue }
+        let from = tokens.from_at(i)
+        let to = tokens.to_at(i)
+        let start = if i == 0 { 0u64 } else { tokens.to_at(i - 1) }
         if out.len() > 0 {
-            if i > 0 && gone[i - 1] { if comma { out.push_str(", ") } else { out.push_byte(' ') } } else { out.push_bytes(gap) }
+            if i > 0 && gone[i - 1] { if comma { out.push_str(", ") } else { out.push_byte(' ') } } else { out.push_bytes(query[start..from]) }
         }
         comma = false
         let cut = split_at(query[from..to])
@@ -148,12 +160,10 @@ pub fn clean(query: [u8], tokens: capillary.text.Tokens, mut out: std.bytes.Byte
         }
         last = to == query.len()
     }
-    // What follows the last word says that it is finished.
     if !last { out.push_byte(' ') }
-    true
 }
 
-priv fn raw(query: [u8], tokens: capillary.text.Tokens, i: u64) -> [u8] from { query } { query[tokens.from[i].to_u64()..tokens.to[i].to_u64()] }
+priv fn raw(query: [u8], tokens: capillary.text.Tokens, i: u64) -> [u8] from { query } { query[tokens.from_at(i)..tokens.to_at(i)] }
 
 priv fn all_digits(t: [u8]) -> bool {
     for b in t { if b < '0' || b > '9' { return false } }
@@ -170,15 +180,15 @@ priv fn follows_hash(query: [u8], at: u64) -> bool {
 
 /// Whether word `i` goes on without a blank from the word before, which is part of a link.
 priv fn is_link(query: [u8], tokens: capillary.text.Tokens, i: u64) -> bool {
-    let from = tokens.to[i - 1].to_u64()
-    let to = tokens.from[i].to_u64()
+    let from = tokens.to_at(i - 1)
+    let to = tokens.from_at(i)
     if from >= to { return true }
     for b in query[from..to] { if b == ' ' || b == '>' || b == ',' { return false } }
     true
 }
 
 priv fn comma_between(query: [u8], tokens: capillary.text.Tokens, a: u64, b: u64) -> bool {
-    let (from, to) = (tokens.to[a].to_u64(), tokens.from[b].to_u64())
+    let (from, to) = (tokens.to_at(a), tokens.from_at(b))
     if from >= to { return false }
     query[from..to].find_byte(0, to - from, ',') < to - from
 }
@@ -230,43 +240,3 @@ priv fn split_at(t: [u8]) -> u64 {
     if is_one_of(s, ["A99AA", "A999AA", "AA99AA", "AA999AA", "A9A9AA", "AA9A9AA"]) { t.len() - 3 } else { 0 }
 }
 
-priv fn cleaned(query: str) -> str {
-    let tokens = capillary.text.Tokens.new()
-    capillary.text.tokenize(std.bytes.of_str(query), mut tokens)
-    let out = std.bytes.Bytes.new()
-    if !clean(std.bytes.of_str(query), tokens, mut out) { return "=" }
-    out.to_str() ?? "?"
-}
-
-test "flats, floors and offices are left out, houses are not" {
-    assert cleaned("Flat 3, 10 Church Road") == "10 Church Road"
-    assert cleaned("Flat 3") == "="
-    assert cleaned("12000 Main St, Suite 3600, Dallas TX") == "12000 Main St, Dallas TX"
-    assert cleaned("Suite 3600 San Francisco CA 94105") == "San Francisco CA 94105"
-    assert cleaned("Hauptstraße 5, 2. Etage, Bonn") == "Hauptstraße 5, Bonn"
-    assert cleaned("5th Floor, 85 King Street") == "85 King Street"
-    assert cleaned("Belgrano 1948, 4to piso, depto A, Buenos Aires") == "Belgrano 1948, Buenos Aires"
-    assert cleaned("Варшавское 36 этаж 1 Москва") == "Варшавское 36 Москва"
-    assert cleaned("#1600 Miami FL 33156") == "Miami FL 33156"
-    assert cleaned("Calle 5 # 23-45, Bogotá") == "="
-    assert cleaned("Shop No 4, 120 Gokhale Road") == "120 Gokhale Road"
-    assert cleaned("Hauptstraße 5, Bonn") == "="
-    assert cleaned("Ste Marie") == "="
-    assert cleaned("3300 Preston Highway <https://www.hotels.com/zip/40213> Louisville") == "3300 Preston Highway Louisville"
-    assert cleaned("Hauptstraße 5<br/>Bonn, https://bonn.de/a?b=5 Germany") == "Hauptstraße 5 Bonn, Germany"
-    assert cleaned("Appartement n°8 63 avenue Foch") == "63 avenue Foch"
-    assert cleaned("2 rue Carnot BP 549 59605 Maubeuge") == "2 rue Carnot 59605 Maubeuge"
-    assert cleaned("115 Trafalgar Road P.O. Box 255 Georgetown") == "115 Trafalgar Road Georgetown"
-}
-
-test "postcodes are written as on the map" {
-    assert cleaned("10 Downing Street, SW1A2AA") == "10 Downing Street, SW1A 2AA"
-    assert cleaned("Dewdney Road V2X3J2, ") == "Dewdney Road V2X 3J2 "
-    assert cleaned("Hoefkade 35, 2526BN Den Haag") == "Hoefkade 35, 2526 BN Den Haag"
-    assert cleaned("5 Rue Foch, 75007 Paris, 75007 Paris, France") == "5 Rue Foch, 75007 Paris, France"
-    assert cleaned("Walla Walla") == "="
-    assert cleaned("8371 La Mesa Blvd, La Mesa") == "="
-    assert cleaned("Lancaster PA 17602-1234") == "Lancaster PA 17602 "
-    assert cleaned("Avenida Sarmiento 2645,2647,2645 BIS, Montevideo") == "Avenida Sarmiento 2645, Montevideo"
-    assert cleaned("1678,1678 BIS,1678 A Voltead") == "1678 Voltead"
-}

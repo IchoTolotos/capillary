@@ -6,12 +6,15 @@ pub const LOCAL: u64 = 0
 pub const DE: u64 = 1
 pub const EN: u64 = 2
 pub const FR: u64 = 3
+/// Number of languages stored in area tables (`LOCAL..=FR`).
 pub const LANGS: u64 = 4
-/// Name tags after the four languages: names that find a place but are not displayed.
-pub const ALT: u32 = 4
-pub const OLD: u32 = 5
+/// Italian display name (stored in entry names, falls back to `LOCAL` for areas).
+pub const IT: u64 = 4
+/// Name tags after the display languages: names that find a place but are not displayed.
+pub const ALT: u32 = 5
+pub const OLD: u32 = 6
 /// The name in any other language.
-pub const FOREIGN: u32 = 6
+pub const FOREIGN: u32 = 7
 
 pub const CITY: u64 = 0
 pub const DISTRICT: u64 = 1
@@ -40,7 +43,11 @@ pub const KIND_OTHER: u8 = 8
 /// look for them like for a town.
 pub const KIND_REGION: u8 = 9
 
-@derive(Copy)
+/// Place kind ordinal matching `KIND_HOUSE..=KIND_REGION`.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Kind { House, Street, Locality, District, City, County, State, Country, Other, Region }
+
+@derive(Copy, Eq, Default, std.Draw)
 pub struct Bounds { pub west: i32, pub north: i32, pub east: i32, pub south: i32 }
 
 /// Anything with a name, except streets.
@@ -85,7 +92,7 @@ pub struct House {
 }
 
 /// What became of the places of one country.
-@derive(Copy)
+@derive(Copy, Eq, Default)
 pub struct Counts {
     pub places: u64 = 0,
     pub named: u64 = 0,
@@ -163,7 +170,6 @@ pub fn add_counts(mut to: Counts, c: Counts) {
 /// Buffers one place needs while it is read. Reused for every line.
 priv struct Scratch {
     text: std.bytes.Bytes,
-    key: std.bytes.Bytes,
     names: std.bytes.Bytes,
     area: Vec<u32>,
     area_bytes: std.bytes.Bytes,
@@ -173,7 +179,6 @@ priv struct Scratch {
 priv fn Scratch.new() -> Scratch {
     Scratch {
         text: std.bytes.Bytes.new(),
-        key: std.bytes.Bytes.new(),
         names: std.bytes.Bytes.new(),
         area: [],
         area_bytes: std.bytes.Bytes.new(),
@@ -450,9 +455,49 @@ priv fn read_string(mut pull: std.json.Pull, mut rows: Rows, mut scratch: Scratc
     rows.strings.add(std.bytes.trim_ascii(s))
 }
 
+priv fn extra_name_tag(key: [u8]) -> u32 {
+    if std.bytes.eq(key, b"old_name") { return OLD }
+    if std.bytes.eq(key, b"alt_name") || std.bytes.eq(key, b"short_name")
+        || std.bytes.eq(key, b"official_name") || std.bytes.eq(key, b"loc_name")
+        || std.bytes.eq(key, b"int_name") || std.bytes.eq(key, b"reg_name")
+        || std.bytes.eq(key, b"brand") || std.bytes.eq(key, b"ref") { return ALT }
+    if key.len() > 9 && std.bytes.eq(key[0..9], b"alt_name:") && language(key[9..key.len()]) is .Some(_) { return ALT }
+    if key.len() > 6 && std.bytes.eq(key[0..5], b"name:") && is_language(key[5..key.len()]) { return FOREIGN }
+    0
+}
+
+priv fn split_semicolon_names(all: [u8], tag: u32, mut rows: Rows, mut more: Vec<(u32, u32)>) {
+    let from: u64 = 0
+    while from <= all.len() {
+        let to = all.find_byte(from, all.len(), ';')
+        let id = rows.strings.add(std.bytes.trim_ascii(all[from..to]))
+        if id != 0 { more.push((tag, id)) }
+        from = to + 1
+    }
+}
+
+priv fn emit_names(shown: [u32; 5], more: Vec<(u32, u32)>, mut out: std.bytes.Bytes) {
+    let seen: Vec<u32> = []
+    for lang in 0..IT + 1 {
+        let id = shown[lang]
+        if id == 0 || (lang != LOCAL && id == shown[LOCAL]) { continue }
+        out.push_u32_le(lang.to_u32())
+        out.push_u32_le(id)
+        seen.push(id)
+    }
+    for tag in [ALT, OLD, FOREIGN] {
+        for x in more {
+            if x.0 != tag || seen.contains(x.1) { continue }
+            out.push_u32_le(tag)
+            out.push_u32_le(x.1)
+            seen.push(x.1)
+        }
+    }
+}
+
 /// Names are stored as pairs of tag and string number, languages first.
 priv fn read_names(mut pull: std.json.Pull, mut rows: Rows, mut scratch: Scratch) fails { std.json.Bad } {
-    let shown: [u32; 4] = [0, 0, 0, 0]
+    let shown: [u32; 5] = [0, 0, 0, 0, 0]
     let more: Vec<(u32, u32)> = []
     let house_name: u32 = 0
     pull.enter_object()?
@@ -461,53 +506,23 @@ priv fn read_names(mut pull: std.json.Pull, mut rows: Rows, mut scratch: Scratch
             house_name = read_string(mut pull, mut rows, mut scratch)?
         } else if std.bytes.eq(key, b"name") {
             shown[LOCAL] = read_string(mut pull, mut rows, mut scratch)?
+        } else if key.len() == 7 && std.bytes.eq(key[0..5], b"name:") && std.bytes.eq(key[5..7], b"it") {
+            shown[IT] = read_string(mut pull, mut rows, mut scratch)?
         } else if key.len() == 7 && std.bytes.eq(key[0..5], b"name:") && language(key[5..7]) is .Some(lang) {
             shown[lang] = read_string(mut pull, mut rows, mut scratch)?
         } else {
-            let tag: u32 = if std.bytes.eq(key, b"old_name") { OLD }
-                else if std.bytes.eq(key, b"alt_name") || std.bytes.eq(key, b"short_name")
-                    || std.bytes.eq(key, b"official_name") || std.bytes.eq(key, b"loc_name")
-                    || std.bytes.eq(key, b"int_name") || std.bytes.eq(key, b"reg_name")
-                    || std.bytes.eq(key, b"brand") || std.bytes.eq(key, b"ref") { ALT }
-                else if key.len() > 9 && std.bytes.eq(key[0..9], b"alt_name:")
-                    && language(key[9..key.len()]) is .Some(_) { ALT }
-                else if key.len() > 6 && std.bytes.eq(key[0..5], b"name:") && is_language(key[5..key.len()]) { FOREIGN }
-                else { 0 }
+            let tag = extra_name_tag(key)
             if tag == 0 {
                 pull.skip_value()?
                 continue
             }
             scratch.text.clear()
             let all = pull.read_str_bytes(mut scratch.text)?
-            // "Name one;Name two" holds several names.
-            let from: u64 = 0
-            while from <= all.len() {
-                let to = all.find_byte(from, all.len(), ';')
-                let id = rows.strings.add(std.bytes.trim_ascii(all[from..to]))
-                if id != 0 { more.push((tag, id)) }
-                from = to + 1
-            }
+            split_semicolon_names(all, tag, mut rows, mut more)
         }
     }
-    // "Rose Cottage" is the name of a house that has no other.
     if shown[LOCAL] == 0 { shown[LOCAL] = house_name } else if house_name != 0 { more.push((ALT, house_name)) }
-    let seen: Vec<u32> = []
-    for lang in 0..LANGS {
-        let id = shown[lang]
-        if id == 0 || (lang != LOCAL && id == shown[LOCAL]) { continue }
-        scratch.names.push_u32_le(lang.to_u32())
-        scratch.names.push_u32_le(id)
-        seen.push(id)
-    }
-    // Old names and those in other languages last, else in the order of the dump.
-    for tag in [ALT, OLD, FOREIGN] {
-        for x in more {
-            if x.0 != tag || seen.contains(x.1) { continue }
-            scratch.names.push_u32_le(tag)
-            scratch.names.push_u32_le(x.1)
-            seen.push(x.1)
-        }
-    }
+    emit_names(shown, more, mut scratch.names)
 }
 
 /// Fills `scratch.area` and returns the street.

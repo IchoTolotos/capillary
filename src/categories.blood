@@ -1,0 +1,400 @@
+/// Multilingual POI category synonyms (Nominatim Special Phrases core taxonomy) so queries like
+/// "pharmacy", "Apotheke", "Supermarkt", "Bekleidungsgeschäft", or "Bäcker" find matching OSM objects
+/// even when their proper name does not contain the category word.
+namespace capillary.categories
+
+priv const LANG_DE: u32 = 1 << 0
+priv const LANG_FR: u32 = 1 << 1
+priv const LANG_ES: u32 = 1 << 2
+priv const LANG_IT: u32 = 1 << 3
+priv const LANG_NL: u32 = 1 << 4
+priv const LANG_PL: u32 = 1 << 5
+priv const LANG_PT: u32 = 1 << 6
+priv const LANG_RU: u32 = 1 << 7
+priv const LANG_TR: u32 = 1 << 8
+priv const LANG_EL: u32 = 1 << 9
+priv const LANG_JA: u32 = 1 << 10
+
+/// Language bitmask spoken in country slot `land` (from `capillary.dump.land_of`).
+/// English applies in every country.
+priv fn langs_for_land(land: u64) -> u32 {
+    if land >= 26 * 26 { return 0 }
+    let a = ('a' + (land / 26).to_u8())
+    let b = ('a' + (land % 26).to_u8())
+    let cc = (a.to_u32() << 8) | b.to_u32()
+    if cc == 0x6174 || cc == 0x6465 || cc == 0x6c69 { return LANG_DE }
+    if cc == 0x6368 { return LANG_DE | LANG_FR | LANG_IT }
+    if cc == 0x6c75 { return LANG_DE | LANG_FR }
+    if cc == 0x6672 || cc == 0x6d63 { return LANG_FR }
+    if cc == 0x6265 { return LANG_FR | LANG_NL }
+    if cc == 0x6e6c { return LANG_NL }
+    if cc == 0x6974 || cc == 0x736d { return LANG_IT }
+    if cc == 0x6573 || cc == 0x6d78 || cc == 0x6172 || cc == 0x636f || cc == 0x636c || cc == 0x7065 { return LANG_ES }
+    if cc == 0x7074 || cc == 0x6272 { return LANG_PT }
+    if cc == 0x706c { return LANG_PL }
+    if cc == 0x7275 || cc == 0x6279 || cc == 0x6b7a || cc == 0x7561 { return LANG_RU }
+    if cc == 0x7472 { return LANG_TR }
+    if cc == 0x6772 || cc == 0x6379 { return LANG_EL }
+    if cc == 0x6a70 { return LANG_JA }
+    0
+}
+
+priv fn push_if(cond: bool, s: view str, mut out: Vec<view str>) {
+    if cond { out.push(s) }
+}
+
+@inline
+priv fn has(l: u32, bit: u32) -> bool { l & bit != 0 }
+
+/// Appends concise category synonym words for core OSM POI tags ("key\0value") in country `land`.
+pub fn words_for(land: u64, tag: [u8], mut out: Vec<view str>) {
+    let l = langs_for_land(land)
+    if std.bytes.starts_with(tag, b"amenity\0") {
+        if !words_for_amenity_a(l, tag, mut out) { words_for_amenity_b(l, tag, mut out) }
+    } else if std.bytes.starts_with(tag, b"shop\0") {
+        words_for_shop(l, tag, mut out)
+    } else {
+        words_for_other(l, tag, mut out)
+    }
+}
+
+priv fn words_for_amenity_a(l: u32, tag: [u8], mut out: Vec<view str>) -> bool {
+    if std.bytes.eq(tag, b"amenity\0pharmacy") {
+        push_if(true, "pharmacy", mut out)
+        push_if(has(l, LANG_DE), "apotheke", mut out)
+        push_if(has(l, LANG_FR), "pharmacie", mut out)
+        push_if(has(l, LANG_ES | LANG_PT | LANG_IT), "farmacia", mut out)
+        push_if(has(l, LANG_NL), "apotheek", mut out)
+        push_if(has(l, LANG_PL), "apteka", mut out)
+        push_if(has(l, LANG_RU), "аптека", mut out)
+        push_if(has(l, LANG_TR), "eczane", mut out)
+        push_if(has(l, LANG_EL), "φαρμακείο", mut out)
+        push_if(has(l, LANG_JA), "薬局", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0fuel") {
+        push_if(true, "fuel", mut out)
+        push_if(has(l, LANG_DE), "tankstelle", mut out)
+        push_if(has(l, LANG_FR), "carburant", mut out)
+        push_if(has(l, LANG_ES), "gasolinera", mut out)
+        push_if(has(l, LANG_IT), "benzinaio", mut out)
+        push_if(has(l, LANG_NL), "tankstation", mut out)
+        push_if(has(l, LANG_PL), "stacja", mut out)
+        push_if(has(l, LANG_PT), "posto", mut out)
+        push_if(has(l, LANG_RU), "азс", mut out)
+        push_if(has(l, LANG_TR), "benzin", mut out)
+        push_if(has(l, LANG_EL), "βενζινάδικο", mut out)
+        push_if(has(l, LANG_JA), "ガソリンスタンド", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0bank") {
+        push_if(true, "bank", mut out)
+        push_if(has(l, LANG_FR), "banque", mut out)
+        push_if(has(l, LANG_ES | LANG_IT | LANG_PT), "banco banca", mut out)
+        push_if(has(l, LANG_RU), "банк", mut out)
+        push_if(has(l, LANG_TR), "banka", mut out)
+        push_if(has(l, LANG_EL), "τράπεζα", mut out)
+        push_if(has(l, LANG_JA), "銀行", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0atm") {
+        push_if(true, "atm", mut out)
+        push_if(has(l, LANG_DE), "geldautomat bankomat", mut out)
+        push_if(has(l, LANG_FR), "distributeur", mut out)
+        push_if(has(l, LANG_ES), "cajero", mut out)
+        push_if(has(l, LANG_IT), "bancomat", mut out)
+        push_if(has(l, LANG_NL), "geldautomaat", mut out)
+        push_if(has(l, LANG_PL), "bankomat", mut out)
+        push_if(has(l, LANG_RU), "банкомат", mut out)
+        push_if(has(l, LANG_EL), "ατμ", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0restaurant") {
+        push_if(true, "restaurant", mut out)
+        push_if(has(l, LANG_ES | LANG_PT), "restaurante", mut out)
+        push_if(has(l, LANG_IT), "ristorante", mut out)
+        push_if(has(l, LANG_PL), "restauracja", mut out)
+        push_if(has(l, LANG_RU), "ресторан", mut out)
+        push_if(has(l, LANG_TR), "restoran", mut out)
+        push_if(has(l, LANG_EL), "εστιατόριο", mut out)
+        push_if(has(l, LANG_JA), "レストラン", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0cafe") {
+        push_if(true, "cafe", mut out)
+        push_if(has(l, LANG_DE), "kaffeehaus", mut out)
+        push_if(has(l, LANG_ES | LANG_PT), "cafeteria", mut out)
+        push_if(has(l, LANG_IT), "caffe", mut out)
+        push_if(has(l, LANG_PL), "kawiarnia", mut out)
+        push_if(has(l, LANG_RU), "кафе", mut out)
+        push_if(has(l, LANG_TR), "kafe", mut out)
+        push_if(has(l, LANG_EL), "καφετέρια", mut out)
+        push_if(has(l, LANG_JA), "カフェ", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0fast_food") {
+        push_if(true, "fast food", mut out)
+        push_if(has(l, LANG_DE), "schnellimbiss imbiss", mut out)
+        push_if(has(l, LANG_FR), "restauration rapide", mut out)
+        push_if(has(l, LANG_ES), "comida rapida", mut out)
+        push_if(has(l, LANG_NL), "snackbar", mut out)
+        push_if(has(l, LANG_EL), "ταχυφαγείο", mut out)
+        push_if(has(l, LANG_JA), "ファストフード", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0bar") {
+        push_if(true, "bar", mut out)
+        push_if(has(l, LANG_RU), "бар", mut out)
+        push_if(has(l, LANG_EL), "μπαρ", mut out)
+        push_if(has(l, LANG_JA), "バー", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0pub") {
+        push_if(true, "pub bar", mut out)
+        push_if(has(l, LANG_DE), "kneipe lokal", mut out)
+        push_if(has(l, LANG_RU), "паб", mut out)
+        push_if(has(l, LANG_EL), "παμπ", mut out)
+        push_if(has(l, LANG_JA), "パブ", mut out)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn words_for_amenity_b(l: u32, tag: [u8], mut out: Vec<view str>) {
+    if std.bytes.eq(tag, b"amenity\0school") {
+        push_if(true, "school", mut out)
+        push_if(has(l, LANG_DE), "schule", mut out)
+        push_if(has(l, LANG_FR), "ecole", mut out)
+        push_if(has(l, LANG_ES), "escuela colegio", mut out)
+        push_if(has(l, LANG_IT), "scuola", mut out)
+        push_if(has(l, LANG_NL), "school", mut out)
+        push_if(has(l, LANG_PL), "szkola", mut out)
+        push_if(has(l, LANG_PT), "escola", mut out)
+        push_if(has(l, LANG_RU), "школа", mut out)
+        push_if(has(l, LANG_TR), "okul", mut out)
+        push_if(has(l, LANG_EL), "σχολείο", mut out)
+        push_if(has(l, LANG_JA), "学校", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0kindergarten") {
+        push_if(true, "kindergarten", mut out)
+        push_if(has(l, LANG_FR), "jardin enfants", mut out)
+        push_if(has(l, LANG_ES), "guarderia", mut out)
+        push_if(has(l, LANG_IT), "asilo", mut out)
+        push_if(has(l, LANG_PL), "przedszkole", mut out)
+        push_if(has(l, LANG_RU), "детский сад", mut out)
+        push_if(has(l, LANG_EL), "νηπιαγωγείο", mut out)
+        push_if(has(l, LANG_JA), "幼稚園", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0hospital") {
+        push_if(true, "hospital", mut out)
+        push_if(has(l, LANG_DE), "krankenhaus klinik", mut out)
+        push_if(has(l, LANG_FR), "hopital", mut out)
+        push_if(has(l, LANG_IT), "ospedale", mut out)
+        push_if(has(l, LANG_NL), "ziekenhuis", mut out)
+        push_if(has(l, LANG_PL), "szpital", mut out)
+        push_if(has(l, LANG_RU), "больница", mut out)
+        push_if(has(l, LANG_TR), "hastane", mut out)
+        push_if(has(l, LANG_EL), "νοσοκομείο", mut out)
+        push_if(has(l, LANG_JA), "病院", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0doctors") {
+        push_if(true, "doctor", mut out)
+        push_if(has(l, LANG_DE), "arzt", mut out)
+        push_if(has(l, LANG_FR), "docteur medecin", mut out)
+        push_if(has(l, LANG_ES | LANG_PT), "medico", mut out)
+        push_if(has(l, LANG_IT), "dottore medico", mut out)
+        push_if(has(l, LANG_NL), "arts huisarts", mut out)
+        push_if(has(l, LANG_PL), "lekarz", mut out)
+        push_if(has(l, LANG_RU), "врач", mut out)
+        push_if(has(l, LANG_TR), "doktor", mut out)
+        push_if(has(l, LANG_EL), "γιατρός", mut out)
+        push_if(has(l, LANG_JA), "医院", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0dentist") {
+        push_if(true, "dentist", mut out)
+        push_if(has(l, LANG_DE), "zahnarzt", mut out)
+        push_if(has(l, LANG_FR), "dentiste", mut out)
+        push_if(has(l, LANG_ES | LANG_IT | LANG_PT), "dentista", mut out)
+        push_if(has(l, LANG_NL), "tandarts", mut out)
+        push_if(has(l, LANG_PL), "dentysta", mut out)
+        push_if(has(l, LANG_RU), "стоматолог", mut out)
+        push_if(has(l, LANG_EL), "οδοντίατρος", mut out)
+        push_if(has(l, LANG_JA), "歯医者", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0post_office") {
+        push_if(true, "post office", mut out)
+        push_if(has(l, LANG_DE), "postamt post", mut out)
+        push_if(has(l, LANG_FR), "bureau poste", mut out)
+        push_if(has(l, LANG_ES), "correos", mut out)
+        push_if(has(l, LANG_IT), "ufficio postale", mut out)
+        push_if(has(l, LANG_NL), "postkantoor", mut out)
+        push_if(has(l, LANG_PL), "poczta", mut out)
+        push_if(has(l, LANG_PT), "correios", mut out)
+        push_if(has(l, LANG_RU), "почта", mut out)
+        push_if(has(l, LANG_EL), "ταχυδρομείο", mut out)
+        push_if(has(l, LANG_JA), "郵便局", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0police") {
+        push_if(true, "police", mut out)
+        push_if(has(l, LANG_DE), "polizei", mut out)
+        push_if(has(l, LANG_ES | LANG_PT), "policia", mut out)
+        push_if(has(l, LANG_IT), "polizia", mut out)
+        push_if(has(l, LANG_NL), "politie", mut out)
+        push_if(has(l, LANG_PL), "policja", mut out)
+        push_if(has(l, LANG_RU), "полиция", mut out)
+        push_if(has(l, LANG_TR), "polis", mut out)
+        push_if(has(l, LANG_EL), "αστυνομία", mut out)
+        push_if(has(l, LANG_JA), "警察", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0library") {
+        push_if(true, "library", mut out)
+        push_if(has(l, LANG_DE), "bucherei bibliothek", mut out)
+        push_if(has(l, LANG_FR), "bibliotheque", mut out)
+        push_if(has(l, LANG_ES | LANG_IT | LANG_PT), "biblioteca", mut out)
+        push_if(has(l, LANG_NL), "bibliotheek", mut out)
+        push_if(has(l, LANG_PL), "biblioteka", mut out)
+        push_if(has(l, LANG_RU), "библиотека", mut out)
+        push_if(has(l, LANG_TR), "kutuphane", mut out)
+        push_if(has(l, LANG_EL), "βιβλιοθήκη", mut out)
+        push_if(has(l, LANG_JA), "図書館", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0parking") {
+        push_if(true, "parking", mut out)
+        push_if(has(l, LANG_DE), "parkplatz", mut out)
+        push_if(has(l, LANG_ES), "aparcamiento", mut out)
+        push_if(has(l, LANG_IT), "parcheggio", mut out)
+        push_if(has(l, LANG_NL), "parkeren", mut out)
+        push_if(has(l, LANG_PT), "estacionamento", mut out)
+        push_if(has(l, LANG_RU), "парковка", mut out)
+        push_if(has(l, LANG_TR), "otopark", mut out)
+        push_if(has(l, LANG_EL), "πάρκινγκ", mut out)
+        push_if(has(l, LANG_JA), "駐車場", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0toilets") {
+        push_if(true, "toilet", mut out)
+        push_if(has(l, LANG_DE), "wc toilette", mut out)
+        push_if(has(l, LANG_FR), "toilettes", mut out)
+        push_if(has(l, LANG_ES), "aseos", mut out)
+        push_if(has(l, LANG_IT), "bagno", mut out)
+        push_if(has(l, LANG_PL), "toaleta", mut out)
+        push_if(has(l, LANG_RU), "туалет", mut out)
+        push_if(has(l, LANG_EL), "τουαλέτα", mut out)
+        push_if(has(l, LANG_JA), "トイレ", mut out)
+    } else if std.bytes.eq(tag, b"amenity\0cinema") {
+        push_if(true, "cinema", mut out)
+        push_if(has(l, LANG_DE | LANG_PL), "kino", mut out)
+        push_if(has(l, LANG_ES), "cine", mut out)
+        push_if(has(l, LANG_NL), "bioscoop", mut out)
+        push_if(has(l, LANG_RU), "кинотеатр", mut out)
+        push_if(has(l, LANG_TR), "sinema", mut out)
+        push_if(has(l, LANG_EL), "κινηματογράφος", mut out)
+        push_if(has(l, LANG_JA), "映画館", mut out)
+    }
+}
+
+priv fn words_for_shop(l: u32, tag: [u8], mut out: Vec<view str>) {
+    if std.bytes.eq(tag, b"shop\0supermarket") {
+        push_if(true, "supermarket", mut out)
+        push_if(has(l, LANG_DE | LANG_NL), "supermarkt", mut out)
+        push_if(has(l, LANG_FR), "supermarche", mut out)
+        push_if(has(l, LANG_ES | LANG_PT), "supermercado", mut out)
+        push_if(has(l, LANG_IT), "supermercato", mut out)
+        push_if(has(l, LANG_RU), "супермаркет", mut out)
+        push_if(has(l, LANG_TR), "market", mut out)
+        push_if(has(l, LANG_EL), "σουπερμάρκετ", mut out)
+        push_if(has(l, LANG_JA), "スーパー", mut out)
+    } else if std.bytes.eq(tag, b"shop\0bakery") {
+        push_if(true, "bakery", mut out)
+        push_if(has(l, LANG_DE), "backer backerei", mut out)
+        push_if(has(l, LANG_FR), "boulangerie", mut out)
+        push_if(has(l, LANG_ES), "panaderia", mut out)
+        push_if(has(l, LANG_IT), "panetteria", mut out)
+        push_if(has(l, LANG_NL), "bakkerij", mut out)
+        push_if(has(l, LANG_PL), "piekarnia", mut out)
+        push_if(has(l, LANG_PT), "padaria", mut out)
+        push_if(has(l, LANG_RU), "пекарня", mut out)
+        push_if(has(l, LANG_TR), "firin", mut out)
+        push_if(has(l, LANG_EL), "φούρνος", mut out)
+        push_if(has(l, LANG_JA), "パン屋", mut out)
+    } else if std.bytes.eq(tag, b"shop\0butcher") {
+        push_if(true, "butcher", mut out)
+        push_if(has(l, LANG_DE), "fleischerei metzgerei", mut out)
+        push_if(has(l, LANG_FR), "boucher boucherie", mut out)
+        push_if(has(l, LANG_ES), "carniceria", mut out)
+        push_if(has(l, LANG_IT), "macelleria", mut out)
+        push_if(has(l, LANG_NL), "slagerij", mut out)
+        push_if(has(l, LANG_PL), "miesny", mut out)
+        push_if(has(l, LANG_PT), "acougue", mut out)
+        push_if(has(l, LANG_EL), "κρεοπωλείο", mut out)
+        push_if(has(l, LANG_JA), "精肉店", mut out)
+    } else if std.bytes.eq(tag, b"shop\0hairdresser") {
+        push_if(true, "hairdresser", mut out)
+        push_if(has(l, LANG_DE), "frisor friseur", mut out)
+        push_if(has(l, LANG_FR), "coiffeur", mut out)
+        push_if(has(l, LANG_ES), "peluqueria", mut out)
+        push_if(has(l, LANG_IT), "parrucchiere", mut out)
+        push_if(has(l, LANG_NL), "kapper", mut out)
+        push_if(has(l, LANG_PL), "fryzjer", mut out)
+        push_if(has(l, LANG_PT), "cabeleireiro", mut out)
+        push_if(has(l, LANG_RU), "парикмахерская", mut out)
+        push_if(has(l, LANG_TR), "kuafor", mut out)
+        push_if(has(l, LANG_EL), "κομμωτήριο", mut out)
+        push_if(has(l, LANG_JA), "美容院", mut out)
+    } else if std.bytes.eq(tag, b"shop\0convenience") {
+        push_if(true, "convenience store", mut out)
+        push_if(has(l, LANG_DE), "tante emma laden", mut out)
+        push_if(has(l, LANG_FR), "epicerie", mut out)
+        push_if(has(l, LANG_NL), "buurtsuper", mut out)
+        push_if(has(l, LANG_JA), "コンビニ", mut out)
+    } else if std.bytes.eq(tag, b"shop\0florist") {
+        push_if(true, "florist", mut out)
+        push_if(has(l, LANG_DE), "blumenladen", mut out)
+        push_if(has(l, LANG_FR), "fleuriste", mut out)
+        push_if(has(l, LANG_ES), "floristeria", mut out)
+        push_if(has(l, LANG_IT), "fioraio", mut out)
+        push_if(has(l, LANG_NL), "bloemist", mut out)
+        push_if(has(l, LANG_PL), "kwiaciarnia", mut out)
+        push_if(has(l, LANG_PT), "floricultura", mut out)
+        push_if(has(l, LANG_EL), "ανθοπωλείο", mut out)
+        push_if(has(l, LANG_JA), "花屋", mut out)
+    } else if std.bytes.eq(tag, b"shop\0clothes") {
+        push_if(true, "clothes shop", mut out)
+        push_if(has(l, LANG_DE), "bekleidungsgeschaft", mut out)
+        push_if(has(l, LANG_FR), "magasin vetements", mut out)
+        push_if(has(l, LANG_ES), "tienda ropa", mut out)
+        push_if(has(l, LANG_IT), "abbigliamento", mut out)
+        push_if(has(l, LANG_NL), "kledingwinkel", mut out)
+        push_if(has(l, LANG_PL), "odziez", mut out)
+        push_if(has(l, LANG_PT), "roupas", mut out)
+        push_if(has(l, LANG_EL), "ρούχα", mut out)
+        push_if(has(l, LANG_JA), "衣料品店", mut out)
+    }
+}
+
+priv fn words_for_other(l: u32, tag: [u8], mut out: Vec<view str>) {
+    if std.bytes.eq(tag, b"tourism\0hotel") {
+        push_if(true, "hotel", mut out)
+        push_if(has(l, LANG_IT), "albergo", mut out)
+        push_if(has(l, LANG_RU), "отель гостиница", mut out)
+        push_if(has(l, LANG_TR), "otel", mut out)
+        push_if(has(l, LANG_EL), "ξενοδοχείο", mut out)
+        push_if(has(l, LANG_JA), "ホテル", mut out)
+    } else if std.bytes.eq(tag, b"tourism\0museum") {
+        push_if(true, "museum", mut out)
+        push_if(has(l, LANG_FR), "musee", mut out)
+        push_if(has(l, LANG_ES | LANG_IT | LANG_PT), "museo", mut out)
+        push_if(has(l, LANG_PL), "muzeum", mut out)
+        push_if(has(l, LANG_RU), "музей", mut out)
+        push_if(has(l, LANG_TR), "muze", mut out)
+        push_if(has(l, LANG_EL), "μουσείο", mut out)
+        push_if(has(l, LANG_JA), "美術館 博物館", mut out)
+    } else if std.bytes.eq(tag, b"leisure\0playground") {
+        push_if(true, "playground", mut out)
+        push_if(has(l, LANG_DE), "spielplatz", mut out)
+        push_if(has(l, LANG_FR), "aire jeux", mut out)
+        push_if(has(l, LANG_ES), "parque infantil", mut out)
+        push_if(has(l, LANG_IT), "parco giochi", mut out)
+        push_if(has(l, LANG_NL), "speeltuin", mut out)
+        push_if(has(l, LANG_PL), "plac zabaw", mut out)
+        push_if(has(l, LANG_EL), "παιδική χαρά", mut out)
+        push_if(has(l, LANG_JA), "公園", mut out)
+    } else if std.bytes.eq(tag, b"railway\0station") {
+        push_if(true, "station", mut out)
+        push_if(has(l, LANG_DE), "bahnhof", mut out)
+        push_if(has(l, LANG_FR), "gare", mut out)
+        push_if(has(l, LANG_ES), "estacion", mut out)
+        push_if(has(l, LANG_IT), "stazione", mut out)
+        push_if(has(l, LANG_PL), "dworzec", mut out)
+        push_if(has(l, LANG_RU), "вокзал", mut out)
+        push_if(has(l, LANG_EL), "σταθμός", mut out)
+        push_if(has(l, LANG_JA), "駅", mut out)
+    } else if std.bytes.eq(tag, b"aeroway\0aerodrome") {
+        push_if(true, "airport", mut out)
+        push_if(has(l, LANG_DE), "flughafen", mut out)
+        push_if(has(l, LANG_FR), "aeroport", mut out)
+        push_if(has(l, LANG_ES | LANG_PT), "aeropuerto aeroporto", mut out)
+        push_if(has(l, LANG_IT), "aeroporto", mut out)
+        push_if(has(l, LANG_NL), "luchthaven", mut out)
+        push_if(has(l, LANG_PL), "lotnisko", mut out)
+        push_if(has(l, LANG_RU), "аэропорт", mut out)
+        push_if(has(l, LANG_TR), "havalimani", mut out)
+        push_if(has(l, LANG_EL), "αεροδρόμιο", mut out)
+        push_if(has(l, LANG_JA), "空港", mut out)
+    }
+}

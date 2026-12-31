@@ -1,16 +1,19 @@
-/// The HTTP server: `/api` or `/autocomplete`, `/geocode`, `/batch`, `/reverse` and `/status`.
+/// The HTTP server. Serves Photon-style requests from one read-only index file.
 ///
-/// Usage: capillary-server INDEX PORT LOOPS STATE_DIR NAME
+/// Indexes up to `RAM_INDEX_MAX` are loaded once into a single `Shared<Vec<u8>>` (zero duplicate
+/// mappings, zero per-query `madvise`, huge-page friendly); larger indexes use `ReadMap` with
+/// asynchronous read-ahead (`Ahead.Live`). Requests are accepted on a Linux `io_uring` (or `Poll`)
+/// `http.BoundServer` reactor with `SO_REUSEPORT` and offloaded to a work-stealing `http.WorkerPool`
+/// where each worker borrows a reusable `Loop` carrying its own search scratch buffers.
 ///
-/// Every loop has its own mapping of the index file and its own buffers; the system keeps the
-/// file in memory once. A crash ends the whole process, so two processes share the port, and each
-/// writes down the requests it works on. After a crash, every one of those requests is tried again
-/// alone in a separate process. Those that crash again are refused from then on, by both processes,
-/// until the program or the index changes. A request that never ends is ended like a crash.
+/// A crash ends the whole process, so two processes share the port, and each writes down the requests
+/// it works on. After a crash, every one of those requests is tried again alone in a separate process.
+/// Those that crash again are refused from then on, by both processes, until the program or the index
+/// changes. A request that never ends is ended like a crash.
 namespace capillary.server
 
-/// One record per loop: hash of path and query, their length, a counter, then their text. After the
-/// records follows one more block of that size: the number of refused requests, then their hashes.
+/// One record per worker slot: hash of path and query, their length, a counter, then their text.
+/// After the records follows one more block of that size: the number of refused requests, then their hashes.
 priv const RECORD: u64 = 4096
 /// Longer requests are not answered, so a record always holds the whole request.
 priv const LONGEST_TARGET: u64 = 4000
@@ -18,79 +21,292 @@ priv const TEXT_AT: u64 = 24
 priv const MOST_REFUSED: u64 = RECORD / 8 - 1
 /// The work limit of a search ends it after a small part of a second. Longer means it hangs.
 priv const HANGS_NS: u64 = 10_000_000_000
-/// So long a loop may take to end when the server stops.
+/// So long the server may take to end when stopping.
 priv const STOPS_NS: u64 = 5_000_000_000
-priv const VERSION: str = "capillary 0.14.0"
-/// Minimum memory budget (80% of cgroup/host RAM) to enable background read-ahead beyond guides.
-/// Below this (512 MiB – 4 GiB containers), only guides are loaded so tight-RAM page cache is never thrashing.
+/// Indexes up to 2 GiB are loaded once into a shared RAM buffer and served without per-query `madvise`.
+priv const RAM_INDEX_MAX: u64 = 2 * 1024 * 1024 * 1024
+/// Minimum memory budget (80% of cgroup/host RAM) to enable background read-ahead beyond guides on disk-backed indexes.
+/// Below this (512 MiB – 4 GiB containers), only guides are loaded so tight-RAM page cache never thrashes.
 priv const WARM_MIN_BUDGET: u64 = 6 * 1024 * 1024 * 1024
+priv const VERSION: str = "capillary 0.14.0"
 
-/// Counters of one loop, eight bytes each. Only that loop writes them.
-priv const COUNTERS: u64 = 512
-priv const SEARCHES: u64 = 0
-priv const REVERSES: u64 = 1
-priv const BAD: u64 = 2
-priv const REFUSED: u64 = 3
-priv const EMPTY: u64 = 4
-priv const INCOMPLETE: u64 = 5
-priv const TIME: u64 = 6
-/// Answers by duration, up to `STEPS_US` each, then the slower ones.
-priv const STEPS: u64 = 7
-priv const STEPS_US: [u64; 11] = [100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 1_000_000]
-/// Byte offset inside each loop's 512-byte counter block set to 1 once the whole index is resident in RAM.
-priv const WARMED_OFF: u64 = 480
+/// Duration histogram upper bounds in seconds (100 µs .. 1 s).
+priv const DURATION_BUCKETS: [f64; 11] = [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 1.0]
 priv const REPORT_NS: u64 = 15_000_000_000
 
+/// Cache-line-striped Prometheus metrics handles shared across all server worker slots.
+priv linear struct ServerMetrics {
+    req_api: metrics.Counter,
+    req_reverse: metrics.Counter,
+    bad: metrics.Counter,
+    refused: metrics.Counter,
+    empty: metrics.Counter,
+    incomplete: metrics.Counter,
+    duration: metrics.Histogram,
+}
+
+priv fn ServerMetrics.share(m: ServerMetrics) -> ServerMetrics {
+    ServerMetrics {
+        req_api: m.req_api.share(),
+        req_reverse: m.req_reverse.share(),
+        bad: m.bad.share(),
+        refused: m.refused.share(),
+        empty: m.empty.share(),
+        incomplete: m.incomplete.share(),
+        duration: m.duration.share(),
+    }
+}
+
+priv fn ServerMetrics.close(move m: ServerMetrics) {
+    let ServerMetrics { req_api, req_reverse, bad, refused, empty, incomplete, duration } = move m
+    req_api.close()
+    req_reverse.close()
+    bad.close()
+    refused.close()
+    empty.close()
+    incomplete.close()
+    duration.close()
+}
+
+priv linear struct MetricsBundle {
+    reg: metrics.Registry,
+    stats: ServerMetrics,
+}
+
+priv fn init_metrics(name: str) -> MetricsBundle fails { metrics.Error } {
+    let reg = metrics.Registry.with_config("capillary", [metrics.Label { name: "process", value: name.clone() }])?
+    errdefer reg.close()
+    let reqs = reg.counter_vec("requests_total", "Total requests handled.", ["path"])?
+    defer reqs.close()
+    let req_api = reqs.get_or_create(["api"])?
+    errdefer req_api.close()
+    let req_reverse = reqs.get_or_create(["reverse"])?
+    errdefer req_reverse.close()
+    let bad = reg.counter("bad_requests_total", "Bad or failed requests.")?
+    errdefer bad.close()
+    let refused = reg.counter("refused_total", "Quarantined requests refused.")?
+    errdefer refused.close()
+    let empty = reg.counter("empty_results_total", "Successful requests returning no results.")?
+    errdefer empty.close()
+    let incomplete = reg.counter("incomplete_results_total", "Searches cut short by the work budget.")?
+    errdefer incomplete.close()
+    let duration = reg.histogram("duration_seconds", "Request handling duration in seconds.", DURATION_BUCKETS)?
+    MetricsBundle {
+        reg: move reg,
+        stats: ServerMetrics { req_api: move req_api, req_reverse: move req_reverse, bad: move bad, refused: move refused, empty: move empty, incomplete: move incomplete, duration: move duration },
+    }
+}
+
+/// Unique route IDs for `CapillaryExchange`.
+priv const ROUTE_API: u32 = 1
+priv const ROUTE_API_SLASH: u32 = 2
+priv const ROUTE_AUTOCOMPLETE: u32 = 3
+priv const ROUTE_GEOCODE: u32 = 4
+priv const ROUTE_STRUCTURED: u32 = 5
+priv const ROUTE_REVERSE: u32 = 6
+priv const ROUTE_REVERSE_SLASH: u32 = 7
+priv const ROUTE_BATCH: u32 = 8
+priv const ROUTE_STATUS: u32 = 9
+
+/// Read-only index backing held by each worker slot: either a single shared RAM buffer or a disk mmap.
+priv linear enum IndexBacking {
+    Ram { bytes: std.sync.Shared<Vec<u8>> },
+    Disk { map: std.ReadMap },
+}
+
 priv linear struct Loop {
-    map: std.ReadMap,
+    backing: IndexBacking,
+    blooms: std.sync.Shared<capillary.index.Blooms>,
+    has_refused: std.sync.Shared<std.sync.Atomic<bool>>,
+    warmed: std.sync.Shared<std.sync.Atomic<bool>>,
+    req_count: std.sync.Shared<std.sync.Atomic<u64>>,
     layout: capillary.index.Layout,
     searcher: capillary.search.Searcher,
-    body: std.bytes.Bytes,
-    record: std.SharedRwHandle,
+    rev_scratch: capillary.reverse.Scratch,
+    params: capillary.params.Params,
+    param_scratch: capillary.params.Scratch,
+    target_buf: std.bytes.Bytes,
+    record_pin: Option<std.SharedRwPin>,
     record_at: u64,
     refused_at: u64,
-    counters: std.SharedRwHandle,
-    counters_at: u64,
+    stats: Option<ServerMetrics>,
     /// A word that surely finds something.
     sample: u32,
     fault: Option<str>,
 }
 
-/// The loop as the web server calls it. A trait could not pass on the right to load parts of the index. Every loop
-/// has its own layer, so nobody ever waits for the lock.
-priv layer Handling(held: view std.sync.Mutex<Loop>): http.ConnHandler needs { capillary.paging.Ahead } {
-    fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
-        let target = rx[head.target.off..head.target.off + head.target.len]
-        let is_batch = std.bytes.eq(target[0..target.find_byte(0, target.len(), '?')], b"/batch")
-        if if is_batch { head.method is .Post } else { head.method is .Get } { return true }
-        http.write_bytes_response(mut tx, 405, "application/json", b"{\"message\":\"Only GET is supported, and only POST for /batch.\"}", date, true)
-        false
+priv fn json_response(status: u16, move out: std.bytes.Bytes) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json",
+        headers: "",
+        body: http.Body.Bytes(out.into_vec()),
+    }
+}
+
+priv fn json_message_response(status: u16, s: str) -> http.Response {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 24)
+    message(mut out, s)
+    json_response(status, move out)
+}
+
+/// HTTP exchange layer running on the `io_uring` (or `Poll`) reactor.
+/// Rejects oversized targets / wrong methods / unknown paths inline; offloads all geocoding routes
+/// to `http.WorkerPool` for work-stealing execution across cores.
+priv fn register_routes(mut b: http.RouterBuilder, get_plan: http.BodyPlan, batch_plan: http.BodyPlan) fails { http.RouteConflict } {
+    b.add_with_plan(http.Method.Get, "/api", ROUTE_API, get_plan)?
+    b.add_with_plan(http.Method.Get, "/api/", ROUTE_API_SLASH, get_plan)?
+    b.add_with_plan(http.Method.Get, "/autocomplete", ROUTE_AUTOCOMPLETE, get_plan)?
+    b.add_with_plan(http.Method.Get, "/geocode", ROUTE_GEOCODE, get_plan)?
+    b.add_with_plan(http.Method.Get, "/structured", ROUTE_STRUCTURED, get_plan)?
+    b.add_with_plan(http.Method.Get, "/reverse", ROUTE_REVERSE, get_plan)?
+    b.add_with_plan(http.Method.Get, "/reverse/", ROUTE_REVERSE_SLASH, get_plan)?
+    b.add_with_plan(http.Method.Post, "/batch", ROUTE_BATCH, batch_plan)?
+    b.add_with_plan(http.Method.Get, "/status", ROUTE_STATUS, get_plan)?
+}
+
+priv fn check_request_head(req: http.Request) -> http.ExchangeHeadVerdict {
+    if req.head().target.len.to_u64() > LONGEST_TARGET {
+        return .Reply(json_message_response(414, "The request is too long."))
+    }
+    .Proceed
+}
+
+priv layer CapillaryExchange: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b, http.BodyPlan.Worker {}, http.BodyPlan.Worker { max_bytes: .Some(capillary.batch.LONGEST) })?
     }
 
-    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        held.with { mut l =>
-            let target = rx[req.head.target.off..req.head.target.off + req.head.target.len]
-            let status = if req.head.method is .Post { answer_batch(mut l, target, rx[req.body.off..req.body.off + req.body.len]) } else { answer(mut l, target) }
-            http.write_bytes_response(mut tx, status, "application/json", l.body, date, close)
-        }
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        check_request_head(req)
     }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 405 {
+            return .Reply(json_message_response(405, "Only GET is supported, and only POST for /batch."))
+        }
+        .Reply(json_message_response(404, "Not found."))
+    }
+}
+
+priv fn dispatch_request(
+    mut h: Loop,
+    ram_d: Option<[u8]>,
+    meta: http.RequestMeta,
+    req: http.Request,
+    mut out: std.bytes.Bytes,
+) -> u16 needs { capillary.paging.Ahead } {
+    if meta.route_id == ROUTE_STATUS {
+        return if ram_d is .Some(d) { status_with_bytes(h.layout, h.blooms, h.sample, mut h.searcher, d, mut out) } else { write_status(mut h, mut out) }
+    }
+    let query = req.query()
+    let check_refused = h.has_refused.with { a => a.load(std.sync.Ordering.Relaxed) }
+    let need_target = meta.route_id == ROUTE_BATCH || h.record_pin is .Some(_) || check_refused
+    if !need_target {
+        let kind = if meta.route_id == ROUTE_REVERSE || meta.route_id == ROUTE_REVERSE_SLASH { capillary.params.Ask.Point }
+            else if meta.route_id == ROUTE_GEOCODE || meta.route_id == ROUTE_STRUCTURED { capillary.params.Ask.Address }
+            else { capillary.params.Ask.Typing }
+        return answer_kind_fast(mut h, ram_d, query, kind, mut out)
+    }
+    let path = req.path()
+    let target_buf = std.mem.replace(mut h.target_buf, std.bytes.Bytes.new())
+    target_buf.clear()
+    target_buf.push_bytes(path)
+    if req.head().target.len > req.head().path_len {
+        target_buf.push_byte('?')
+        target_buf.push_bytes(query)
+    }
+    let status = if meta.route_id == ROUTE_BATCH {
+        answer_batch(mut h, ram_d, target_buf.view_of(), req.body_bytes(), mut out)
+    } else {
+        let kind = if meta.route_id == ROUTE_REVERSE || meta.route_id == ROUTE_REVERSE_SLASH { capillary.params.Ask.Point }
+            else if meta.route_id == ROUTE_GEOCODE || meta.route_id == ROUTE_STRUCTURED { capillary.params.Ask.Address }
+            else { capillary.params.Ask.Typing }
+        answer_kind(mut h, ram_d, target_buf.view_of(), query, kind, mut out)
+    }
+    h.target_buf = move target_buf
+    status
+}
+
+/// Inline exchange layer for RAM-resident indexes: runs directly on each `SO_REUSEPORT` `io_uring`
+/// reactor thread with its own uncontended `Loop` and zero cross-thread hops, channel ops, or refcount bumps.
+priv layer CapillaryInlineExchange(
+    slot: std.sync.Mutex<Loop>,
+    ram: std.sync.Shared<Vec<u8>>,
+): http.Exchange needs { capillary.paging.Ahead } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b, http.BodyPlan.Discard, http.BodyPlan.Buffer { max_bytes: .Some(capillary.batch.LONGEST) })?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        check_request_head(req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 405 {
+            return .Reply(json_message_response(405, "Only GET is supported, and only POST for /batch."))
+        }
+        if meta.match_status == 404 {
+            return .Reply(json_message_response(404, "Not found."))
+        }
+        let out = std.bytes.Bytes.with_capacity(2048)
+        let status = ram.with { v =>
+            slot.with { mut h =>
+                dispatch_request(mut h, .Some(v.view_of()), meta, req, mut out)
+            }
+        }
+        .Reply(json_response(status, move out))
+    }
+}
+
+/// Worker-pool handler: borrows a pre-allocated `Loop` from `scratch`, answers against the index,
+/// and returns the `Loop` immediately for the next stolen request.
+priv layer CapillaryWorker(
+    scratch: std.sync.Shared<std.sync.Channel<Loop>>,
+): http.WorkerHandler needs { capillary.paging.Ahead } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let got: Result<Loop, std.sync.ChannelClosed> = scratch.with { ch => try ch.recv() }
+        let .Ok(h) = move got else {
+            return .Reply(json_message_response(503, "Server is stopping."))
+        }
+        let out = std.bytes.Bytes.with_capacity(2048)
+        let status = dispatch_request(mut h, .None, meta, req, mut out)
+        push_loop(scratch, move h)
+        .Reply(json_response(status, move out))
+    }
+}
+
+@derive(std.Json)
+priv struct MessageReply { message: str }
+
+@derive(std.Json)
+priv struct StatusReply {
+    status: str,
+    import_date: str,
+    version: str,
+    entries: u64,
+    houses: u64,
 }
 
 priv fn message(mut body: std.bytes.Bytes, s: str) {
     body.clear()
-    body.push_str("{\"message\":")
-    std.json.push_str_with(mut body, s, .{})
-    body.push_byte('}')
+    body.push_str(std.json.encode(MessageReply { message: s.clone() }))
 }
 
 /// Answers every address of a batch as if it had come alone, in one list.
-priv fn answer_batch(mut h: Loop, target: [u8], body: [u8]) -> u16 needs { capillary.paging.Ahead } {
+priv fn answer_batch(
+    mut h: Loop,
+    ram_d: Option<[u8]>,
+    target: [u8],
+    body: [u8],
+    mut out: std.bytes.Bytes,
+) -> u16 needs { capillary.paging.Ahead } {
     let cut = target.find_byte(0, target.len(), '?')
     let list = match try capillary.batch.targets(body, target[std.num.min(cut + 1, target.len())..target.len()]) {
         .Ok(list) => list,
         .Err(e) => {
-            count(h, BAD, 1)
-            message(mut h.body, match e {
+            if h.stats is .Some(m) { m.bad.inc() }
+            message(mut out, match e {
                 .Json => "The body must be a JSON list of addresses.",
                 .TooMany => "At most ${capillary.batch.MOST} addresses at once.",
                 .Item { number } => "Address $number must be a text or an object with the parts of an address.",
@@ -98,24 +314,30 @@ priv fn answer_batch(mut h: Loop, target: [u8], body: [u8]) -> u16 needs { capil
             return 400
         },
     }
-    let all = std.bytes.Bytes.new()
-    all.push_byte('[')
+    out.clear()
+    out.reserve(list.len() * 256)
+    let item_out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('[')
     for i in 0..list.len() {
-        if i > 0 { all.push_byte(',') }
+        if i > 0 { out.push_byte(',') }
         // One that is wrong has a message in its place.
-        let _ = answer(mut h, list[i])
-        all.push_bytes(h.body)
+        let _ = answer(mut h, ram_d, list[i], mut item_out)
+        out.push_bytes(item_out)
     }
-    all.push_byte(']')
-    h.body = move all
+    out.push_byte(']')
     200
 }
 
-/// Fills `h.body` and returns the HTTP status.
-priv fn answer(mut h: Loop, target: [u8]) -> u16 needs { capillary.paging.Ahead } {
-    h.body.clear()
+/// Fills `out` and returns the HTTP status (used by `--try` and `/batch` items).
+priv fn answer(
+    mut h: Loop,
+    ram_d: Option<[u8]>,
+    target: [u8],
+    mut out: std.bytes.Bytes,
+) -> u16 needs { capillary.paging.Ahead } {
+    out.clear()
     if target.len() > LONGEST_TARGET {
-        message(mut h.body, "The request is too long.")
+        message(mut out, "The request is too long.")
         return 414
     }
     let cut = target.find_byte(0, target.len(), '?')
@@ -124,117 +346,157 @@ priv fn answer(mut h: Loop, target: [u8]) -> u16 needs { capillary.paging.Ahead 
     let ask: Option<capillary.params.Ask> = if std.bytes.eq(path, b"/api") || std.bytes.eq(path, b"/api/") || std.bytes.eq(path, b"/autocomplete") { .Some(.Typing) }
         else if std.bytes.eq(path, b"/geocode") || std.bytes.eq(path, b"/structured") { .Some(.Address) }
         else if std.bytes.eq(path, b"/reverse") || std.bytes.eq(path, b"/reverse/") { .Some(.Point) } else { .None }
-    if std.bytes.eq(path, b"/status") { return write_status(mut h) }
+    if std.bytes.eq(path, b"/status") {
+        return if ram_d is .Some(d) { status_with_bytes(h.layout, h.blooms, h.sample, mut h.searcher, d, mut out) } else { write_status(mut h, mut out) }
+    }
     let .Some(kind) = ask else {
-        message(mut h.body, "Not found.")
+        message(mut out, "Not found.")
         return 404
     }
-    let is_reverse = kind == capillary.params.Ask.Point
-    let key = capillary.text.hash(target)
-    if is_refused(h.record, h.refused_at, key) {
-        count(h, REFUSED, 1)
-        message(mut h.body, "This request stopped the server before and is refused.")
-        return 503
+    answer_kind(mut h, ram_d, target, query, kind, mut out)
+}
+
+priv fn answer_kind_fast(
+    mut h: Loop,
+    ram_d: Option<[u8]>,
+    query: [u8],
+    kind: capillary.params.Ask,
+    mut out: std.bytes.Bytes,
+) -> u16 needs { capillary.paging.Ahead } {
+    out.clear()
+    if h.stats is .None {
+        return work(mut h, ram_d, query, kind, mut out)
     }
-    note(h.record, h.record_at, key, target)
+    let is_reverse = kind == capillary.params.Ask.Point
     let start = std.perf.now_ns()
-    let status = work(mut h, query, kind)
-    note(h.record, h.record_at, 0, b"")
+    let status = work(mut h, ram_d, query, kind, mut out)
     let took = std.perf.now_ns() - start
-    count(h, if is_reverse { REVERSES } else { SEARCHES }, 1)
-    if status != 200 { count(h, BAD, 1) } else if h.searcher.hits.is_empty() { count(h, EMPTY, 1) }
-    if status == 200 && !is_reverse && h.searcher.cut_short { count(h, INCOMPLETE, 1) }
-    count(h, TIME, took)
-    let step: u64 = 0
-    while step < STEPS_US.len() && took > STEPS_US[step] * 1000 { step += 1 }
-    count(h, STEPS + step, 1)
+    record_stats(h, is_reverse, status, h.searcher.hits.is_empty(), h.searcher.cut_short, took)
     status
 }
 
-priv fn count(h: Loop, what: u64, n: u64) {
-    let .Some(pin) = h.counters.try_pin() else { return }
-    let at = h.counters_at + what * 8
-    let _ = pin.store_u64_le(at, pin.load_u64_le(at) + n)
-    pin.release()
+priv fn answer_kind(
+    mut h: Loop,
+    ram_d: Option<[u8]>,
+    target: [u8],
+    query: [u8],
+    kind: capillary.params.Ask,
+    mut out: std.bytes.Bytes,
+) -> u16 needs { capillary.paging.Ahead } {
+    out.clear()
+    let is_reverse = kind == capillary.params.Ask.Point
+    let key = capillary.text.hash(target)
+    let check_refused = h.has_refused.with { a => a.load(std.sync.Ordering.Relaxed) }
+    if check_refused && is_refused(h.record_pin, h.refused_at, key) {
+        if h.stats is .Some(m) { m.refused.inc() }
+        message(mut out, "This request stopped the server before and is refused.")
+        return 503
+    }
+    note(h.record_pin, h.record_at, key, target)
+    if h.stats is .None {
+        let status = work(mut h, ram_d, query, kind, mut out)
+        note(h.record_pin, h.record_at, 0, b"")
+        return status
+    }
+    let start = std.perf.now_ns()
+    let status = work(mut h, ram_d, query, kind, mut out)
+    note(h.record_pin, h.record_at, 0, b"")
+    let took = std.perf.now_ns() - start
+    record_stats(h, is_reverse, status, h.searcher.hits.is_empty(), h.searcher.cut_short, took)
+    status
 }
 
-/// Writes the counters of all loops as a Prometheus text file. Numbers only, never what was searched.
-priv fn report(file: str, name: str, counters: std.SharedRwHandle, loops: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(pin) = counters.try_pin() else { return }
-    let sum: [u64; 24] = [0u64; 24]
-    for i in 0..loops { for k in 0..24 { sum[k] += pin.load_u64_le(i * COUNTERS + k * 8) } }
-    pin.release()
-    let out = std.bytes.Bytes.new()
-    let label = "process=\"$name\""
-    out.push_str("# TYPE capillary_requests_total counter\n")
-    out.push_str("capillary_requests_total{$label,path=\"api\"} ${sum[SEARCHES]}\n")
-    out.push_str("capillary_requests_total{$label,path=\"reverse\"} ${sum[REVERSES]}\n")
-    let names: [(view str, u64); 4] = [("bad_requests", BAD), ("refused", REFUSED), ("empty_results", EMPTY), ("incomplete_results", INCOMPLETE)]
-    for n in names { out.push_str("# TYPE capillary_${n.0}_total counter\ncapillary_${n.0}_total{$label} ${sum[n.1]}\n") }
-    out.push_str("# TYPE capillary_duration_seconds histogram\n")
-    let below: u64 = 0
-    for i in 0..STEPS_US.len() {
-        below += sum[STEPS + i]
-        out.push_str("capillary_duration_seconds_bucket{$label,le=\"${STEPS_US[i].to_f64() / 1_000_000.0}\"} $below\n")
+priv fn record_stats(h: Loop, is_reverse: bool, status: u16, empty: bool, cut_short: bool, took: u64) {
+    let .Some(m) = h.stats else { return }
+    if is_reverse { m.req_reverse.inc() } else { m.req_api.inc() }
+    if status != 200 {
+        m.bad.inc()
+    } else {
+        if empty { m.empty.inc() }
+        if !is_reverse && cut_short { m.incomplete.inc() }
     }
-    below += sum[STEPS + STEPS_US.len()]
-    out.push_str("capillary_duration_seconds_bucket{$label,le=\"+Inf\"} $below\n")
-    out.push_str("capillary_duration_seconds_sum{$label} ${sum[TIME].to_f64() / 1_000_000_000.0}\n")
-    out.push_str("capillary_duration_seconds_count{$label} $below\n")
+    m.duration.observe(took.to_f64() / 1_000_000_000.0)
+}
+
+/// Writes the Prometheus exposition file atomically. Numbers only, never what was searched.
+priv fn report(file: str, reg: metrics.Registry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = reg.export_prometheus()
     // `Fs.write` would make it private, but the collector runs as another user.
     let fd = std.sys.Fs.open("$file.part", std.sys.OpenHow.Truncate)?
     defer { std.sys.Fs.close(move fd) ?? () }
-    std.sys.Fs.write_all(fd, out)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
     std.sys.Fs.rename("$file.part", file)?
 }
 
-priv fn work(mut h: Loop, query: [u8], ask: capillary.params.Ask) -> u16 needs { capillary.paging.Ahead } {
-    let is_reverse = ask == capillary.params.Ask.Point
-    let params = try capillary.params.read(query, ask)
-    let p = match move params {
-        .Ok(p) => p,
-        .Err(e) => {
-            let text = match e {
-                .Unknown { name } => "Unknown query parameter '$name'.",
-                .Invalid { name } => "Invalid value for query parameter '$name'.",
-                .Missing { name } => "Missing query parameter '$name'.",
-            }
-            message(mut h.body, text)
-            return 400
-        },
-    }
-    if h.fault is .Some(word) { fail_on_purpose(word, p.query) }
-    if !h.searcher.fetcher.warm {
-        if h.counters.try_pin() is .Some(pin) {
-            if pin.load_u64_le(h.counters_at + WARMED_OFF) != 0 { h.searcher.fetcher.warm = true }
-            pin.release()
-        }
-    }
-    let db = capillary.index.Db { d: h.map.view_of(), l: h.layout }
-    if p.postcode.len() > 0 {
-        h.searcher.fetcher.begin(std.perf.now_ns())
-        h.searcher.cut_short = false
-        capillary.reply.postcode(db, capillary.postcode.find(db, p.postcode, p.request.countries[0], mut h.searcher.fetcher), mut h.body)
+priv fn work_with_bytes(
+    layout: capillary.index.Layout,
+    blooms: std.sync.Shared<capillary.index.Blooms>,
+    params: capillary.params.Params,
+    mut searcher: capillary.search.Searcher,
+    mut rev_scratch: capillary.reverse.Scratch,
+    d: [u8],
+    is_reverse: bool,
+    mut out: std.bytes.Bytes,
+) -> u16 needs { capillary.paging.Ahead } {
+    let db = capillary.index.Db { d, l: layout }
+    if params.postcode.len() > 0 {
+        if !searcher.fetcher.disabled { searcher.fetcher.begin(std.perf.now_ns()) }
+        searcher.cut_short = false
+        capillary.reply.postcode(db, capillary.postcode.find(db, params.postcode, params.request.countries[0], mut searcher.fetcher), mut out)
         return 200
     }
     if is_reverse {
-        h.searcher.fetcher.begin(std.perf.now_ns())
-        if p.request.near is .Some(point) {
-            capillary.reverse.nearest(db, point, p.request.limit, p.request.kinds, mut h.searcher.fetcher, mut h.searcher.hits)
+        if !searcher.fetcher.disabled { searcher.fetcher.begin(std.perf.now_ns()) }
+        if params.request.near is .Some(point) {
+            capillary.reverse.nearest_with(db, point, params.request, mut rev_scratch, mut searcher.fetcher, mut searcher.hits)
         }
     } else {
-        capillary.search.search(db, p.query, p.request, mut h.searcher)
+        blooms.with { b => capillary.search.search_with_blooms(db, b, params.query, params.request, mut searcher) }
     }
-    let cut_short = !is_reverse && h.searcher.cut_short
-    capillary.reply.features(db, h.searcher.hits, p.request.lang, cut_short, p.request.finished, mut h.searcher.fetcher, mut h.body)
-    h.searcher.tidy()
+    let cut_short = !is_reverse && searcher.cut_short
+    capillary.reply.features(db, searcher.hits, params.request.lang, cut_short, params.request.finished, mut searcher.fetcher, mut out, params.request.debug)
+    searcher.tidy()
     200
+}
+
+priv fn work(mut h: Loop, ram_d: Option<[u8]>, query: [u8], ask: capillary.params.Ask, mut out: std.bytes.Bytes) -> u16 needs { capillary.paging.Ahead } {
+    let is_reverse = ask == capillary.params.Ask.Point
+    let parsed = try capillary.params.read_into(query, ask, mut h.param_scratch, mut h.params)
+    if parsed is .Err(e) {
+        let text = match e {
+            .Unknown { name } => "Unknown query parameter '$name'.",
+            .Invalid { name } => "Invalid value for query parameter '$name'.",
+            .Missing { name } => "Missing query parameter '$name'.",
+        }
+        message(mut out, text)
+        return 400
+    }
+    if h.fault is .Some(word) { fail_on_purpose(word, h.params.query) }
+    if !h.searcher.fetcher.disabled {
+        let is_warmed = h.warmed.with { a => a.load(std.sync.Ordering.Acquire) }
+        if is_warmed {
+            h.searcher.fetcher.disable()
+        } else {
+            let _ = h.req_count.with { a => a.fetch_add(1, std.sync.Ordering.Relaxed) }
+        }
+    }
+    if ram_d is .Some(d) {
+        return work_with_bytes(h.layout, h.blooms, h.params, mut h.searcher, mut h.rev_scratch, d, is_reverse, mut out)
+    }
+    match h.backing {
+        .Ram { bytes } => {
+            let b_ref = bytes.share()
+            defer { std.sync.Shared.release(move b_ref) }
+            b_ref.with { v => work_with_bytes(h.layout, h.blooms, h.params, mut h.searcher, mut h.rev_scratch, v.view_of(), is_reverse, mut out) }
+        },
+        .Disk { map } => work_with_bytes(h.layout, h.blooms, h.params, mut h.searcher, mut h.rev_scratch, map.view_of(), is_reverse, mut out),
+    }
 }
 
 /// Only for tests of the restart: a checked overflow, like a real mistake in the code, or an endless loop.
 @inline(never)
 priv fn fail_on_purpose(fault: str, query: [u8]) {
-    let text = std.bytes.of_str(fault).view_of()
+    let text: [u8] = fault
     let colon = text.find_byte(0, text.len(), ':')
     if colon == text.len() || !std.bytes.eq(text[colon + 1..text.len()], query) { return }
     let n = query.len()
@@ -243,52 +505,71 @@ priv fn fail_on_purpose(fault: str, query: [u8]) {
     let _ = (x + n.black_box()).black_box()
 }
 
-/// Says "Ok" only after a real search worked.
-priv fn write_status(mut h: Loop) -> u16 needs { capillary.paging.Ahead } {
-    let db = capillary.index.Db { d: h.map.view_of(), l: h.layout }
-    let sample = db.term(h.sample)
-    capillary.search.search(db, sample, capillary.search.Request { limit: 1 }, mut h.searcher)
-    let ok = !h.searcher.hits.is_empty()
-    h.body.push_str("{\"status\":\"")
-    h.body.push_str(if ok { "Ok" } else { "Error" })
-    h.body.push_str("\",\"import_date\":\"")
-    h.body.push_bytes(capillary.index.data_date(db.d))
-    h.body.push_str("\",\"version\":\"")
-    h.body.push_str(VERSION)
-    h.body.push_str("\",\"entries\":")
-    h.body.push_u64(db.l.docs)
-    h.body.push_str(",\"houses\":")
-    h.body.push_u64(db.l.houses)
-    h.body.push_byte('}')
+priv fn status_with_bytes(
+    layout: capillary.index.Layout,
+    blooms: std.sync.Shared<capillary.index.Blooms>,
+    sample_id: u32,
+    mut searcher: capillary.search.Searcher,
+    d: [u8],
+    mut out: std.bytes.Bytes,
+) -> u16 needs { capillary.paging.Ahead } {
+    let db = capillary.index.Db { d, l: layout }
+    let sample = db.term(sample_id)
+    blooms.with { b => capillary.search.search_with_blooms(db, b, sample, capillary.search.Request { limit: 1 }, mut searcher) }
+    let ok = !searcher.hits.is_empty()
+    searcher.tidy()
+    let reply = StatusReply {
+        status: if ok { "Ok" } else { "Error" },
+        import_date: std.bytes.to_str(capillary.index.data_date(db.d)) ?? "",
+        version: VERSION,
+        entries: db.l.docs,
+        houses: db.l.houses,
+    }
+    out.push_str(std.json.encode(reply))
     if ok { 200 } else { 500 }
 }
 
-/// Writes the request into this loop's record. It is plain memory backed by a file, so it survives a
-/// crash of the process and costs no system call.
-priv fn note(record: std.SharedRwHandle, at: u64, key: u64, target: [u8]) {
-    let .Some(pin) = record.try_pin() else { return }
+/// Says "Ok" only after a real search worked.
+priv fn write_status(mut h: Loop, mut out: std.bytes.Bytes) -> u16 needs { capillary.paging.Ahead } {
+    match h.backing {
+        .Ram { bytes } => {
+            let b_ref = bytes.share()
+            defer { std.sync.Shared.release(move b_ref) }
+            b_ref.with { v => status_with_bytes(h.layout, h.blooms, h.sample, mut h.searcher, v.view_of(), mut out) }
+        },
+        .Disk { map } => status_with_bytes(h.layout, h.blooms, h.sample, mut h.searcher, map.view_of(), mut out),
+    }
+}
+
+/// Writes the request into this worker's record. It is plain memory backed by a file, so it survives
+/// a crash of the process and costs no system call.
+@overflow(wrap)
+priv fn note(pin_opt: Option<std.SharedRwPin>, at: u64, key: u64, target: [u8]) {
+    let .Some(pin) = pin_opt else { return }
     if key != 0 {
         let n = std.num.min(target.len(), LONGEST_TARGET)
         let _ = pin.store_u64_le(at + 8, n)
         let i: u64 = 0
-        while i < n {
-            let word: u64 = 0
-            for k in 0..8 { if i + k < n { word |= target[i + k].to_u64() << (k * 8) } }
-            let _ = pin.store_u64_le(at + TEXT_AT + i, word)
+        while i + 8 <= n {
+            let _ = pin.store_u64_le(at + TEXT_AT + i, std.bytes.load_u64_le(target, i))
             i += 8
+        }
+        if i < n {
+            let word: u64 = 0
+            for k in 0..n - i { word |= target[i + k].to_u64() << (k * 8) }
+            let _ = pin.store_u64_le(at + TEXT_AT + i, word)
         }
     }
     let _ = pin.store_u64_le(at + 16, pin.load_u64_le(at + 16) + 1)
     let _ = pin.store_u64_le(at, key)
-    pin.release()
 }
 
-priv fn is_refused(record: std.SharedRwHandle, at: u64, key: u64) -> bool {
-    let .Some(pin) = record.try_pin() else { return false }
-    let found = false
-    for i in 0..std.num.min(pin.load_u64_le(at), MOST_REFUSED) { if pin.load_u64_le(at + 8 + i * 8) == key { found = true } }
-    pin.release()
-    found
+priv fn is_refused(pin_opt: Option<std.SharedRwPin>, at: u64, key: u64) -> bool {
+    let .Some(pin) = pin_opt else { return false }
+    for i in 0..std.num.min(pin.load_u64_le(at), MOST_REFUSED) {
+        if pin.load_u64_le(at + 8 + i * 8) == key { return true }
+    }
+    false
 }
 
 /// Requests this process was working on when it ended, as text.
@@ -340,6 +621,7 @@ priv fn learn_from_crash(list: str, build: str, name: str, record: [u8], path: s
 }
 
 /// The trial itself could not run, so nobody is guilty and nobody is cleared.
+@derive(Copy)
 priv struct NoTrial { code: u8 }
 
 /// Whether the request ends well when it is alone. Guilty is a trap, a signal or a request that never ends.
@@ -374,7 +656,6 @@ priv fn lines(list: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     n
 }
 
-/// The list belongs to one program and one index: they are its first line.
 priv fn same_build(list: str, build: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = read_list(list)?
     if text.is_empty() { return false }
@@ -386,16 +667,17 @@ priv fn same_build(list: str, build: str) -> bool needs { std.sys.Fs } fails { s
 priv fn listed(list: str, target: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = read_list(list)?
     let at: u64 = 0
+    let want = std.bytes.of_str(target)
     while at < text.len() {
         let start = at
         let end = std.bytes.next_line(text, mut at)
-        if std.bytes.eq(text.view_of()[start..end], std.bytes.of_str(target)) { return true }
+        if std.bytes.eq(text.view_of()[start..end], want) { return true }
     }
     false
 }
 
-/// Copies the hashes of all refused requests to where the loops read them. Returns the list's length.
-priv fn load_refused(list: str, record: std.SharedRwHandle, record_at: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio }
+/// Reads the refused requests into the shared record, as hashes. Returns the length of the file.
+priv fn load_refused(list: str, record: std.SharedRwHandle, record_at: u64) -> u64 needs { std.sys.Fs }
     fails { std.sys.IoError }
 {
     let text = read_list(list)?
@@ -418,30 +700,41 @@ priv fn load_refused(list: str, record: std.SharedRwHandle, record_at: u64) -> u
 }
 
 /// Waits for the end. Meanwhile it takes over what the other process refuses, and ends this process if
-/// a loop hangs: the restart then finds out why.
-priv fn watch(list: str, warmed_file: str, name: str, metrics: str, counts: std.SharedRwHandle, record: std.SharedRwHandle, loops: u64, seen: u64, signals: std.sys.SignalWatcher, failed: std.sync.Atomic<bool>)
+/// a worker hangs: the restart then finds out why.
+priv struct ServerPaths {
+    index: str,
+    refused: str,
+    warmed: str,
+    name: str,
+    metrics: str,
+}
+
+priv fn watch_signals(paths: ServerPaths, reg: metrics.Registry, record: std.SharedRwHandle, has_refused: std.sync.Shared<std.sync.Atomic<bool>>, warmed: std.sync.Shared<std.sync.Atomic<bool>>, loops: u64, seen: u64, signals: std.sys.SignalWatcher, failed: std.sync.Atomic<bool>)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process } fails { std.sys.IoError }
 {
     let length = seen
     let counters: Vec<u64> = Vec.filled(loops, 0u64)
     let since: Vec<u64> = Vec.filled(loops, std.perf.now_ns())
     let reported: u64 = 0
-    let warm_noted = false
+    let warm_noted = warmed.with { a => a.load(std.sync.Ordering.Acquire) }
     while !failed.load(std.sync.Ordering.Acquire) {
-        if !warm_noted && (std.sys.Fs.exists(warmed_file) ?? false) {
-            if counts.try_pin() is .Some(pin) {
-                for i in 0..loops { let _ = pin.store_u64_le(i * COUNTERS + WARMED_OFF, 1) }
-                pin.release()
-                warm_noted = true
-            }
+        if !warm_noted && (std.sys.Fs.exists(paths.warmed) ?? false) {
+            warmed.with { a => a.store(true, std.sync.Ordering.Release) }
+            warm_noted = true
         }
         if reported == 0 || std.perf.now_ns() - reported > REPORT_NS {
-            // A full disk must not end the service. The monitoring sees that the file is old.
-            report(metrics, name, counts, loops) catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("server $name: $path: $kind") }
+            report(paths.metrics, reg) catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("server ${paths.name}: $path: $kind") }
             reported = std.perf.now_ns()
         }
         if (std.sys.Signals.wait(signals, .Some(500_000_000)) ?? .None) is .Some(_) { return }
-        if read_list(list)?.len() != length { length = load_refused(list, record, loops * RECORD)? }
+        let cur_len = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(paths.refused)) {
+            .Ok(st) => st.len,
+            .Err(_) => 0,
+        }
+        if cur_len != length {
+            length = load_refused(paths.refused, record, loops * RECORD)?
+            has_refused.with { a => a.store(length > 0, std.sync.Ordering.Release) }
+        }
         let .Some(pin) = record.try_pin() else { continue }
         let hangs = false
         for i in 0..loops {
@@ -455,29 +748,49 @@ priv fn watch(list: str, warmed_file: str, name: str, metrics: str, counts: std.
         }
         pin.release()
         if hangs {
-            std.sys.Stdio.eprintln("server $name: a request does not end; stopping")
+            std.sys.Stdio.eprintln("server ${paths.name}: a request does not end; stopping")
             std.sys.Process.exit(102)
         }
     }
+}
+
+priv fn close_backing(move b: IndexBacking) {
+    match move b {
+        .Ram { bytes } => std.sync.Shared.release(move bytes),
+        .Disk { map } => map.close() ?? (),
+    }
+}
+
+priv fn push_loop(scratch: std.sync.Shared<std.sync.Channel<Loop>>, move h: Loop) {
+    let slot: Option<Loop> = .Some(move h)
+    scratch.with { ch =>
+        if std.mem.replace(mut slot, .None) is .Some(item) {
+            match ch.try_send(move item) {
+                .Ok(()) => (),
+                .Err(.Full { item: ret }) | .Err(.Closed { item: ret }) => close_loop(move ret),
+            }
+        }
+    }
+    if move slot is .Some(left) { close_loop(move left) }
+}
+
+priv fn close_loop(move h: Loop) {
+    let Loop { backing, blooms, has_refused, warmed, req_count, record_pin, stats, .. } = move h
+    if move record_pin is .Some(pin) { pin.release() }
+    if move stats is .Some(m) { m.close() }
+    std.sync.Shared.release(move blooms)
+    std.sync.Shared.release_atomic(move has_refused)
+    std.sync.Shared.release_atomic(move warmed)
+    std.sync.Shared.release_atomic(move req_count)
+    close_backing(move backing)
 }
 
 /// Answers one request without a network. Used to try a suspect after a crash.
 priv fn try_one(path: str, target: str, fault: Option<str>) -> u8 needs { capillary.paging.Ahead, std.sys.Fs }
     fails { std.sys.IoError, capillary.index.BadIndex }
 {
-    let h = open_loop(path, std.SharedRwHandle.empty(), 0, 0, std.SharedRwHandle.empty(), 0, fault)?
-    let status = answer(mut h, std.bytes.of_str(target))
-    let Loop { map, .. } = move h
-    map.close() ?? ()
-    if status < 600 { 0 } else { 1 }
-}
-
-priv fn open_loop(path: str, record: std.SharedRwHandle, record_at: u64, refused_at: u64, counters: std.SharedRwHandle, counters_at: u64, fault: Option<str>) -> Loop
-    needs { capillary.paging.Ahead, std.sys.Fs } fails { std.sys.IoError, capillary.index.BadIndex }
-{
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
-    // The search says itself what it will need. Whatever it did not say is loaded page by page, without its surroundings.
-    map.advise(std.MmapAdvice.Random) ?? ()
+    map.advise(std.sys.AccessAdvice.Random) ?? ()
     let layout = match try capillary.index.read_layout(map.view_of()) {
         .Ok(l) => l,
         .Err(e) => {
@@ -485,18 +798,19 @@ priv fn open_loop(path: str, record: std.SharedRwHandle, record_at: u64, refused
             fail e
         },
     }
-    // The guides are small and every search needs them.
-    let fetcher = capillary.paging.Fetcher.new()
-    for i in 0..capillary.index.GUIDES { fetcher.fetch(map.view_of(), layout.spans[i].at, layout.spans[i].len) }
-    let sample = sample_term(capillary.index.Db { d: map.view_of(), l: layout })
-    Loop {
-        map: move map, layout, sample, searcher: capillary.search.Searcher.new(), body: std.bytes.Bytes.with_capacity(65536),
-        record, record_at, refused_at, counters, counters_at, fault: fault.clone(),
-    }
+    let db = capillary.index.Db { d: map.view_of(), l: layout }
+    let blooms = std.sync.Shared.new(capillary.index.Blooms.from_db(db))
+    let sample = sample_term(db)
+    let has_refused = std.sync.Shared.new_atomic(false)
+    let warmed = std.sync.Shared.new_atomic(false)
+    let req_count = std.sync.Shared.new_atomic(0u64)
+    let h = make_loop(IndexBacking.Disk { map: move map }, move blooms, move has_refused, move warmed, move req_count, layout, sample, std.SharedRwHandle.empty(), 0, 0, .None, fault, false)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let status = answer(mut h, .None, target, mut out)
+    close_loop(move h)
+    if status < 600 { 0 } else { 1 }
 }
 
-/// A term in the middle of the list that some entry has in its name; others occur only in areas. The search
-/// must find something for it: "oel" would be read as "ol".
 priv fn sample_term(db: capillary.index.Db) -> u32 needs { capillary.paging.Ahead } {
     let middle = (db.l.terms / 2).to_u32()
     let searcher = capillary.search.Searcher.new()
@@ -508,7 +822,7 @@ priv fn sample_term(db: capillary.index.Db) -> u32 needs { capillary.paging.Ahea
             if !searcher.hits.is_empty() { return t }
         }
     }
-    middle
+    0
 }
 
 /// Computes 80% of the smaller of cgroup v2 `memory.max` and host `MemTotal`. Returns 0 if unreadable.
@@ -541,33 +855,22 @@ priv fn memory_budget() -> u64 needs { std.sys.Fs } {
     (limit / 5) * 4
 }
 
-priv fn total_requests(counters: std.SharedRwHandle, loops: u64) -> u64 {
-    let .Some(pin) = counters.try_pin() else { return 0 }
-    let sum: u64 = 0
-    for i in 0..loops {
-        sum += pin.load_u64_le(i * COUNTERS + SEARCHES * 8) + pin.load_u64_le(i * COUNTERS + REVERSES * 8)
-    }
-    pin.release()
-    sum
-}
-
 /// Submits a byte range to OS page-cache readahead (`MADV_WILLNEED`) in 512 KiB chunks without faulting
-/// `server a`'s page tables (avoiding `mmap_lock` and CPU contention with live worker loops).
-/// Yields briefly under heavy bursts (>= 2 requests/chunk on this process) so cold-start bursts keep NVMe headroom.
-priv fn warm_span(d: [u8], at: u64, len: u64, budget: u64, counters: std.SharedRwHandle, loops: u64, mut prev_reqs: u64, mut warmed: u64) needs { capillary.paging.Ahead, std.sys.Clock } {
-    if len == 0 || at >= d.len() || warmed >= budget { return }
+/// worker page tables. Yields briefly under active bursts (>= 2 requests/chunk) so cold-start bursts keep NVMe headroom.
+priv fn warm_span(d: [u8], at: u64, len: u64, budget: u64, req_count: std.sync.Shared<std.sync.Atomic<u64>>, mut prev_reqs: u64, mut warmed_bytes: u64) needs { capillary.paging.Ahead, std.sys.Clock } {
+    if len == 0 || at >= d.len() || warmed_bytes >= budget { return }
     let end = std.num.min(at + len, d.len())
     let p = at / 4096 * 4096
     let step: u64 = 512 * 1024
-    while p < end && warmed < budget && !std.tasks.scope_cancelled() {
+    while p < end && warmed_bytes < budget && !std.tasks.scope_cancelled() {
         let hi = std.num.min(p + step, end)
-        let allowed = budget - warmed
+        let allowed = budget - warmed_bytes
         if hi - p > allowed { hi = p + allowed }
         let page_hi = std.num.min((hi + 4095) / 4096 * 4096, d.len())
         if page_hi > p { capillary.paging.Ahead.load(d[p..page_hi]) }
-        warmed += hi - p
+        warmed_bytes += hi - p
         p = hi
-        let cur_reqs = total_requests(counters, loops)
+        let cur_reqs = req_count.with { a => a.load(std.sync.Ordering.Relaxed) }
         let delta = cur_reqs.saturating_sub(prev_reqs)
         prev_reqs = cur_reqs
         if delta >= 2 {
@@ -587,68 +890,308 @@ priv fn verify_warm(d: [u8]) {
     let _ = sum.black_box()
 }
 
-/// Background warmer for high-RAM hosts (≥ 8 GiB): streams hot index sections into page cache
-/// in priority order without blocking startup or thrashing tight-RAM containers.
-/// If the entire index fits within `budget` and warming completes, writes `warmed_file` so all loops
-/// can disable redundant `madvise` syscalls.
-priv fn warm_background(path: str, budget: u64, warmed_file: str, counters: std.SharedRwHandle, loops: u64) needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Clock } {
+/// Background warmer for high-RAM hosts (>= 8 GiB) serving disk-backed indexes (> 2 GiB): streams hot index
+/// sections into page cache in priority order without blocking startup or thrashing tight-RAM containers.
+priv fn warm_background(path: str, budget: u64, warmed_file: str, warmed: std.sync.Shared<std.sync.Atomic<bool>>, req_count: std.sync.Shared<std.sync.Atomic<u64>>) needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Clock } {
     let .Ok(map) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) else { return }
     defer { map.close() ?? () }
     let .Ok(layout) = try capillary.index.read_layout(map.view_of()) else { return }
     let d = map.view_of()
-    let warmed: u64 = 0
-    let prev_reqs = total_requests(counters, loops)
-    // 1. Hot search structures first (guides, standings, terms, house-number lists, typos, areas, postings, cells).
-    for i in 0..capillary.index.GUIDES { warm_span(d, layout.spans[i].at, layout.spans[i].len, budget, counters, loops, mut prev_reqs, mut warmed) }
+    let warmed_bytes: u64 = 0
+    let prev_reqs = req_count.with { a => a.load(std.sync.Ordering.Relaxed) }
+    for i in 0..capillary.index.GUIDES { warm_span(d, layout.spans[i].at, layout.spans[i].len, budget, req_count, mut prev_reqs, mut warmed_bytes) }
     for sec in [
-        capillary.index.STANDINGS, capillary.index.TERMS, capillary.index.NUMBER_DOCS,
-        capillary.index.TYPOS, capillary.index.AREA_RANGES, capillary.index.POSTINGS,
-        capillary.index.CELLS, capillary.index.DOC_CELLS, capillary.index.OWN_STREETS,
+        capillary.index.NUMBER_AT, capillary.index.STREET_CELL_GUIDE, capillary.index.STREET_DOCS, capillary.index.STREET_GEOM_AT,
+        capillary.index.STANDING_RAW, capillary.index.PLACES, capillary.index.TERMS, capillary.index.NUMBER_DOCS,
+        capillary.index.FAMOUS_TYPOS, capillary.index.TYPOS, capillary.index.AREA_RANGES, capillary.index.POSTINGS,
+        capillary.index.CELLS, capillary.index.DOC_CELLS, capillary.index.STREET_CELLS, capillary.index.STREET_GEOM,
+        capillary.index.OWN_STREETS,
     ] {
-        warm_span(d, layout.spans[sec].at, layout.spans[sec].len, budget, counters, loops, mut prev_reqs, mut warmed)
+        warm_span(d, layout.spans[sec].at, layout.spans[sec].len, budget, req_count, mut prev_reqs, mut warmed_bytes)
     }
-    // 2. Inline entries and houses if RAM budget still has room (e.g. 16–32 GiB servers).
     let first_sec = d.len()
     for i in 0..capillary.index.SECTIONS {
         if layout.spans[i].len > 0 && layout.spans[i].at < first_sec { first_sec = layout.spans[i].at }
     }
     if first_sec > capillary.index.HEADER {
-        warm_span(d, capillary.index.HEADER, first_sec - capillary.index.HEADER, budget, counters, loops, mut prev_reqs, mut warmed)
+        warm_span(d, capillary.index.HEADER, first_sec - capillary.index.HEADER, budget, req_count, mut prev_reqs, mut warmed_bytes)
     }
     if !std.tasks.scope_cancelled() && budget >= d.len() {
         verify_warm(d)
-        if !std.tasks.scope_cancelled() { std.sys.Fs.write(warmed_file, b"1") ?? () }
+        if !std.tasks.scope_cancelled() {
+            warmed.with { a => a.store(true, std.sync.Ordering.Release) }
+            std.sys.Fs.write(warmed_file, b"1") ?? ()
+        }
     }
 }
 
-priv fn run_loop(path: str, port: u16, record: std.SharedRwHandle, record_at: u64, refused_at: u64, counters: std.SharedRwHandle, counters_at: u64, fault: Option<str>)
-    needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, capillary.index.BadIndex }
-{
-    let h = open_loop(path, record, record_at, refused_at, counters, counters_at, fault)?
-    let held = std.sync.Mutex.new(move h)
-    let result = try { provide { Handling(held) } { listen(port)? } }
-    let Loop { map, .. } = std.sync.Mutex.into_inner(move held)
-    map.close() ?? ()
-    result?
+priv fn make_loop(
+    move backing: IndexBacking,
+    move blooms: std.sync.Shared<capillary.index.Blooms>,
+    move has_refused: std.sync.Shared<std.sync.Atomic<bool>>,
+    move warmed: std.sync.Shared<std.sync.Atomic<bool>>,
+    move req_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    layout: capillary.index.Layout,
+    sample: u32,
+    record: std.SharedRwHandle,
+    record_at: u64,
+    refused_at: u64,
+    move stats: Option<ServerMetrics>,
+    fault: Option<str>,
+    in_ram: bool,
+) -> Loop {
+    let searcher = capillary.search.Searcher.new()
+    if in_ram { searcher.fetcher = capillary.paging.Fetcher.disabled() }
+    Loop {
+        backing: move backing,
+        blooms: move blooms,
+        has_refused: move has_refused,
+        warmed: move warmed,
+        req_count: move req_count,
+        layout,
+        searcher,
+        rev_scratch: capillary.reverse.Scratch.new(),
+        params: capillary.params.Params.new(),
+        param_scratch: capillary.params.Scratch.new(),
+        target_buf: std.bytes.Bytes.with_capacity(256),
+        record_pin: record.try_pin(),
+        record_at,
+        refused_at,
+        stats: move stats,
+        sample,
+        fault: fault.clone(),
+    }
 }
 
-/// The same as `http.serve_handler`, for a layer.
-priv fn listen(port: u16) needs { http.ConnHandler, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let listener = http.listen_reuseport_on(http.ANY_ADDR, port)?
-    defer { std.sys.Net.close(move listener) ?? () }
-    std.sys.Net.set_nonblocking(listener, true)?
-    let raw = listener.borrow().raw_fd()
-    let sockets = http.SocketTransport { listener: raw }
-    let reactor = http.Reactor.open(http.Config { max_body: capillary.batch.LONGEST }, raw, 4096)?
-    defer reactor.close_sockets(sockets)
-    let date = http.DateCache.new()
-    let ms = std.sys.Clock.now() / 1_000_000
-    while !std.tasks.scope_cancelled() {
-        reactor.wait(ms)?
-        let now = date.now()
-        reactor.dispatch_handler_service_sockets(sockets, now)?
-        ms = now.ms
+/// Runs one `SO_REUSEPORT` `io_uring` reactor paired with its own `WorkerPool`, sharing the
+/// process-wide `scratch` loop channel and index buffer.
+priv fn run_shard(
+    scratch: std.sync.Shared<std.sync.Channel<Loop>>,
+    port: u16,
+    shard_workers: u64,
+    name: str,
+    handles: std.sync.Mutex<Vec<http.ServerHandle>>,
+    failed: std.sync.Atomic<bool>,
+) needs { capillary.paging.Ahead, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let max_in_flight = std.num.max(shard_workers * 32, 256)
+    let pool = match try http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight, retry_after_secs: .Some(1) },
+        workers: shard_workers,
+    }) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("server $name: worker pool limit exceeded for $shard_workers workers")
+            failed.store(true, std.sync.Ordering.Release)
+            return
+        },
     }
+    defer pool.release()
+
+    try {
+        let (srv, srv_handle) = bind_and_register(port, handles)?
+        defer srv_handle.release()
+        scope {
+            let t_pool: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let w_scratch = scratch.share()
+                defer { std.sync.Shared.release_with<std.sync.Channel<Loop>>(move w_scratch) { move ch => ch.close_drain { move h => close_loop(move h) } } }
+                provide { http.SseHub.None, CapillaryWorker(w_scratch) } {
+                    pool.run()
+                }
+            }
+            provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, http.WorkerLane.FromPool(pool), CapillaryExchange } {
+                run_bound_server(move srv, name, failed)
+            }
+            pool.close()
+            std.tasks.Task.join_ok(move t_pool)
+        }
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            std.sys.Stdio.eprintln("server $name: $p: $kind")
+            failed.store(true, std.sync.Ordering.Release)
+        },
+    }
+}
+
+priv fn bind_and_register(
+    port: u16,
+    handles: std.sync.Mutex<Vec<http.ServerHandle>>,
+) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    let (srv, srv_handle) = http.BoundServer.bind(http.ServerConfig {
+        addr: http.ANY_ADDR,
+        port,
+        reuseport: true,
+        config: http.Config { max_body: capillary.batch.LONGEST },
+        max_conns: 4096,
+        drain_ms: 4_000,
+    })?
+    let reg_slot: Option<http.ServerHandle> = .Some(srv_handle.share())
+    handles.with { mut hs =>
+        if std.mem.replace(mut reg_slot, .None) is .Some(sh) { hs.push_linear(move sh) }
+    }
+    if move reg_slot is .Some(sh) { sh.release() }
+    (move srv, move srv_handle)
+}
+
+priv fn run_bound_server(
+    move srv: http.BoundServer,
+    name: str,
+    failed: std.sync.Atomic<bool>,
+) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Exchange, http.SseHub, http.PipeLane, http.Ticker, http.WorkerLane } {
+    try {
+        srv.run()?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            std.sys.Stdio.eprintln("server $name: $p: $kind")
+            failed.store(true, std.sync.Ordering.Release)
+        },
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+            std.sys.Stdio.eprintln("server $name: route conflict")
+            failed.store(true, std.sync.Ordering.Release)
+        },
+    }
+}
+
+priv fn run_ram_reactor(
+    slot: std.sync.Mutex<Loop>,
+    ram: std.sync.Shared<Vec<u8>>,
+    port: u16,
+    name: str,
+    handles: std.sync.Mutex<Vec<http.ServerHandle>>,
+    failed: std.sync.Atomic<bool>,
+) needs { capillary.paging.Ahead, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let (srv, srv_handle) = bind_and_register(port, handles)?
+        defer srv_handle.release()
+        provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, http.WorkerLane.None, CapillaryInlineExchange(slot, ram) } {
+            run_bound_server(move srv, name, failed)
+        }
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            std.sys.Stdio.eprintln("server $name: $p: $kind")
+            failed.store(true, std.sync.Ordering.Release)
+        },
+    }
+}
+
+/// Runs one inline `SO_REUSEPORT` `io_uring` reactor shard for a RAM-resident index.
+priv fn run_ram_shard(
+    move h: Loop,
+    port: u16,
+    name: str,
+    handles: std.sync.Mutex<Vec<http.ServerHandle>>,
+    failed: std.sync.Atomic<bool>,
+) needs { capillary.paging.Ahead, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ram = match h.backing {
+        .Ram { bytes } => bytes.share(),
+        .Disk { .. } => std.sync.Shared.new<Vec<u8>>([]),
+    }
+    let slot = std.sync.Mutex.new<Loop>(move h)
+    defer {
+        let inner = std.sync.Mutex.into_inner(move slot)
+        close_loop(move inner)
+        std.sync.Shared.release(move ram)
+    }
+    run_ram_reactor(slot, ram, port, name, handles, failed)
+}
+
+priv fn prefetch_guides(d: [u8], layout: capillary.index.Layout) needs { capillary.paging.Ahead } {
+    let pre = capillary.paging.Fetcher.new()
+    for i in 0..capillary.index.GUIDES { pre.fetch(d, layout.spans[i].at, layout.spans[i].len) }
+    for sec in [capillary.index.NUMBER_AT, capillary.index.STREET_CELL_GUIDE, capillary.index.STREET_DOCS, capillary.index.STREET_GEOM_AT] {
+        pre.fetch(d, layout.spans[sec].at, layout.spans[sec].len)
+    }
+}
+
+priv fn is_primary_server(name: str) -> bool {
+    name == "a" || name == "1" || name == "main"
+}
+
+priv fn serve_workers(
+    paths: ServerPaths,
+    has_refused: std.sync.Shared<std.sync.Atomic<bool>>,
+    warmed: std.sync.Shared<std.sync.Atomic<bool>>,
+    req_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    scratch: std.sync.Shared<std.sync.Channel<Loop>>,
+    in_ram: bool,
+    no_warm: bool,
+    port: u16,
+    workers: u64,
+    reg: metrics.Registry,
+    record: std.SharedRwHandle,
+    seen: u64,
+    signals: std.sys.SignalWatcher,
+) -> bool needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks } {
+    // RAM-resident indexes run `workers` thread-per-core SO_REUSEPORT io_uring reactors inline
+    // (zero worker-pool hops). Disk-backed indexes use 1-2 reactors paired with work-stealing pools.
+    let shards: u64 = if in_ram { workers } else if workers >= 6 { 2 } else { 1 }
+    let warm_budget = if !in_ram && !no_warm && is_primary_server(paths.name) { memory_budget() } else { 0 }
+    let failed = std.sync.Atomic.new<bool>(false)
+    let running = std.sync.Atomic.new<u64>(shards)
+    let handles = std.sync.Mutex.new<Vec<http.ServerHandle>>(Vec.new_linear<http.ServerHandle>())
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if warm_budget >= WARM_MIN_BUDGET {
+            let wt: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let w_warmed = warmed.share()
+                let w_reqs = req_count.share()
+                defer {
+                    std.sync.Shared.release_atomic(move w_warmed)
+                    std.sync.Shared.release_atomic(move w_reqs)
+                }
+                warm_background(paths.index, warm_budget, paths.warmed, w_warmed, w_reqs)
+            }
+            tasks.push_linear(move wt)
+        }
+        for s in 0..shards {
+            let sw = workers / shards + (if s < workers % shards { 1 } else { 0 })
+            let t: std.tasks.Task<(), std.tasks.NoError> = if in_ram {
+                fork {
+                    let s_scratch = scratch.share()
+                    let got_loop: Result<Loop, std.sync.ChannelClosed> = s_scratch.with { ch => try ch.recv() }
+                    std.sync.Shared.release_with<std.sync.Channel<Loop>>(move s_scratch) { move ch => ch.close_drain { move h => close_loop(move h) } }
+                    if move got_loop is .Ok(own_h) {
+                        run_ram_shard(move own_h, port, paths.name, handles, failed)
+                    }
+                    let _ = running.fetch_sub(1, std.sync.Ordering.AcqRel)
+                }
+            } else {
+                fork {
+                    let s_scratch = scratch.share()
+                    defer { std.sync.Shared.release_with<std.sync.Channel<Loop>>(move s_scratch) { move ch => ch.close_drain { move h => close_loop(move h) } } }
+                    run_shard(s_scratch, port, sw, paths.name, handles, failed)
+                    let _ = running.fetch_sub(1, std.sync.Ordering.AcqRel)
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        try { watch_signals(paths, reg, record, has_refused, warmed, workers, seen, signals, failed)? } catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("server ${paths.name}: $p: $kind")
+                failed.store(true, std.sync.Ordering.Release)
+            },
+        }
+        handles.with { hs => for h in hs { h.shutdown() } }
+        std.tasks.scope_token().cancel()
+        // A worker that hangs would keep the process alive for ever.
+        let stop = std.perf.now_ns() + STOPS_NS
+        while running.load(std.sync.Ordering.Acquire) > 0 {
+            if std.perf.now_ns() > stop {
+                std.sys.Stdio.eprintln("server ${paths.name}: a request does not end; stopping without it")
+                std.sys.Process.exit(102)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        }
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    let hs = std.sync.Mutex.into_inner(move handles)
+    Vec.drain_with(move hs) { move h => h.release() }
+    let _ = std.sync.Atomic.into_inner(move running)
+    std.sync.Atomic.into_inner(move failed)
 }
 
 pub fn main() -> u8 {
@@ -660,8 +1203,28 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("server: $path: $kind")
                 1
             },
+            u => cli.report(u),
         }
     }
+}
+
+@derive(cli.Command)
+@cli.Command(name: "capillary-server", version: "0.14.0", about: "HTTP geocoding server for Capillary .geo indexes")
+priv struct ServerArgs {
+    @cli.Command(positional: true, help: "Path to the .geo index file")
+    index: str,
+    @cli.Command(positional: true, help: "TCP port to listen on (1..=65535)")
+    port: u16,
+    @cli.Command(positional: true, help: "Number of worker loops (1..=64)")
+    loops: u64,
+    @cli.Command(positional: true, help: "Directory for crash records and refused queries")
+    state_dir: str,
+    @cli.Command(positional: true, help: "Server instance name")
+    name: str,
+    @cli.Command(long: "fault", help: "Inject a fault (crash:QUERY | hang:QUERY)")
+    fault: Option<str>,
+    @cli.Command(long: "no-warm", help: "Disable background page-cache warming for disk-backed indexes")
+    no_warm: bool,
 }
 
 /// Names the program and the index, or `.None` if the index is not usable.
@@ -676,32 +1239,43 @@ priv fn build_name(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sy
 }
 
 priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
-    fails { std.sys.IoError }
+    fails { std.sys.IoError, cli.Usage }
 {
-    if (std.sys.Env.arg(0) ?? "") == "--try" {
+    let argv = std.os.args()
+    if !argv.is_empty() && argv[0] == "--try" {
         // The trial ends itself: the server that started it may be gone by then.
         scope {
             let limit: std.tasks.Task<(), std.tasks.NoError> = fork {
                 std.sys.Clock.sleep(std.time.Duration { ns: HANGS_NS.to_i64() })
                 std.sys.Process.exit(101)
             }
-            std.sys.Process.exit(try_one(std.sys.Env.arg(1) ?? "", std.sys.Env.arg(2) ?? "", std.sys.Env.arg(3)) catch { _ => 3 })
+            let code = try_one(argv.get_cloned(1) ?? "", argv.get_cloned(2) ?? "", argv.get_cloned(3)) catch {
+                std.sys.IoError { path: p, kind } => {
+                    std.sys.Stdio.eprintln("trial failed: $p: $kind")
+                    3
+                },
+                capillary.index.BadIndex.Header | capillary.index.BadIndex.Version { .. } | capillary.index.BadIndex.Size { .. } => {
+                    std.sys.Stdio.eprintln("trial failed: bad index")
+                    3
+                },
+            }
+            std.sys.Process.exit(code)
             std.tasks.Task.join_ok(move limit)
         }
         return 3
     }
-    let path = std.sys.Env.arg(0) ?? ""
-    let port = std.num.parse_u64(std.sys.Env.arg(1) ?? "") ?? 0
-    let loops = std.num.clamp(std.num.parse_u64(std.sys.Env.arg(2) ?? "") ?? 0, 0, 64)
-    let dir = std.sys.Env.arg(3) ?? ""
-    let name = std.sys.Env.arg(4) ?? ""
-    if path == "" || port == 0 || port > 65535 || loops == 0 || dir == "" || name == "" {
+    let args = cli.parse<ServerArgs>(argv)?
+    let path = args.index
+    let port = args.port.to_u64()
+    let requested = std.num.clamp(args.loops, 0, 64)
+    let dir = args.state_dir
+    let name = args.name
+    if path == "" || port == 0 || requested == 0 || dir == "" || name == "" {
         std.sys.Stdio.eprintln("usage: capillary-server INDEX PORT LOOPS STATE_DIR NAME [--fault crash:QUERY | hang:QUERY]")
         return 2
     }
-    let fault: Option<str> = if (std.sys.Env.arg(5) ?? "") == "--fault" { std.sys.Env.arg(6) } else { .None }
-    let no_warm = (std.sys.Env.arg(5) ?? "") == "--no-warm" || (std.sys.Env.arg(7) ?? "") == "--no-warm"
-    let warm_budget = if no_warm { 0u64 } else { memory_budget() }
+    let fault = args.fault
+    let workers = std.num.max(1, std.num.min(requested, http.WorkerPool.max_workers()))
 
     // Without a good index nothing may change: the record of a crash waits for the next start.
     let .Some(build) = build_name(path)? else {
@@ -718,73 +1292,86 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
             return 1
         }
     }
-    std.sys.Fs.write(file, Vec.filled((loops + 1) * RECORD, 0u8))?
+    std.sys.Fs.write(file, Vec.filled((workers + 1) * RECORD, 0u8))?
     let fd = std.sys.Fs.open(file, std.sys.OpenHow.ReadWrite)?
     defer { std.sys.Fs.close(move fd) ?? () }
     let record = std.sys.mmap_shm_rw_fd(fd)?
     defer { record.close() ?? () }
     let handle = record.handle()
-    let counter_file = "$dir/$name.counters"
-    std.sys.Fs.write(counter_file, Vec.filled(loops * COUNTERS, 0u8))?
-    let counter_fd = std.sys.Fs.open(counter_file, std.sys.OpenHow.ReadWrite)?
-    defer { std.sys.Fs.close(move counter_fd) ?? () }
-    let counter_map = std.sys.mmap_shm_rw_fd(counter_fd)?
-    defer { counter_map.close() ?? () }
-    let counters = counter_map.handle()
-    let seen = load_refused(list, handle, loops * RECORD)?
+    let MetricsBundle { reg, stats: base_stats } = init_metrics(name) catch {
+        e => {
+            std.sys.Stdio.eprintln("server $name: metrics init failed: $e")
+            return 1
+        },
+    }
+    defer reg.close()
+    defer base_stats.close()
+    let seen = load_refused(list, handle, workers * RECORD)?
 
+    let warmed_file = "$dir/warmed"
+    if is_primary_server(name) { std.sys.Fs.remove(warmed_file) ?? () }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    let in_ram = st.len <= RAM_INDEX_MAX
+    let has_refused = std.sync.Shared.new_atomic(seen > 0)
+    defer { std.sync.Shared.release_atomic(move has_refused) }
+    let warmed = std.sync.Shared.new_atomic(in_ram)
+    defer { std.sync.Shared.release_atomic(move warmed) }
+    let req_count = std.sync.Shared.new_atomic(0u64)
+    defer { std.sync.Shared.release_atomic(move req_count) }
+
+    let scratch = std.sync.Shared.new<std.sync.Channel<Loop>>(std.sync.Channel.new<Loop>(workers))
+    defer { std.sync.Shared.release_with<std.sync.Channel<Loop>>(move scratch) { move ch => ch.close_drain { move h => close_loop(move h) } } }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { signals.close() ?? () }
-    std.sys.Stdio.eprintln("server $name: $path on port $port, $loops loops")
-    // One loop that cannot run ends the server: half a server would hide the problem.
-    let failed = std.sync.Atomic.new<bool>(false)
-    let running = std.sync.Atomic.new<u64>(loops)
-    let warmed_file = "$dir/warmed"
-    scope {
-        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for i in 0..loops {
-            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
-                try {
-                    run_loop(path, port.to_u16(), handle, i * RECORD, loops * RECORD, counters, i * COUNTERS, fault)?
-                } catch {
-                    std.sys.IoError { path: p, kind } => {
-                        std.sys.Stdio.eprintln("server $name: $p: $kind")
-                        failed.store(true, std.sync.Ordering.Release)
-                    },
-                    _ => {
-                        std.sys.Stdio.eprintln("server $name: not an index file of this version")
-                        failed.store(true, std.sync.Ordering.Release)
-                    },
-                }
-                let _ = running.fetch_sub(1, std.sync.Ordering.AcqRel)
-            }
-            tasks.push_linear(move task)
-        }
-        // Only the first process warms the shared OS page cache when RAM budget >= 6 GiB (8 GiB+ hosts).
-        if warm_budget >= WARM_MIN_BUDGET && (name == "a" || name == "1" || name == "main") {
-            let _ = try std.sys.Fs.remove(warmed_file)
-            let warmer: std.tasks.Task<(), std.tasks.NoError> = fork {
-                warm_background(path, warm_budget, warmed_file, counters, loops)
-            }
-            tasks.push_linear(move warmer)
-        }
-        try { watch(list, warmed_file, name, "$dir/$name.prom", counters, handle, loops, seen, signals, failed)? } catch {
-            std.sys.IoError { path: p, kind } => {
-                std.sys.Stdio.eprintln("server $name: $p: $kind")
-                failed.store(true, std.sync.Ordering.Release)
+    let failed = if in_ram {
+        // Load once into a single shared RAM buffer: 1× RSS, THP-friendly, zero per-query madvise.
+        let bytes = std.sys.Fs.read(path)?
+        let layout = match try capillary.index.read_layout(bytes.view_of()) {
+            .Ok(l) => l,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("server $name: $path: not an index file of this version")
+                return 1
             },
         }
-        std.tasks.scope_token().cancel()
-        // A loop that hangs would keep the process alive for ever.
-        let stop = std.perf.now_ns() + STOPS_NS
-        while running.load(std.sync.Ordering.Acquire) > 0 {
-            if std.perf.now_ns() > stop {
-                std.sys.Stdio.eprintln("server $name: a request does not end; stopping without it")
-                std.sys.Process.exit(102)
-            }
-            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        let db = capillary.index.Db { d: bytes.view_of(), l: layout }
+        let shared_blooms = std.sync.Shared.new(capillary.index.Blooms.from_db(db))
+        defer { std.sync.Shared.release(move shared_blooms) }
+        let sample = sample_term(db)
+        let shared_ram = std.sync.Shared.new<Vec<u8>>(move bytes)
+        defer { std.sync.Shared.release(move shared_ram) }
+        for i in 0..workers {
+            push_loop(scratch, make_loop(IndexBacking.Ram { bytes: shared_ram.share() }, shared_blooms.share(), has_refused.share(), warmed.share(), req_count.share(), layout, sample, handle, i * RECORD, workers * RECORD, .Some(base_stats.share()), fault, true))
         }
-        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        std.sys.Stdio.eprintln("server $name: $path on port $port, $workers workers (ram-inline)")
+        let sp = ServerPaths { index: path, refused: list, warmed: warmed_file, name, metrics: "$dir/$name.prom" }
+        provide { capillary.paging.Ahead.Off } {
+            serve_workers(sp, has_refused, warmed, req_count, scratch, true, args.no_warm, port.to_u16(), workers, reg, handle, seen, signals)
+        }
+    } else {
+        let probe = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        probe.advise(std.sys.AccessAdvice.Random) ?? ()
+        let layout = match try capillary.index.read_layout(probe.view_of()) {
+            .Ok(l) => l,
+            .Err(_) => {
+                probe.close() ?? ()
+                std.sys.Stdio.eprintln("server $name: $path: not an index file of this version")
+                return 1
+            },
+        }
+        prefetch_guides(probe.view_of(), layout)
+        let db = capillary.index.Db { d: probe.view_of(), l: layout }
+        let shared_blooms = std.sync.Shared.new(capillary.index.Blooms.from_db(db))
+        defer { std.sync.Shared.release(move shared_blooms) }
+        let sample = sample_term(db)
+        probe.close() ?? ()
+        for i in 0..workers {
+            let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+            m.advise(std.sys.AccessAdvice.Random) ?? ()
+            push_loop(scratch, make_loop(IndexBacking.Disk { map: move m }, shared_blooms.share(), has_refused.share(), warmed.share(), req_count.share(), layout, sample, handle, i * RECORD, workers * RECORD, .Some(base_stats.share()), fault, false))
+        }
+        std.sys.Stdio.eprintln("server $name: $path on port $port, $workers workers (disk)")
+        let sp = ServerPaths { index: path, refused: list, warmed: warmed_file, name, metrics: "$dir/$name.prom" }
+        serve_workers(sp, has_refused, warmed, req_count, scratch, false, args.no_warm, port.to_u16(), workers, reg, handle, seen, signals)
     }
-    if std.sync.Atomic.into_inner(move failed) { 1 } else { 0 }
+    if failed { 1 } else { 0 }
 }

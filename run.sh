@@ -8,4 +8,4 @@ if [[ "${1:-}" == "--net" ]]; then net=bridge; shift; fi
 mkdir -p "$data/home"
 exec docker run --rm -i --network "$net" --user "$(id -u):$(id -g)" ${CAPILLARY_DOCKER_ARGS:-} \
   -e HOME=/home/blood -v "$data/home:/home/blood" -v "$root:/repo" -v "$data:/data" -w /repo/src \
-  capillary-blood:0.0.23 "$@"
+  capillary-blood:0.0.28 "$@"

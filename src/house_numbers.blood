@@ -8,13 +8,9 @@ priv struct NumberList {
     gaps: std.bytes.Bytes,
 }
 
+@inline
 priv fn gap(mut out: std.bytes.Bytes, distance: u32) {
-    let n = distance
-    while n >= 128 {
-        out.push_byte((128 | (n & 127)).to_u8())
-        n = n >> 7
-    }
-    out.push_byte(n.to_u8())
+    capillary.index.put_varint(mut out, distance.to_u64())
 }
 
 priv fn NumberList.add(mut list: NumberList, id: u32) {
@@ -77,6 +73,9 @@ priv fn join_numbers(mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>) ne
     offsets.push(w.at + w.pending.len() - w.open_at)
     w.end(capillary.index.NUMBER_DOCS)?
     w.begin(capillary.index.NUMBER_AT)?
-    for x in offsets { w.u64(x)? }
+    for x in offsets {
+        assert x <= 0xffff_ffff
+        w.u32(x.to_u32())?
+    }
     w.end(capillary.index.NUMBER_AT)?
 }

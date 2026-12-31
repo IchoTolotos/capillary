@@ -1,5 +1,19 @@
 namespace capillary.build
 
+/// Builds an index from a whole dump in memory. For tests.
+pub fn build_from_text(text: [u8], path: str) -> Report
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, BadDump, capillary.registers.BadRegister }
+{
+    build(.Some(text), Vec.filled(capillary.dump.LANDS, true), path, "")?.1
+}
+
+/// The same with the addresses in the folder `addresses`.
+pub fn build_with_addresses(text: [u8], path: str, addresses: str) -> Report
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, BadDump, capillary.registers.BadRegister }
+{
+    build(.Some(text), Vec.filled(capillary.dump.LANDS, true), path, addresses)?.1
+}
+
 priv fn x_of(doc: u32) -> u16 { (doc % 60_000).to_u16() + 5 }
 
 /// Packs the entries like the builder does and reads them back.
@@ -8,7 +22,7 @@ priv fn packed(docs: Vec<u32>) -> Vec<u32> {
     for d in docs { blocks.add(d, Glance { standing: d.to_u64() * 0x101 & 0xff_ffff_ffff, kind: 1, west: x_of(d) - 3, south: 7, east: x_of(d) + 9, north: 30_000, x: x_of(d), y: 7 }, d.to_u64() % 60) }
     blocks.close()
     blocks.data.push_u64_le(0)
-    let spans: [capillary.index.Span; 25] = [capillary.index.Span { at: 0, len: 0 }; 25]
+    let spans: [capillary.index.Span; 34] = [capillary.index.Span { at: 0, len: 0 }; 34]
     spans[capillary.index.BLOCKS] = capillary.index.Span { at: 0, len: blocks.bytes.len() }
     spans[capillary.index.POSTINGS] = capillary.index.Span { at: blocks.bytes.len(), len: blocks.data.len() }
     let file = std.bytes.Bytes.new()
@@ -88,7 +102,7 @@ test "every entry finds its area and its houses" {
             let osm = doc.osm & 0x3fff_ffff
             if osm < 1000 { continue }
             places += 1
-            assert std.text.from_utf8_lossy(capillary.reply.display_name(db, doc.names, 0)) == "Place ${osm - 1000}"
+            assert std.text.from_utf8_lossy(capillary.index.display_name(db, doc.names, 0)) == "Place ${osm - 1000}"
             assert std.text.from_utf8_lossy(db.text(db.area_postcode(doc.area))) == "${10_000 + (osm - 1000) / 3}"
             let town = std.text.from_utf8_lossy(db.text(db.area_part(doc.area, capillary.dump.CITY, 0)))
             assert town == "Town ${(osm - 1000) / 3}"
@@ -130,11 +144,11 @@ test "the reader rejects a stale format and inconsistent house-number offsets" {
         let stale: Option<capillary.index.Layout> = try capillary.index.read_layout(bytes)
         assert stale is .None
         bytes.put_u32_le(8, capillary.index.VERSION)
-        bytes.put_u64_le(offsets + 8, layout.spans[capillary.index.NUMBER_DOCS].len + 1)
+        bytes.put_u32_le(offsets + 4, (layout.spans[capillary.index.NUMBER_DOCS].len + 1).to_u32())
         let backwards: Option<capillary.index.Layout> = try capillary.index.read_layout(bytes)
         assert backwards is .None
-        bytes.put_u64_le(offsets + 8, std.bytes.load_u64_le(d, offsets + 8))
-        bytes.put_u64_le(offsets + capillary.index.NUMBER_LISTS * 8, 0)
+        bytes.put_u32_le(offsets + 4, std.bytes.load_u32_le(d, offsets + 4))
+        bytes.put_u32_le(offsets + capillary.index.NUMBER_LISTS * 4, 0)
         let short: Option<capillary.index.Layout> = try capillary.index.read_layout(bytes)
         assert short is .None
     }

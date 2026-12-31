@@ -10,3 +10,32 @@ test "strings keep their number through growth" {
     assert it.find(b"name 5000") is .None
     assert it.add(b"") == 0
 }
+
+test "verify Interner agrees with reference Map model" {
+    verify.property(seed: 42, trials: 80) { mut t =>
+        let it = Interner.new(8)
+        let ref_map: Map<str, u32> = Map.new()
+        let ref_list: Vec<str> = [""]
+        let ops = 1 + t.pick(48)
+        for _i in 0..ops {
+            let s = if t.pick(8) == 0 { "" } else if ref_list.len() > 1 && t.bool() { ref_list[t.pick(ref_list.len())].clone() } else { t.ascii(16) }
+            let raw = std.bytes.of_str(s)
+            let got = it.add(raw)
+            if s.is_empty() {
+                if got != 0 || !(it.find(raw) is .Some(0)) { return false }
+                continue
+            }
+            if ref_map.get_cloned(s) is .Some(want) {
+                if got != want { return false }
+            } else {
+                let want = ref_list.len().to_u32()
+                if got != want { return false }
+                ref_map.insert(s.clone(), want)
+                ref_list.push(s.clone())
+            }
+            let .Some(found) = it.find(raw) else { return false }
+            if found != got || !std.bytes.eq(it.at(got), raw) { return false }
+        }
+        it.len() == ref_list.len()
+    }
+}

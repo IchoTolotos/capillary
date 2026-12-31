@@ -10,7 +10,7 @@ if [[ $what == photon ]]; then
 else
   index=$2; loops=${3:-4}
   docker run -d --name "$name" ${CAPILLARY_DOCKER_ARGS:-} --user "$(id -u):$(id -g)" --memory="${MEMORY:-8g}" -e SERVER="${SERVER:-/data/bin/capillary-server}" -v "$root:/repo:ro" -v "$data:/data:ro" \
-    capillary-blood:0.0.23 /repo/container/serve.sh "/data/index/$index.geo" "$loops" "${@:4}" >/dev/null
+    capillary-blood:0.0.28 /repo/container/serve.sh "/data/index/$index.geo" "$loops" "${@:4}" >/dev/null
 fi
 url="http://$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name"):2322"
 for _ in $(seq 1 240); do curl -fs -m 5 "$url/status" >/dev/null 2>&1 && { echo "$url"; exit 0; }; sleep 0.25; done

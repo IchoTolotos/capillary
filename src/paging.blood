@@ -15,25 +15,35 @@ pub layer Ahead.Live: Ahead needs { Paging } {
     fn load(pages: [u8]) { let _ = Paging.madvise(pages, pages.len(), WILL_NEED) }
 }
 
-/// For an index that is in memory anyway, like in the tests.
-pub layer Ahead.Off: Ahead { fn load(_pages: [u8]) {} }
+/// No-op read-ahead layer for indexes resident in RAM and tests (avoids `madvise` `mmap_lock` contention).
+pub layer Ahead.Off: Ahead {
+    fn load(_pages: [u8]) {}
+}
 
 priv const WILL_NEED: i32 = 3
 priv const PAGE: u64 = 4096
 priv const PIECE: u64 = 32
 /// Pages asked for a moment ago need no second request.
-priv const MOMENT_NS: u64 = 1_000_000_000
+priv const MOMENT_NS: u64 = 60_000_000_000
 
-/// `recent` has a bit for every page of the file. When `warm` is true (index fits in RAM and is already resident),
-/// `madvise` readahead is skipped to avoid unnecessary kernel `mmap_lock` contention.
-pub struct Fetcher { priv recent: Vec<u64>, priv since: u64, pub asked: u64, pub warm: bool }
+/// `recent` has a bit for every page of the file.
+pub struct Fetcher { priv recent: Vec<u64>, priv since: u64, pub asked: u64, pub disabled: bool }
 
-pub fn Fetcher.new() -> Fetcher { Fetcher { recent: [], since: 0, asked: 0, warm: false } }
+pub fn Fetcher.new() -> Fetcher { Fetcher { recent: [], since: 0, asked: 0, disabled: false } }
+
+/// A fetcher that skips all read-ahead bookkeeping and syscalls (for RAM-resident indexes).
+pub fn Fetcher.disabled() -> Fetcher { Fetcher { recent: [], since: 0, asked: 0, disabled: true } }
+
+/// Disables read-ahead permanently and immediately frees the page-tracking bitset.
+pub fn Fetcher.disable(mut f: Fetcher) {
+    f.disabled = true
+    if !f.recent.is_empty() { f.recent = [] }
+}
 
 /// Call this once per search.
 pub fn Fetcher.begin(mut f: Fetcher, now: u64) {
     f.asked = 0
-    if f.warm {
+    if f.disabled {
         if !f.recent.is_empty() { f.recent = [] }
         return
     }
@@ -44,7 +54,7 @@ pub fn Fetcher.begin(mut f: Fetcher, now: u64) {
 
 /// Loads `len` bytes of the file from `at`. It is only a hint, so an error does no harm: the read itself then waits.
 pub fn Fetcher.fetch(mut f: Fetcher, d: [u8], at: u64, len: u64) needs { Ahead } {
-    if f.warm || len == 0 || at >= d.len() { return }
+    if f.disabled || len == 0 || at >= d.len() { return }
     let first = at / PAGE
     let end = std.num.min((std.num.min(at + len, d.len()) + PAGE - 1) / PAGE, d.len() / PAGE)
     if first >= end { return }
@@ -60,10 +70,10 @@ pub fn Fetcher.fetch(mut f: Fetcher, d: [u8], at: u64, len: u64) needs { Ahead }
     if known { return }
     f.asked += 1
     // The system loads only the beginning of a long part, so ask for it in pieces.
-    let at = first
-    while at < end {
-        let to = std.num.min(at + PIECE, end)
-        Ahead.load(d[at * PAGE..to * PAGE])
-        at = to
+    let page = first
+    while page < end {
+        let to = std.num.min(page + PIECE, end)
+        Ahead.load(d[page * PAGE..to * PAGE])
+        page = to
     }
 }

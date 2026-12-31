@@ -19,7 +19,9 @@ test "every wrong request is an error, never a guess" {
     assert error_of("q=%zz", .Typing) == "invalid q"
     assert error_of("q=%", .Typing) == "invalid q"
     assert error_of("q=%ff", .Typing) == "invalid q"
-    assert error_of("q=a&limit=0", .Typing) == "invalid limit"
+    assert error_of("q=a&limit=0", .Typing) == "ok"
+    assert error_of("q=a&zoom=14&location_bias_scale=0.5&osm_tag=amenity:pharmacy&dedupe=0&debug=1&lang=it", .Typing) == "ok"
+    assert error_of("lat=48.2&lon=16.3&radius=0.5&layer=street&distance_sort=false&osm_tag=amenity&query_string_filter=osm_key:amenity", .Point) == "ok"
     assert error_of("q=a&limit=-1", .Typing) == "invalid limit"
     assert error_of("q=a&lang=xx", .Typing) == "invalid lang"
     assert error_of("q=a&lat=1", .Typing) == "missing lon"
@@ -54,4 +56,55 @@ test "an address comes as one text or in parts" {
     assert searched("housenumber=5&city=Berg")? == "5, Berg"
     assert searched("street=A&housenumber=&street=B&city=C")? == "B, C"
     assert error_of("q=a&city=b", .Address) == "invalid q" && error_of("country=de", .Address) == "missing q" && error_of("street=a", .Typing) == "unknown street"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_read_into_zero_alloc(raw: [u8], mut s: Scratch, mut p: Params) -> u64 {
+    let _ = try read_into(raw, .Typing, mut s, mut p)
+    p.query.len()
+}
+
+test "read_into allocates nothing on steady-state queries" {
+    let s = Scratch.new()
+    let p = Params.new()
+    let raw = b"q=Stephansplatz+1,+Wien&lat=48.2082&lon=16.3738&zoom=15&limit=5"
+    read_into(raw, .Typing, mut s, mut p)?
+    assert run_read_into_zero_alloc(raw, mut s, mut p) == 21
+}
+
+test "verify params.read_into matches params.read on arbitrary query strings" {
+    verify.property(seed: 55, trials: 150) { mut t =>
+        let ask = match t.pick(3) { 0 => Ask.Typing, 1 => Ask.Address, _ => Ask.Point }
+        let raw = t.bytes(64)
+        let s = Scratch.new()
+        let p = Params.new()
+        let r1 = try read(raw, ask)
+        let r2 = try read_into(raw, ask, mut s, mut p)
+        match (r1, r2) {
+            (.Ok(a), .Ok(_)) => std.bytes.eq(a.query, p.query)
+                && a.request.limit == p.request.limit
+                && a.request.lang == p.request.lang
+                && a.request.kinds == p.request.kinds
+                && a.request.finished == p.request.finished,
+            (.Err(e1), .Err(e2)) => match (e1, e2) {
+                (.Unknown { name: a }, .Unknown { name: b }) => a == b,
+                (.Invalid { name: a }, .Invalid { name: b }) => a == b,
+                (.Missing { name: a }, .Missing { name: b }) => a == b,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+pub fn bench_params_read_into(mut b: std.perf.Bencher) -> u64 {
+    let s = Scratch.new()
+    let p = Params.new()
+    let raw = b"q=Stephansplatz+1,+Wien&lat=48.2082&lon=16.3738&zoom=15&limit=5"
+    let acc: u64 = 0
+    while b.step() {
+        let _ = try read_into(raw, .Typing, mut s, mut p)
+        acc = acc.wrapping_add(p.query.len())
+    }
+    acc
 }
