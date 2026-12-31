@@ -11,7 +11,7 @@ pub struct Shorts {
 }
 
 pub fn Shorts.new() -> Shorts {
-    let list: [(view str, view str); 247] = [
+    let list: [(view str, view str); 249] = [
         ("av", "avenue"), ("av", "avenida"), ("av", "avinguda"), ("ave", "avenue"), ("avda", "avenida"),
         ("bd", "boulevard"), ("blvd", "boulevard"), ("boul", "boulevard"), ("bd", "bulevardul"), ("bul", "bulevar"),
         ("rd", "road"), ("ln", "lane"), ("sq", "square"), ("dr", "drive"), ("dr", "doktor"), ("dr", "doutor"), ("dr", "docteur"),
@@ -37,7 +37,7 @@ pub fn Shorts.new() -> Shorts {
         ("marsz", "marszałka"), ("kard", "kardynała"), ("ks", "księdza"), ("ks", "księcia"), ("mjr", "majora"), ("gen", "generała"), ("dr", "doktora"), ("św", "świętego"), ("św", "świętej"), ("płk", "pułkownika"), ("kpt", "kapitana"), ("bp", "biskupa"),
         ("crs", "cours"), ("imp", "impasse"), ("all", "allée"), ("mal", "maréchal"), ("pdt", "président"), ("cdt", "commandant"), ("col", "colonel"), ("lt", "lieutenant"), ("fg", "faubourg"), ("s", "san"), ("p", "piazza"), ("lgo", "largo"),
         ("crt", "court"), ("ht", "heights"), ("rge", "range"), ("twp", "township"), ("conc", "concession"), ("gt", "gate"), ("grv", "grove"), ("lndg", "landing"), ("pvt", "private"),
-        ("i", "primo"), ("ii", "secondo"), ("iv", "quattro"), ("xx", "venti"), ("xxv", "venticinque"), ("josef", "joseph"),
+        ("i", "primo"), ("ii", "secondo"), ("iv", "quattro"), ("xx", "venti"), ("xxv", "venticinque"), ("josef", "joseph"), ("territory", "territories"), ("kampung", "kampong"),
     ]
     let tokens = capillary.text.Tokens.new()
     let pairs: Vec<(str, str)> = []

@@ -20,7 +20,10 @@ priv const MOST_REFUSED: u64 = RECORD / 8 - 1
 priv const HANGS_NS: u64 = 10_000_000_000
 /// So long a loop may take to end when the server stops.
 priv const STOPS_NS: u64 = 5_000_000_000
-priv const VERSION: str = "capillary 0.13.0"
+priv const VERSION: str = "capillary 0.14.0"
+/// Minimum memory budget (80% of cgroup/host RAM) to enable background read-ahead beyond guides.
+/// Below this (512 MiB – 4 GiB containers), only guides are loaded so tight-RAM page cache is never thrashing.
+priv const WARM_MIN_BUDGET: u64 = 6 * 1024 * 1024 * 1024
 
 /// Counters of one loop, eight bytes each. Only that loop writes them.
 priv const COUNTERS: u64 = 512
@@ -34,6 +37,8 @@ priv const TIME: u64 = 6
 /// Answers by duration, up to `STEPS_US` each, then the slower ones.
 priv const STEPS: u64 = 7
 priv const STEPS_US: [u64; 11] = [100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 1_000_000]
+/// Byte offset inside each loop's 512-byte counter block set to 1 once the whole index is resident in RAM.
+priv const WARMED_OFF: u64 = 480
 priv const REPORT_NS: u64 = 15_000_000_000
 
 priv linear struct Loop {
@@ -199,6 +204,12 @@ priv fn work(mut h: Loop, query: [u8], ask: capillary.params.Ask) -> u16 needs {
         },
     }
     if h.fault is .Some(word) { fail_on_purpose(word, p.query) }
+    if !h.searcher.fetcher.warm {
+        if h.counters.try_pin() is .Some(pin) {
+            if pin.load_u64_le(h.counters_at + WARMED_OFF) != 0 { h.searcher.fetcher.warm = true }
+            pin.release()
+        }
+    }
     let db = capillary.index.Db { d: h.map.view_of(), l: h.layout }
     if p.postcode.len() > 0 {
         h.searcher.fetcher.begin(std.perf.now_ns())
@@ -408,14 +419,22 @@ priv fn load_refused(list: str, record: std.SharedRwHandle, record_at: u64) -> u
 
 /// Waits for the end. Meanwhile it takes over what the other process refuses, and ends this process if
 /// a loop hangs: the restart then finds out why.
-priv fn watch(list: str, name: str, metrics: str, counts: std.SharedRwHandle, record: std.SharedRwHandle, loops: u64, seen: u64, signals: std.sys.SignalWatcher, failed: std.sync.Atomic<bool>)
+priv fn watch(list: str, warmed_file: str, name: str, metrics: str, counts: std.SharedRwHandle, record: std.SharedRwHandle, loops: u64, seen: u64, signals: std.sys.SignalWatcher, failed: std.sync.Atomic<bool>)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process } fails { std.sys.IoError }
 {
     let length = seen
     let counters: Vec<u64> = Vec.filled(loops, 0u64)
     let since: Vec<u64> = Vec.filled(loops, std.perf.now_ns())
     let reported: u64 = 0
+    let warm_noted = false
     while !failed.load(std.sync.Ordering.Acquire) {
+        if !warm_noted && (std.sys.Fs.exists(warmed_file) ?? false) {
+            if counts.try_pin() is .Some(pin) {
+                for i in 0..loops { let _ = pin.store_u64_le(i * COUNTERS + WARMED_OFF, 1) }
+                pin.release()
+                warm_noted = true
+            }
+        }
         if reported == 0 || std.perf.now_ns() - reported > REPORT_NS {
             // A full disk must not end the service. The monitoring sees that the file is old.
             report(metrics, name, counts, loops) catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("server $name: $path: $kind") }
@@ -490,6 +509,116 @@ priv fn sample_term(db: capillary.index.Db) -> u32 needs { capillary.paging.Ahea
         }
     }
     middle
+}
+
+/// Computes 80% of the smaller of cgroup v2 `memory.max` and host `MemTotal`. Returns 0 if unreadable.
+priv fn memory_budget() -> u64 needs { std.sys.Fs } {
+    let limit = std.u64.MAX
+    if (try std.sys.Fs.read("/sys/fs/cgroup/memory.max")) is .Ok(raw) {
+        let s = std.bytes.trim_ascii(raw.view_of())
+        let v = std.num.parse_u64(std.text.from_utf8_lossy(s)) ?? 0
+        if v > 0 && v < limit { limit = v }
+    }
+    if (try std.sys.Fs.read("/proc/meminfo")) is .Ok(raw) {
+        let at: u64 = 0
+        while at < raw.len() {
+            let start = at
+            let end = std.bytes.next_line(raw, mut at)
+            let line = raw.view_of()[start..end]
+            if std.bytes.starts_with(line, b"MemTotal:") {
+                let p: u64 = 9
+                while p < line.len() && (line[p] == ' ' || line[p] == '\t') { p += 1 }
+                let q = p
+                while q < line.len() && line[q] >= '0' && line[q] <= '9' { q += 1 }
+                let kb = std.num.parse_u64(std.text.from_utf8_lossy(line[p..q])) ?? 0
+                let bytes = kb * 1024
+                if bytes > 0 && bytes < limit { limit = bytes }
+                break
+            }
+        }
+    }
+    if limit == std.u64.MAX { return 0 }
+    (limit / 5) * 4
+}
+
+priv fn total_requests(counters: std.SharedRwHandle, loops: u64) -> u64 {
+    let .Some(pin) = counters.try_pin() else { return 0 }
+    let sum: u64 = 0
+    for i in 0..loops {
+        sum += pin.load_u64_le(i * COUNTERS + SEARCHES * 8) + pin.load_u64_le(i * COUNTERS + REVERSES * 8)
+    }
+    pin.release()
+    sum
+}
+
+/// Submits a byte range to OS page-cache readahead (`MADV_WILLNEED`) in 512 KiB chunks without faulting
+/// `server a`'s page tables (avoiding `mmap_lock` and CPU contention with live worker loops).
+/// Yields briefly under heavy bursts (>= 2 requests/chunk on this process) so cold-start bursts keep NVMe headroom.
+priv fn warm_span(d: [u8], at: u64, len: u64, budget: u64, counters: std.SharedRwHandle, loops: u64, mut prev_reqs: u64, mut warmed: u64) needs { capillary.paging.Ahead, std.sys.Clock } {
+    if len == 0 || at >= d.len() || warmed >= budget { return }
+    let end = std.num.min(at + len, d.len())
+    let p = at / 4096 * 4096
+    let step: u64 = 512 * 1024
+    while p < end && warmed < budget && !std.tasks.scope_cancelled() {
+        let hi = std.num.min(p + step, end)
+        let allowed = budget - warmed
+        if hi - p > allowed { hi = p + allowed }
+        let page_hi = std.num.min((hi + 4095) / 4096 * 4096, d.len())
+        if page_hi > p { capillary.paging.Ahead.load(d[p..page_hi]) }
+        warmed += hi - p
+        p = hi
+        let cur_reqs = total_requests(counters, loops)
+        let delta = cur_reqs.saturating_sub(prev_reqs)
+        prev_reqs = cur_reqs
+        if delta >= 2 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+        }
+    }
+}
+
+/// Touch one byte per page at the end to guarantee full residency before signalling `warmed_file`.
+priv fn verify_warm(d: [u8]) {
+    let sum: u64 = 0
+    let q: u64 = 0
+    while q < d.len() && !std.tasks.scope_cancelled() {
+        sum += d[q].to_u64()
+        q += 4096
+    }
+    let _ = sum.black_box()
+}
+
+/// Background warmer for high-RAM hosts (≥ 8 GiB): streams hot index sections into page cache
+/// in priority order without blocking startup or thrashing tight-RAM containers.
+/// If the entire index fits within `budget` and warming completes, writes `warmed_file` so all loops
+/// can disable redundant `madvise` syscalls.
+priv fn warm_background(path: str, budget: u64, warmed_file: str, counters: std.SharedRwHandle, loops: u64) needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Clock } {
+    let .Ok(map) = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) else { return }
+    defer { map.close() ?? () }
+    let .Ok(layout) = try capillary.index.read_layout(map.view_of()) else { return }
+    let d = map.view_of()
+    let warmed: u64 = 0
+    let prev_reqs = total_requests(counters, loops)
+    // 1. Hot search structures first (guides, standings, terms, house-number lists, typos, areas, postings, cells).
+    for i in 0..capillary.index.GUIDES { warm_span(d, layout.spans[i].at, layout.spans[i].len, budget, counters, loops, mut prev_reqs, mut warmed) }
+    for sec in [
+        capillary.index.STANDINGS, capillary.index.TERMS, capillary.index.NUMBER_DOCS,
+        capillary.index.TYPOS, capillary.index.AREA_RANGES, capillary.index.POSTINGS,
+        capillary.index.CELLS, capillary.index.DOC_CELLS, capillary.index.OWN_STREETS,
+    ] {
+        warm_span(d, layout.spans[sec].at, layout.spans[sec].len, budget, counters, loops, mut prev_reqs, mut warmed)
+    }
+    // 2. Inline entries and houses if RAM budget still has room (e.g. 16–32 GiB servers).
+    let first_sec = d.len()
+    for i in 0..capillary.index.SECTIONS {
+        if layout.spans[i].len > 0 && layout.spans[i].at < first_sec { first_sec = layout.spans[i].at }
+    }
+    if first_sec > capillary.index.HEADER {
+        warm_span(d, capillary.index.HEADER, first_sec - capillary.index.HEADER, budget, counters, loops, mut prev_reqs, mut warmed)
+    }
+    if !std.tasks.scope_cancelled() && budget >= d.len() {
+        verify_warm(d)
+        if !std.tasks.scope_cancelled() { std.sys.Fs.write(warmed_file, b"1") ?? () }
+    }
 }
 
 priv fn run_loop(path: str, port: u16, record: std.SharedRwHandle, record_at: u64, refused_at: u64, counters: std.SharedRwHandle, counters_at: u64, fault: Option<str>)
@@ -571,6 +700,8 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
         return 2
     }
     let fault: Option<str> = if (std.sys.Env.arg(5) ?? "") == "--fault" { std.sys.Env.arg(6) } else { .None }
+    let no_warm = (std.sys.Env.arg(5) ?? "") == "--no-warm" || (std.sys.Env.arg(7) ?? "") == "--no-warm"
+    let warm_budget = if no_warm { 0u64 } else { memory_budget() }
 
     // Without a good index nothing may change: the record of a crash waits for the next start.
     let .Some(build) = build_name(path)? else {
@@ -608,6 +739,7 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
     // One loop that cannot run ends the server: half a server would hide the problem.
     let failed = std.sync.Atomic.new<bool>(false)
     let running = std.sync.Atomic.new<u64>(loops)
+    let warmed_file = "$dir/warmed"
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0..loops {
@@ -628,7 +760,15 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
             }
             tasks.push_linear(move task)
         }
-        try { watch(list, name, "$dir/$name.prom", counters, handle, loops, seen, signals, failed)? } catch {
+        // Only the first process warms the shared OS page cache when RAM budget >= 6 GiB (8 GiB+ hosts).
+        if warm_budget >= WARM_MIN_BUDGET && (name == "a" || name == "1" || name == "main") {
+            let _ = try std.sys.Fs.remove(warmed_file)
+            let warmer: std.tasks.Task<(), std.tasks.NoError> = fork {
+                warm_background(path, warm_budget, warmed_file, counters, loops)
+            }
+            tasks.push_linear(move warmer)
+        }
+        try { watch(list, warmed_file, name, "$dir/$name.prom", counters, handle, loops, seen, signals, failed)? } catch {
             std.sys.IoError { path: p, kind } => {
                 std.sys.Stdio.eprintln("server $name: $p: $kind")
                 failed.store(true, std.sync.Ordering.Release)

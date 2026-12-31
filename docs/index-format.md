@@ -1,6 +1,6 @@
 # Index file
 
-Capillary 0.13.0 uses index format 13. Rebuild older indexes with the matching importer before switching servers. Each index is one read-only file. The builder writes it, the server maps it into memory and never changes it.
+Capillary 0.14.0 uses index format 13 (unchanged from 0.13.0). Rebuild older pre-0.13 indexes with the matching importer before switching servers. Each index is one read-only file. The builder writes it, the server maps it into memory and never changes it.
 All numbers are little-endian. `src/index.blood` is the source of truth; raise `VERSION` there with every
 change, or an old file opens and breaks in the middle of a search.
 

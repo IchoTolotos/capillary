@@ -1073,15 +1073,22 @@ test "discarding part of a street in one search does not hide places in the next
     }
 }
 
-test "area membership keeps adjacent bits across 64-entry boundaries" {
-    let bits = Vec.filled(4, 0u64)
-    mark_range(0, 1, mut bits)
-    mark_range(63, 193, mut bits)
-    mark_range(194, 194, mut bits)
-    mark_range(255, 256, mut bits)
-    assert bits[0] == ((1u64 << 63) | 1)
-    assert bits[1] == std.u64.MAX && bits[2] == std.u64.MAX
-    assert bits[3] == ((1u64 << 63) | 1)
+test "area membership keeps adjacent bits across 64-entry and 4096-entry boundaries" {
+    let bits = BitSet.new()
+    bits.reset(10_000)
+    bits.mark_range(0, 1)
+    bits.mark_range(63, 193)
+    bits.mark_range(194, 194)
+    bits.mark_range(255, 256)
+    bits.mark_range(4090, 8200)
+    assert bits.has(0) && !bits.has(1) && !bits.has(62) && bits.has(63)
+    assert bits.has(128) && bits.has(192) && !bits.has(193) && !bits.has(194)
+    assert !bits.has(254) && bits.has(255) && !bits.has(256)
+    assert !bits.has(4089) && bits.has(4090) && bits.has(4096) && bits.has(8191) && bits.has(8199) && !bits.has(8200)
+    // Middle full 1024-doc chunks (4096..8192 = chunks 4..8) use CHUNK_FULL sentinel (0 extra chunk memory).
+    assert bits.dir[4] == CHUNK_FULL && bits.dir[7] == CHUNK_FULL
+    bits.reset(10_000)
+    assert !bits.has(0) && !bits.has(4096) && !bits.has(8199)
 }
 
 test "a prefix may match an entry through its name, its street or its town" {
@@ -1093,16 +1100,15 @@ test "a prefix may match an entry through its name, its street or its town" {
         let s = Searcher.new()
         search(db, b"Cafe", Request {}, mut s)
         let cafe = s.hits[0].doc.to_u64()
-        let bit = 1u64 << (cafe % 64).to_u32()
         for query in ["Caf", "Königsber", "Marbur", "Hambur"] {
             s.tokens.clear()
             let text = std.bytes.of_str(query)
             capillary.text.tokenize(text, mut s.tokens)
             read_words(db, text, true, mut s)
             mark_matches(db, Request {}, s.words[0], true, true, mut s)
-            assert (s.matches[cafe / 64] & bit != 0) == (query != "Hambur")
+            assert s.matches.has(cafe) == (query != "Hambur")
             mark_matches(db, Request {}, s.words[0], true, false, mut s)
-            assert (s.matches[cafe / 64] & bit != 0) == (query == "Caf")
+            assert s.matches.has(cafe) == (query == "Caf")
         }
     }
 }
@@ -1126,11 +1132,11 @@ test "number lists cover country boundaries, suffixes, named places and second n
         let s = Searcher.new()
         assert db.l.docs > 180
         for value in [0u32, 3u32, 6u32, 12u32, 39u32, 727u32, 16384u32, 9999u32] {
-            s.second = Vec.filled((db.l.docs + 63) / 64, 0u64)
+            s.second.reset(db.l.docs)
             mark_numbers(db, capillary.index.number_list(value), mut s)
             let hits: u64 = 0
             for i in 0..db.l.docs {
-                let marked = s.second[i / 64] & (1u64 << (i % 64).to_u32()) != 0
+                let marked = s.second.has(i)
                 if !db.has(i.to_u32()) {
                     assert !marked
                     continue
@@ -1173,15 +1179,41 @@ test "long address, split postcode and unit prefix keep their distinct readings"
             read_words(db, text, true, mut s)
             assert (typed_codes(s).0 != 0) == (query == "HD8 8JG")
         }
-        let from: Vec<u64> = [0x1111u64, 0x2222, 0x4444]
-        let to: Vec<u64> = [0u64, 0, 0]
+        let from = BitSet.new()
+        let to = BitSet.new()
+        from.reset(256)
+        to.reset(256)
+        from.set(0)
+        from.set(60)
+        from.set(129)
+        from.set(192)
         copy_bit_ranges([Range { from: 60, to: 130 }], from, mut to)
-        assert to[0] == 0x1111 && to[1] == 0x2222 && to[2] == 0x4444
-        s.matches = Vec.filled(64, 1u64)
-        s.addresses = Vec.filled(64, 1u64)
-        s.primary = Vec.filled(64, 1u64)
-        s.second = Vec.filled(64, 1u64)
+        assert to.has(60) && to.has(129) && !to.has(192)
+        s.matches.reset(256)
+        s.matches.set(5)
         s.tidy()
-        assert s.matches.cap() == 0 && s.addresses.cap() == 0 && s.primary.cap() == 0 && s.second.cap() == 0
+        assert !s.matches.has(5) && s.matches.used.is_empty() && s.matches.chunks.is_empty()
+    }
+}
+
+test "compound CJK, Russian, slash-letter and 5-digit house numbers parse cleanly" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let _ = capillary.build.build_from_text(std.bytes.of_str(capillary.fixture.dump()), "test.geo")?
+        let d = std.sys.Fs.read("test.geo")?
+        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let s = Searcher.new()
+        for q in ["六合路 35之1號, 屏東縣", "Заречная улица 35 к1, Санкт-Петербург", "1216. Sokak 2/IE, Diyarbakır"] {
+            s.tokens.clear()
+            let text = std.bytes.of_str(q)
+            capillary.text.tokenize(text, mut s.tokens)
+            read_words(db, text, false, mut s)
+            assert !s.numbers.is_empty()
+        }
+        // "East 14th Place 13675, Aurora" recognizes 13675 as a 5-digit house candidate.
+        s.tokens.clear()
+        let us = b"East 14th Place 13675, Aurora"
+        capillary.text.tokenize(us, mut s.tokens)
+        read_words(db, us, false, mut s)
+        assert has_five_digit(s)
     }
 }

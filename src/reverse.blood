@@ -7,7 +7,42 @@ priv const RADIUS_METRES: f64 = 1000.0
 priv const LAST_COLUMN: u64 = capillary.index.LAST_COLUMN
 
 @derive(Copy)
-priv struct Near { metres: f64, doc: u32, house: u32 }
+priv struct Near { metres: f64, rank: u8, number: u32, doc: u32, house: u32 }
+
+/// Prefers primary building numbers ("50-6", "10號", "20/27") over floor/unit strings ("지상1층 101호", "1층 101호"),
+/// leading-zero parcel codes ("06-01"), and sub-units ("10之25號") when multiple address nodes sit at the same coordinate.
+priv fn number_rank(text: [u8]) -> u8 {
+    if text.is_empty() { return 4 }
+    if text[0] == '(' { return 3 }
+    for i in 0..text.len() {
+        if i + 3 <= text.len() {
+            // Korean floor/unit markers: 층 (ec b8 b5), 호 (ed 98 b8)
+            if (text[i] == 0xec && text[i + 1] == 0xb8 && text[i + 2] == 0xb5)
+                || (text[i] == 0xed && text[i + 1] == 0x98 && text[i + 2] == 0xb8) { return 3 }
+        }
+    }
+    if text[0] < '0' || text[0] > '9' { return 2 }
+    if text.len() >= 2 && text[0] == '0' && text[1] >= '0' && text[1] <= '9' { return 1 }
+    for i in 0..text.len() {
+        // Taiwan sub-unit separator: 之 (e4 b9 8b)
+        if i + 3 <= text.len() && text[i] == 0xe4 && text[i + 1] == 0xb9 && text[i + 2] == 0x8b { return 1 }
+    }
+    0
+}
+
+priv fn near_better(db: capillary.index.Db, a: Near, b: Near) -> bool {
+    if a.metres + 0.01 < b.metres { return true }
+    if b.metres + 0.01 < a.metres { return false }
+    if a.rank != b.rank { return a.rank < b.rank }
+    if a.rank == 0 && a.number != 0 && b.number != 0 && a.number != b.number {
+        let ta = db.string(a.number)
+        let tb = db.string(b.number)
+        // Prefer slash-qualified full number over bare prefix at the same point (e.g. Czech "20/27" over "20").
+        if ta.len() > tb.len() && ta[tb.len()] == '/' && std.bytes.starts_with(ta, tb) { return true }
+        if tb.len() > ta.len() && tb[ta.len()] == '/' && std.bytes.starts_with(tb, ta) { return false }
+    }
+    a.metres < b.metres
+}
 
 /// Leaves the nearest entries in `out`, nearest first. `kinds` as in `Request.kinds`.
 pub fn nearest(db: capillary.index.Db, at: capillary.search.Point, limit: u64, kinds: u32, mut fetcher: capillary.paging.Fetcher, mut out: Vec<capillary.search.Hit>) needs { capillary.paging.Ahead } {
@@ -94,7 +129,8 @@ priv fn scan(
                 if other.osm == h.osm && other.number == h.number { twice = true }
             }
             if twice { continue }
-            insert(mut found, limit, Near { metres, doc: capillary.search.NONE, house: id })
+            let rank = number_rank(db.string(h.number))
+            insert(db, mut found, limit, Near { metres, rank, number: h.number, doc: capillary.search.NONE, house: id })
             continue
         }
         let e = db.entry(id)
@@ -112,24 +148,25 @@ priv fn scan(
                 let other = db.house(house)
                 if other.osm != own.osm || other.number != own.number { continue }
             }
-            if house != capillary.search.NONE { found[f] = Near { metres: found[f].metres, doc: id, house: capillary.search.NONE } }
+            if house != capillary.search.NONE { found[f] = Near { metres: found[f].metres, rank: found[f].rank, number: found[f].number, doc: id, house: capillary.search.NONE } }
             twin = true
             break
         }
         if twin { continue }
-        insert(mut found, limit, Near { metres, doc: id, house: capillary.search.NONE })
+        let rank = if own.number == 0 { 4u8 } else { number_rank(db.string(own.number)) }
+        insert(db, mut found, limit, Near { metres, rank, number: own.number, doc: id, house: capillary.search.NONE })
     }
 }
 
-priv fn insert(mut found: Vec<Near>, limit: u64, n: Near) {
+priv fn insert(db: capillary.index.Db, mut found: Vec<Near>, limit: u64, n: Near) {
     if found.len() == limit {
-        if n.metres >= found[limit - 1].metres { return }
+        if !near_better(db, n, found[limit - 1]) { return }
         found[limit - 1] = n
     } else {
         found.push(n)
     }
     let at = found.len() - 1
-    while at > 0 && found[at].metres < found[at - 1].metres {
+    while at > 0 && near_better(db, found[at], found[at - 1]) {
         found.swap(at, at - 1)
         at -= 1
     }

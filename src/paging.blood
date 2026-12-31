@@ -24,14 +24,19 @@ priv const PIECE: u64 = 32
 /// Pages asked for a moment ago need no second request.
 priv const MOMENT_NS: u64 = 1_000_000_000
 
-/// `recent` has a bit for every page of the file.
-pub struct Fetcher { priv recent: Vec<u64>, priv since: u64, pub asked: u64 }
+/// `recent` has a bit for every page of the file. When `warm` is true (index fits in RAM and is already resident),
+/// `madvise` readahead is skipped to avoid unnecessary kernel `mmap_lock` contention.
+pub struct Fetcher { priv recent: Vec<u64>, priv since: u64, pub asked: u64, pub warm: bool }
 
-pub fn Fetcher.new() -> Fetcher { Fetcher { recent: [], since: 0, asked: 0 } }
+pub fn Fetcher.new() -> Fetcher { Fetcher { recent: [], since: 0, asked: 0, warm: false } }
 
 /// Call this once per search.
 pub fn Fetcher.begin(mut f: Fetcher, now: u64) {
     f.asked = 0
+    if f.warm {
+        if !f.recent.is_empty() { f.recent = [] }
+        return
+    }
     if now - f.since < MOMENT_NS { return }
     f.since = now
     for i in 0..f.recent.len() { f.recent[i] = 0 }
@@ -39,7 +44,7 @@ pub fn Fetcher.begin(mut f: Fetcher, now: u64) {
 
 /// Loads `len` bytes of the file from `at`. It is only a hint, so an error does no harm: the read itself then waits.
 pub fn Fetcher.fetch(mut f: Fetcher, d: [u8], at: u64, len: u64) needs { Ahead } {
-    if len == 0 || at >= d.len() { return }
+    if f.warm || len == 0 || at >= d.len() { return }
     let first = at / PAGE
     let end = std.num.min((std.num.min(at + len, d.len()) + PAGE - 1) / PAGE, d.len() / PAGE)
     if first >= end { return }

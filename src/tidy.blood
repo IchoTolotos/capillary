@@ -55,6 +55,25 @@ pub fn clean(query: [u8], tokens: capillary.text.Tokens, mut out: std.bytes.Byte
         let t = tokens.token(i)
         let typed = raw(query, tokens, i)
         let numeric = typed.len() > 0 && typed[0] >= '0' && typed[0] <= '9'
+        // "Avenida Sarmiento 2645,2647,2645 BIS, Montevideo" / "1678,1678 BIS,1678 A Voltead": keep the first of tight comma-joined house numbers.
+        if numeric && i > 0 && tokens.from[i] == tokens.to[i - 1] + 1 && query[tokens.to[i - 1].to_u64()] == ','
+            && starts_with_digit(raw(query, tokens, i - 1)) && has_other(query, tokens, i - 1, i) {
+            let k = i
+            while k < n {
+                gone[k] = true
+                if k + 1 < n && (is_one_of(tokens.token(k + 1), ["bis", "ter", "quater"])
+                    || (tokens.token(k + 1).len() == 1 && !starts_with_digit(raw(query, tokens, k + 1)) && k + 2 < n)) {
+                    k += 1
+                    gone[k] = true
+                }
+                if k + 1 < n && tokens.from[k + 1] == tokens.to[k] + 1 && query[tokens.to[k].to_u64()] == ','
+                    && starts_with_digit(raw(query, tokens, k + 1)) {
+                    k += 1
+                } else { break }
+            }
+            some = true
+            continue
+        }
         // "17602-1234" is the postcode 17602.
         if numeric && i > 0 && typed.len() == 4 && all_digits(typed) && raw(query, tokens, i - 1).len() == 5 && all_digits(raw(query, tokens, i - 1))
             && tokens.from[i] == tokens.to[i - 1] + 1 && query[tokens.to[i - 1].to_u64()] == '-' {
@@ -110,7 +129,7 @@ pub fn clean(query: [u8], tokens: capillary.text.Tokens, mut out: std.bytes.Byte
     let last = false
     let comma = false
     for i in 0..n {
-        if i > 0 && comma_between(query, tokens, i - 1, i) { comma = true }
+        if i > 0 && comma_between(query, tokens, i - 1, i) && !(gone[i] && tokens.from[i] == tokens.to[i - 1] + 1) { comma = true }
         // "Hauptstraße" is two words in one place.
         if gone[i] || (i > 0 && tokens.from[i] == tokens.from[i - 1]) { continue }
         let from = tokens.from[i].to_u64()
@@ -248,4 +267,6 @@ test "postcodes are written as on the map" {
     assert cleaned("Walla Walla") == "="
     assert cleaned("8371 La Mesa Blvd, La Mesa") == "="
     assert cleaned("Lancaster PA 17602-1234") == "Lancaster PA 17602 "
+    assert cleaned("Avenida Sarmiento 2645,2647,2645 BIS, Montevideo") == "Avenida Sarmiento 2645, Montevideo"
+    assert cleaned("1678,1678 BIS,1678 A Voltead") == "1678 Voltead"
 }
