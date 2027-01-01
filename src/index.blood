@@ -106,7 +106,8 @@ pub fn typo_buckets_for(terms: u64) -> u64 {
 }
 @inline pub fn typo_entry_bytes(term_bits: u32) -> u64 { if term_bits <= 20 { 3 } else { 4 } }
 @inline pub fn rank_bytes(terms: u64) -> u64 { if terms < (1 << 19) { 3 } else { 4 } }
-pub fn bits_for(n: u64) -> u32 { let bits: u32 = 0; while bits < 64 && n > 1u64 << bits { bits += 1 }; bits }
+pub const APP_VERSION: str = "0.14.0"
+pub fn bits_for(n: u64) -> u32 { if n <= 1 { 0 } else { (64 - (n - 1).leading_zeros()).to_u32() } }
 @inline @overflow(wrap) pub fn typo_rest(hash: u64, term_bits: u32, rest_bits: u32) -> u32 {
     let kept = std.num.min(rest_bits, typo_entry_bytes(term_bits).to_u32() * 8 - term_bits)
     ((hash & ((1u64 << rest_bits) - 1)) >> (rest_bits - kept)).to_u32()
@@ -476,12 +477,11 @@ pub fn place_bits(from: u16, to: u16) -> u32 { std.num.min(bits_for(to.to_u64().
 }
 
 @inline priv fn grid_coord(v: i32, bias: i64, unit: i64) -> u64 { std.num.max((v.to_i64() + bias) / unit, 0).to_u64() }
-@inline pub fn cell_row(lat: i32) -> u64 { grid_coord(lat, 900_000_000, CELL_UNITS) }
-@inline pub fn cell_column(lon: i32) -> u64 { grid_coord(lon, 1_800_000_000, CELL_UNITS) }
-@inline pub fn cell_key(row: u64, column: u64) -> u64 { row * (LAST_COLUMN + 1) + column }
-@inline pub fn house_cell_row(lat: i32) -> u64 { grid_coord(lat, 900_000_000, HOUSE_CELL_UNITS) }
-@inline pub fn house_cell_column(lon: i32) -> u64 { grid_coord(lon, 1_800_000_000, HOUSE_CELL_UNITS) }
-@inline pub fn house_cell_key(row: u64, column: u64) -> u64 { row * (HOUSE_LAST_COLUMN + 1) + column }
+@inline pub fn cell_row(lat: i32, fine: bool = false) -> u64 { grid_coord(lat, 900_000_000, if fine { HOUSE_CELL_UNITS } else { CELL_UNITS }) }
+@inline pub fn cell_column(lon: i32, fine: bool = false) -> u64 { grid_coord(lon, 1_800_000_000, if fine { HOUSE_CELL_UNITS } else { CELL_UNITS }) }
+@inline pub fn cell_key(row: u64, column: u64, fine: bool = false) -> u64 { row * (if fine { HOUSE_LAST_COLUMN } else { LAST_COLUMN } + 1) + column }
+@inline pub fn Db.country_count(db: Db) -> u64 { db.l.spans[COUNTRIES].len / (COUNTRY_WORDS * 4) }
+
 
 @inline @overflow(wrap) pub fn Db.standing(db: Db, doc: u32) -> u64 { u64_le(db.d, db.l.spans[STANDING_RAW].at + doc.to_u64() * 8) }
 

@@ -79,13 +79,7 @@ priv const MOST_PLACE_POINTS: i64 = (capillary.rank.HOME_POINTS + capillary.rank
 
 @overflow(wrap) priv fn best_parts_first(mut s: Searcher) {
     let n = s.parts.len(); if n < 2 { return }; s.work += n / 16
-    if n <= 32 {
-        for i in 1..n {
-            let (p, j) = (s.parts[i], i)
-            while j > 0 && s.parts[j - 1].most < p.most { s.parts[j] = s.parts[j - 1]; j -= 1 }; s.parts[j] = p
-        }
-        return
-    }
+    if n <= 32 { capillary.index.sort_small(mut s.parts) { a, b => a.most < b.most }; return }
     let (min_r, max_r) = (std.u64.MAX, 0u64); s.noted.clear(); s.sorting.clear()
     for i in 0..n {
         let p = s.parts[i]; s.noted.push(p)
@@ -119,11 +113,11 @@ priv fn fill_ranges(db: capillary.index.Db, w: Word, mut s: Searcher) needs { ca
     for r in s.ranges {
         for l in s.lands {
             let (from, to) = (std.num.max(r.from, l.from), std.num.min(r.to, l.to))
-            if from < to { s.sorting.push((from.to_u64() << 32) | to.to_u64()) }
+            if from < to { s.sorting.push(pack_u32(from, to)) }
         }
     }
     sort_u64_fast(mut s.sorting); s.ranges.clear()
-    for pair in s.sorting { s.ranges.push(Range { from: (pair >> 32).to_u32(), to: (pair & 0xffff_ffff).to_u32() }) }
+    for pair in s.sorting { let (from, to) = unpack_u32(pair); s.ranges.push(Range { from, to }) }
 }
 priv fn load_ranges(db: capillary.index.Db, w: Word, mut s: Searcher) needs { capillary.paging.Ahead } {
     if s.fetcher.disabled { return }
@@ -135,7 +129,7 @@ priv fn load_ranges(db: capillary.index.Db, w: Word, mut s: Searcher) needs { ca
 priv fn add_ranges_span(db: capillary.index.Db, from: u64, to: u64, mut out: Vec<u64>) {
     for i in from..to {
         let (a, b) = (db.u32_at(capillary.index.AREA_RANGES, i * 2), db.u32_at(capillary.index.AREA_RANGES, i * 2 + 1))
-        out.push((a.to_u64() << 32) | b.to_u64())
+        out.push(pack_u32(a, b))
     }
 }
 
@@ -254,13 +248,8 @@ priv fn learn_around(db: capillary.index.Db, mut s: Searcher) needs { capillary.
     db: capillary.index.Db, query: [u8], request: Request, floor: i64, mut s: Searcher,
 ) needs { capillary.paging.Ahead } {
     let sort_min = if s.fetcher.disabled { 8u64 } else { TOGETHER }
-    let (kept, enough) = (0u64, if request.full_scan { std.i64.MIN } else { bar(s) })
-    s.ready.clear(); s.work += s.waiting.len() / 64
-    for i in 0..s.waiting.len() {
-        let x = s.waiting[i]; if x.most + x.near <= enough && !request.full_scan { continue }
-        if x.most + x.near >= floor { s.ready.push(x) } else { s.waiting[kept] = x; kept += 1 }
-    }
-    s.waiting.truncate(kept)
+    s.work += s.waiting.len() / 64
+    partition_waiting(mut s.waiting, floor, if request.full_scan { std.i64.MIN } else { bar(s) }, request.full_scan, mut s.ready)
     if s.ready.len() > sort_min {
         s.sorting.clear()
         for i in 0..s.ready.len() {

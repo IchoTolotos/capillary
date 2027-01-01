@@ -293,19 +293,19 @@ priv fn try_two_number_leaders(
         else { (seed_r, 222.0f64, 5u64, 6u64) }
     let rows = std.num.min((r_m / step).to_u64() + 1, max_r)
     let cols = std.num.min((r_m / std.num.max(s.near_scale * step, 1.0)).to_u64() + 1, max_c)
-    let (row, col, last_col) = if fine {
-        (capillary.index.house_cell_row(p.lat), capillary.index.house_cell_column(p.lon), capillary.index.HOUSE_LAST_COLUMN)
-    } else { (capillary.index.cell_row(p.lat), capillary.index.cell_column(p.lon), capillary.index.LAST_COLUMN) }
+    let (row, col, last_col) = (
+        capillary.index.cell_row(p.lat, fine), capillary.index.cell_column(p.lon, fine),
+        if fine { capillary.index.HOUSE_LAST_COLUMN } else { capillary.index.LAST_COLUMN },
+    )
     let (left, right) = (col.saturating_sub(cols), std.num.min(col + cols, last_col))
     let (guide, sec) = if fine { (capillary.index.DOC_CELL_GUIDE, capillary.index.DOC_CELLS) }
         else { (capillary.index.STREET_CELL_GUIDE, capillary.index.STREET_CELLS) }
-    let (base, mask) = (db.l.spans[sec].at, (1u64 << capillary.index.CELL_NUMBER_BITS) - 1)
+    let (base, mask) = (db.l.spans[sec].at, std.u64.mask_below(capillary.index.CELL_NUMBER_BITS.to_u64()))
     for r in row.saturating_sub(rows)..row + rows + 1 {
-        let (lo, hi) = if fine { (capillary.index.house_cell_key(r, left), capillary.index.house_cell_key(r, right) + 1) }
-            else { (capillary.index.cell_key(r, left), capillary.index.cell_key(r, right) + 1) }
-        let (from, to) = if fine { db.fine_bundles(guide, lo, hi) } else { db.bundles(guide, lo, hi) }
+        let (lo, hi) = (capillary.index.cell_key(r, left, fine), capillary.index.cell_key(r, right, fine) + 1)
+        let (from, to) = db.bundles(guide, lo, hi, fine)
         if !s.fetcher.disabled {
-            let (st, ln) = if fine { db.fine_bundles_span(guide, sec, from, to) } else { db.bundles_span(guide, sec, from, to) }
+            let (st, ln) = db.bundles_span(guide, sec, from, to, fine)
             s.fetcher.fetch(db.d, st, ln)
         }
         if fine {
@@ -432,7 +432,7 @@ priv fn names_house(t: [u8]) -> bool {
     if whole_db { merge_sorted_ranges(s.sorting, mut s.common) } else {
         let (at, rn) = (0u64, s.ranges.len())
         for pair in s.sorting {
-            let (from, to) = ((pair >> 32).to_u32(), (pair & 0xffff_ffff).to_u32())
+            let (from, to) = unpack_u32(pair)
             while at < rn && s.ranges[at].to <= from { at += 1 }; let i = at
             while i < rn && s.ranges[i].from < to {
                 let (lo, hi, n) = (std.num.max(from, s.ranges[i].from), std.num.min(to, s.ranges[i].to), s.common.len())
@@ -516,7 +516,7 @@ priv fn add_ranges_inside(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searc
         let (from, to) = (db.u32_at(capillary.index.AREA_RANGES, i * 2), db.u32_at(capillary.index.AREA_RANGES, i * 2 + 1))
         if r < s.ranges.len() && s.ranges[r].to <= from { r = first_true(r + 1, s.ranges.len()) { k => s.ranges[k].to > from } }
         if r == s.ranges.len() { return }
-        if s.ranges[r].from < to { s.sorting.push((from.to_u64() << 32) | to.to_u64()) }
+        if s.ranges[r].from < to { s.sorting.push(pack_u32(from, to)) }
     }
 }
 priv fn read_whole(s: Searcher, lo: u64, hi: u64, ordered: bool) -> bool {
@@ -919,12 +919,7 @@ priv fn add_postings(
 @overflow(wrap) priv fn look_at_rough(
     db: capillary.index.Db, request: Request, floor: i64, place: bool, done: u32, num_mask: u32, mut s: Searcher,
 ) needs { capillary.paging.Ahead } {
-    let (cur_bar, kept) = (if floor == std.i64.MIN { floor } else { bar(s) }, 0u64); s.ready.clear()
-    for i in 0..s.rough.len() {
-        let x = s.rough[i]
-        if x.most + x.near >= floor { s.ready.push(x) } else if x.most + x.near > cur_bar { s.rough[kept] = x; kept += 1 }
-    }
-    s.rough.truncate(kept)
+    partition_waiting(mut s.rough, floor, if floor == std.i64.MIN { floor } else { bar(s) }, floor == std.i64.MIN, mut s.ready)
     if !s.fetcher.disabled && s.ready.len() > 256 {
         s.sorting.clear(); for i in 0..s.ready.len() { s.sorting.push((s.ready[i].id.to_u64() << 32) | i) }; reorder_ready(mut s)
     }

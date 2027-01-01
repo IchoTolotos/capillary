@@ -16,27 +16,10 @@ pub fn Tokens.clear(mut t: Tokens) { t.bytes.clear(); t.spans.clear() }
 @inline pub fn Tokens.start(t: Tokens, i: u64) -> u64 { if i == 0 { 0 } else { t.spans.view_of().end[i - 1].to_u64() } }
 @inline pub fn Tokens.token(t: Tokens, i: u64) -> [u8] { t.bytes.view_range(t.start(i), t.spans.view_of().end[i].to_u64()) }
 
-@inline pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
-@inline pub fn starts_with_digit(t: [u8]) -> bool { t.len() > 0 && is_digit(t[0]) }
-@inline pub fn all_digits(t: [u8]) -> bool { for b in t { if !is_digit(b) { return false } }; true }
+@inline pub fn is_digit(b: u8) -> bool { std.text.is_ascii_digit(b) }
+@inline pub fn starts_with_digit(t: [u8]) -> bool { t.len() > 0 && std.text.is_ascii_digit(t[0]) }
+@inline pub fn all_digits(t: [u8]) -> bool { for b in t { if !std.text.is_ascii_digit(b) { return false } }; true }
 @inline pub fn is_one_of(t: [u8], words: [view str]) -> bool { for w in words { if std.bytes.eq(t, w) { return true } }; false }
-
-@inline
-priv fn read_scalar(s: [u8], at: u64) -> (u32, u64) {
-    let b0 = s[at].to_u32()
-    if b0 < 0x80 { return (b0, 1) }
-    let left = s.len() - at
-    if b0 >= 0xc2 && b0 < 0xe0 && left >= 2 { return (((b0 & 0x1f) << 6) | (s[at + 1].to_u32() & 0x3f), 2) }
-    if b0 >= 0xe0 && b0 < 0xf0 && left >= 3 {
-        let cp = ((b0 & 0x0f) << 12) | ((s[at + 1].to_u32() & 0x3f) << 6) | (s[at + 2].to_u32() & 0x3f)
-        if cp >= 0x800 { return (cp, 3) }
-    }
-    if b0 >= 0xf0 && b0 < 0xf5 && left >= 4 {
-        let cp = ((b0 & 0x07) << 18) | ((s[at + 1].to_u32() & 0x3f) << 12) | ((s[at + 2].to_u32() & 0x3f) << 6) | (s[at + 3].to_u32() & 0x3f)
-        if cp >= 0x10000 { return (cp, 4) }
-    }
-    (0xfffd, 1)
-}
 
 /// 0 keeps, 1 ends token, 2 drops, else LE-packed UTF-8 replacement.
 @inline
@@ -58,8 +41,8 @@ pub fn tokenize(s: [u8], mut t: Tokens) {
     while at < s.len() {
         let b = s[at]
         if b < 0x80 {
-            let upper = b >= 'A' && b <= 'Z'
-            if (b >= 'a' && b <= 'z') || is_digit(b) || upper {
+            let upper = std.text.is_ascii_upper(b)
+            if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || upper {
                 if t.bytes.len() == start { from = at }
                 t.bytes.push_byte(if upper { b + 32 } else { b })
             } else {
@@ -70,7 +53,7 @@ pub fn tokenize(s: [u8], mut t: Tokens) {
             at += 1
             continue
         }
-        let (cp, clen) = read_scalar(s, at)
+        let (cp, clen) = match try std.bytes.decode_utf8_at(s, at) { .Ok(d) => { let c: u32 = d.c; (c, d.len) }, .Err(_) => (0xfffdu32, 1u64) }
         let f = fold(cp)
         if f == 1 {
             finish(mut t, start, from, at, depth > 0)

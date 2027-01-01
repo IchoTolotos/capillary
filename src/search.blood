@@ -229,24 +229,37 @@ pub fn Searcher.tidy(mut s: Searcher) {
 @inline priv fn sort_u64_fast(mut v: Vec<u64>) {
     if v.len() <= 256 { capillary.index.sort_small(mut v) { a, b => a > b } } else { v.sort_u64() }
 }
-@inline priv fn only(doc: u32) -> u64 { (doc.to_u64() << 32) | (doc.to_u64() + 1) }
+@inline priv fn pack_u32(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+@inline priv fn unpack_u32(p: u64) -> (u32, u32) { ((p >> 32).to_u32(), (p & 0xffff_ffff).to_u32()) }
+@inline priv fn only(doc: u32) -> u64 { pack_u32(doc, doc + 1) }
+@inline @overflow(wrap) priv fn partition_waiting(
+    mut src: Vec<Waiting>, floor: i64, bar: i64, full_scan: bool, mut ready: Vec<Waiting>,
+) {
+    let kept: u64 = 0; ready.clear()
+    for i in 0..src.len() {
+        let x = src[i]; let v = x.most + x.near
+        if !full_scan && v <= bar { continue }
+        if v >= floor { ready.push(x) } else { src[kept] = x; kept += 1 }
+    }
+    src.truncate(kept)
+}
 @inline @overflow(wrap) priv fn bsearch(from: u64, to: u64, less: u64 -> bool) -> u64 {
     let (lo, hi) = (from, to); while lo < hi { let mid = (lo + hi) / 2; if less(mid) { lo = mid + 1 } else { hi = mid } }; lo
 }
 priv fn merge_sorted_ranges(pairs: Vec<u64>, mut out: Vec<Range>) {
     for pair in pairs {
-        let (from, to, n) = ((pair >> 32).to_u32(), (pair & 0xffff_ffff).to_u32(), out.len())
+        let ((from, to), n) = (unpack_u32(pair), out.len())
         if n > 0 && from <= out[n - 1].to { out[n - 1].to = std.num.max(out[n - 1].to, to) } else { out.push(Range { from, to }) }
     }
 }
 priv fn collect_code_lands(db: capillary.index.Db, codes: u8, filter: Vec<Range>, mut out: Vec<Range>) {
-    for i in 0..db.l.spans[capillary.index.COUNTRIES].len / (capillary.index.COUNTRY_WORDS * 4) {
+    for i in 0..db.country_count() {
         let row = i * capillary.index.COUNTRY_WORDS
         if code_shape(db.u32_at(capillary.index.COUNTRIES, row)) & codes == 0 { continue }
         let land = Range { from: db.u32_at(capillary.index.COUNTRIES, row + 1), to: db.u32_at(capillary.index.COUNTRIES, row + 2) }
         if filter.is_empty() || in_ranges(filter, land.from) { out.push(land) }
     }
-    out.sort_unstable_by { (a: Range, b: Range) -> Ordering => a.from.cmp(b.from) }
+    out.sort_by_key { r => r.from }
 }
 priv fn retokenize_words(
     db: capillary.index.Db, blooms: capillary.index.Blooms, text: [u8], unfinished: bool, mut s: Searcher,

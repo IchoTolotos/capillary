@@ -27,7 +27,7 @@ if [[ "${CAPILLARY_USE_DOCKER:-0}" != "1" ]]; then
   if [[ -n "${BLOOD_TOOLCHAIN:-}" ]]; then
     candidates+=("$BLOOD_TOOLCHAIN" "$(dirname "$BLOOD_TOOLCHAIN")" "$blood_home/toolchains/$BLOOD_TOOLCHAIN" "$blood_home/toolchains/v$BLOOD_TOOLCHAIN")
   fi
-  candidates+=("$blood_home/default" "$blood_home/toolchains/v0.0.28")
+  candidates+=("$blood_home/default" "$blood_home/toolchains/v0.0.30")
   if command -v blood >/dev/null 2>&1; then
     candidates+=("$(dirname "$(realpath "$(command -v blood)")")")
   fi

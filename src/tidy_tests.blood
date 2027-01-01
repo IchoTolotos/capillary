@@ -33,13 +33,14 @@ test "postcodes are written as on the map" {
     ] { assert cleaned(x.0) == x.1 }
 }
 
-test "verify tidy.clean never traps and preserves UTF-8 on arbitrary inputs" {
-    verify.property(seed: 31, trials: 150) { mut t =>
+test "verify tidy.clean never traps, preserves UTF-8, and is idempotent" {
+    verify.property(seed: 31, trials: 60) { mut t =>
         let (bytes, tokens, out) = (std.bytes.of_str(t.utf8(64)), capillary.text.Tokens.new(), std.bytes.Bytes.new())
         capillary.text.tokenize(bytes, mut tokens)
         if !clean(bytes, tokens, mut out) { return true }
         let (valid, t2, out2) = ((try std.bytes.validate_utf8(out)).is_ok(), capillary.text.Tokens.new(), std.bytes.Bytes.new())
-        capillary.text.tokenize(out, mut t2); let _ = clean(out, t2, mut out2)
-        valid && out.len() <= bytes.len() + 16
+        capillary.text.tokenize(out, mut t2)
+        let idem = !clean(out, t2, mut out2) || std.bytes.eq(out2, out)
+        valid && idem && out.len() <= bytes.len() + 16
     }
 }

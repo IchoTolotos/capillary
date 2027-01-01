@@ -11,6 +11,13 @@ pub fn grid_cell(lat: i32, lon: i32, shift: i64) -> u64 {
     let col = ((lon.to_i64() + 1_800_000_000) >> shift).to_u64()
     (row << 32) | col
 }
+@inline
+pub fn cell_offset(lat: i32, lon: i32, shift: i64, down: i64, right: i64) -> u64 {
+    let c = grid_cell(lat, lon, shift)
+    let r = std.num.max((c >> 32).to_i64() + down, 0).to_u64()
+    let col = std.num.max((c & 0xffff_ffff).to_i64() + right, 0).to_u64()
+    (r << 16) | col
+}
 
 @inline
 pub fn distance_sq_scaled(lat1: i32, lon1: i32, lat2: i32, lon2: i32, scale: f64) -> f64 {

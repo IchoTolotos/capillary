@@ -163,7 +163,7 @@ priv fn lead_blank(typed: [u8]) -> u64 {
 priv fn poor(s: Searcher) -> bool { s.hits.is_empty() || s.hits[0].score < capillary.rank.WEAK_ANSWER }
 priv fn find_lands(db: capillary.index.Db, countries: Vec<u32>, mut lands: Vec<Range>) {
     lands.clear(); if countries.is_empty() { return }
-    for i in 0..db.l.spans[capillary.index.COUNTRIES].len / (capillary.index.COUNTRY_WORDS * 4) {
+    for i in 0..db.country_count() {
         let row = i * capillary.index.COUNTRY_WORDS; if !countries.contains(db.u32_at(capillary.index.COUNTRIES, row)) { continue }
         let (from, to, n) = (db.u32_at(capillary.index.COUNTRIES, row + 1), db.u32_at(capillary.index.COUNTRIES, row + 2), lands.len())
         if n > 0 && lands[n - 1].to == from { lands[n - 1].to = to } else { lands.push(Range { from, to }) }
@@ -727,11 +727,11 @@ priv fn try_most_words(db: capillary.index.Db, query: [u8], request: Request, mu
             if codes & ~set.lost != 0 && round == 0 && (codes & set.lost != 0 || !only_with_code(db, s, codes, mut set.ranges)) {
                 continue
             }
-            if !for o in places { if o.lost == set.lost { break true } } else { false } { places.push(move set) }
+            if !places.view_of().any({ o => o.lost == set.lost }) { places.push(move set) }
         }
-        code_known = round == 0 && !places.is_empty() && for set in places { if codes & ~set.lost != 0 { break true } } else { false }
+        code_known = round == 0 && !places.is_empty() && places.view_of().any { set => codes & ~set.lost != 0 }
     }
-    places.sort_by { (a: Kept, b: Kept) -> Ordering => a.price.cmp(b.price) }
+    places.sort_by_key { p => p.price }
     let (knowns, most) = (Vec.new<u32>(), 0i64)
     for set in places {
         let (known, worth) = (0u32, 0i64)

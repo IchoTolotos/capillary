@@ -6,7 +6,7 @@
 namespace capillary.server
 
 priv const RECORD: u64 = 4096; priv const LONGEST_TARGET: u64 = 4000; priv const TEXT_AT: u64 = 24
-priv const MOST_REFUSED: u64 = RECORD / 8 - 1; priv const VERSION: str = "capillary 0.14.0"
+priv const MOST_REFUSED: u64 = RECORD / 8 - 1
 priv const HANGS_NS: u64 = 10_000_000_000; priv const STOPS_NS: u64 = 5_000_000_000; priv const REPORT_NS: u64 = 15_000_000_000
 priv const RAM_INDEX_MAX: u64 = 2 * 1024 * 1024 * 1024; priv const WARM_MIN_BUDGET: u64 = 6 * 1024 * 1024 * 1024
 priv const ROUTE_STATUS: u32 = 8; priv const ROUTE_BATCH: u32 = 9
@@ -32,8 +32,9 @@ priv fn ServerMetrics.close(move m: ServerMetrics) {
     req_api.close(); req_reverse.close(); bad.close(); refused.close(); empty.close(); incomplete.close(); duration.close()
 }
 priv fn init_metrics(name: str) -> (metrics.Registry, ServerMetrics) fails { metrics.Error } {
-    let lbl = [metrics.Label { name: "process", value: name.clone() }]
-    let reg = metrics.Registry.with_config("capillary", lbl)?; errdefer reg.close()
+    let reg = metrics.Registry.with_config(metrics.Registry.Config {
+        prefix: .Some("capillary"), const_labels: [metrics.Label { name: "process", value: name.clone() }],
+    })?; errdefer reg.close()
     let reqs = reg.counter_vec("requests_total", "Total requests handled.", ["path"])?; defer reqs.close()
     let req_api = reqs.get_or_create(["api"])?; errdefer req_api.close()
     let req_reverse = reqs.get_or_create(["reverse"])?; errdefer req_reverse.close()
@@ -48,8 +49,7 @@ priv fn init_metrics(name: str) -> (metrics.Registry, ServerMetrics) fails { met
     }; (move reg, move st)
 }
 priv fn report(file: str, reg: metrics.Registry) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open("$file.part", std.sys.OpenHow.Truncate)?; defer { std.sys.Fs.close(move fd) ?? () }
-    std.sys.Fs.write_all(fd, std.bytes.of_str(reg.export_prometheus()))?; std.sys.Fs.rename("$file.part", file)?
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(reg.export_prometheus()))?
 }
 
 priv linear enum IndexBacking { Ram { bytes: std.sync.Shared<Vec<u8>> }, Disk { map: std.ReadMap } }
@@ -112,9 +112,7 @@ priv fn message(mut b: std.bytes.Bytes, s: str) { b.clear(); b.push_str(std.json
 priv fn json_response(status: u16, move out: std.bytes.Bytes) -> http.Response {
     http.Response { status, content_type: "application/json", headers: "", body: http.Body.Bytes(out.into_vec()) }
 }
-priv fn json_msg(status: u16, s: str) -> http.Response {
-    let out = std.bytes.Bytes.with_capacity(s.len() + 24); message(mut out, s); json_response(status, move out)
-}
+priv fn json_msg(status: u16, s: str) -> http.Response { http.Response.json(status, MessageReply { message: s.clone() }) }
 priv fn register_routes(mut b: http.RouterBuilder, get_plan: http.BodyPlan, batch_plan: http.BodyPlan) fails { http.RouteConflict } {
     let gets = ["/api", "/api/", "/autocomplete", "/geocode", "/structured", "/reverse", "/reverse/", "/status"]
     for i in 0..gets.len() { b.add_with_plan(http.Method.Get, gets[i], (i + 1).to_u32(), get_plan)? }
@@ -275,7 +273,7 @@ priv fn status_with_bytes(
     shared.blooms.with { b => capillary.search.search_with_blooms(db, b, sample, capillary.search.Request { limit: 1 }, mut s) }
     let ok = !s.hits.is_empty(); s.tidy(); let date = std.bytes.to_str(capillary.index.data_date(db.d)) ?? ""
     out.push_str(std.json.encode(StatusReply {
-        status: if ok { "Ok" } else { "Error" }, import_date: date, version: VERSION, entries: db.l.docs, houses: db.l.houses,
+        status: if ok { "Ok" } else { "Error" }, import_date: date, version: "capillary ${capillary.index.APP_VERSION}", entries: db.l.docs, houses: db.l.houses,
     })); if ok { 200 } else { 500 }
 }
 priv fn write_status(
@@ -607,7 +605,7 @@ priv fn build_name(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sy
     if (try capillary.index.read_layout(map.view_of())).is_err() { return .None }
     let prog = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))?
     let date = std.text.from_utf8_lossy(capillary.index.data_date(map.view_of()))
-    .Some("$VERSION ${prog.len} ${prog.modified.ns} | $date ${map.view_of().len()}")
+    .Some("capillary ${capillary.index.APP_VERSION} ${prog.len} ${prog.modified.ns} | $date ${map.view_of().len()}")
 }
 priv fn load_shared(
     d: [u8], name: str, path: str, has_ref: bool, in_ram: bool, ref_at: u64, fault: Option<str>,

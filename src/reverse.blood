@@ -136,11 +136,10 @@ priv fn street_cell_distance_sq(q: Query, cell: u64, e_lat: i32, e_lon: i32, mor
 }
 
 @inline priv fn col_of(fine: bool, lon: i32) -> u64 {
-    if fine { capillary.index.house_cell_column(lon) } else { capillary.index.cell_column(lon) }
+    capillary.index.cell_column(lon, fine)
 }
 priv fn grid_box(fine: bool, lat_lo: i32, lat_hi: i32, lon_lo: i64, lon_hi: i64, wrapped: bool) -> GridBox {
-    let r_lo = if fine { capillary.index.house_cell_row(lat_lo) } else { capillary.index.cell_row(lat_lo) }
-    let r_hi = if fine { capillary.index.house_cell_row(lat_hi) } else { capillary.index.cell_row(lat_hi) }
+    let (r_lo, r_hi) = (capillary.index.cell_row(lat_lo, fine), capillary.index.cell_row(lat_hi, fine))
     let (c_lo, c_hi) = if wrapped { (0u64, 0u64) } else { (col_of(fine, lon_lo.to_i32()), col_of(fine, lon_hi.to_i32())) }
     GridBox { valid: !wrapped, r_lo, r_hi, c_lo, c_hi }
 }
@@ -152,11 +151,11 @@ priv fn scan_cell_span(
     let (guide, data) = if kind == 0 { (capillary.index.CELL_GUIDE, capillary.index.CELLS) }
         else if kind == 1 { (capillary.index.DOC_CELL_GUIDE, capillary.index.DOC_CELLS) }
         else { (capillary.index.STREET_CELL_GUIDE, capillary.index.STREET_CELLS) }
-    let (lo, hi) = if kind < 2 { (capillary.index.house_cell_key(r, left), capillary.index.house_cell_key(r, right) + 1) }
-        else { (capillary.index.cell_key(r, left), capillary.index.cell_key(r, right) + 1) }
-    let (from, to) = if kind < 2 { db.fine_bundles(guide, lo, hi) } else { db.bundles(guide, lo, hi) }
+    let fine = kind < 2
+    let (lo, hi) = (capillary.index.cell_key(r, left, fine), capillary.index.cell_key(r, right, fine) + 1)
+    let (from, to) = db.bundles(guide, lo, hi, fine)
     if pass == 0 {
-        let (at, len) = if kind < 2 { db.fine_bundles_span(guide, data, from, to) } else { db.bundles_span(guide, data, from, to) }
+        let (at, len) = db.bundles_span(guide, data, from, to, fine)
         f.fetch(db.d, at, len); return
     }
     let (base, bits) = (db.l.spans[data].at, capillary.index.CELL_NUMBER_BITS)

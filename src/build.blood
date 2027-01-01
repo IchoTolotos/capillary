@@ -47,7 +47,7 @@ priv fn street_cell(lat: i32, lon: i32) -> u64 {
     capillary.index.cell_key(capillary.index.cell_row(lat), capillary.index.cell_column(lon))
 }
 priv fn fine_cell(lat: i32, lon: i32) -> u64 {
-    capillary.index.house_cell_key(capillary.index.house_cell_row(lat), capillary.index.house_cell_column(lon))
+    capillary.index.cell_key(capillary.index.cell_row(lat, true), capillary.index.cell_column(lon, true), true)
 }
 priv fn short_text(all: capillary.intern.Interner, id: u32) -> [u8] from { all } {
     let t = all.at(id); t[0..std.num.min(t.len(), 65_535)]
@@ -71,7 +71,6 @@ priv fn sort_interner(interner: capillary.intern.Interner) -> (Vec<u32>, Vec<u32
 priv struct Strings { ids: Vec<u32> = [], known: Vec<bool> }
 priv fn Strings.put(mut s: Strings, id: u32) { if !s.known[id.to_u64()] { s.known[id.to_u64()] = true; s.ids.push(id) } }
 pub struct Countries { pub codes: Vec<str> = [], pub names: Vec<[str; 4]> = [] }
-@derive(std.Json) priv struct DumpLineKind { @std.Json(rename: "type") kind: str = "" }
 @derive(std.Json) priv struct CountryNamesJson {
     name: str = "", @std.Json(rename: "name:de") de: str = "",
     @std.Json(rename: "name:en") en: str = "", @std.Json(rename: "name:fr") fr: str = "",
@@ -112,8 +111,9 @@ pub struct Prepared {
 priv struct Group { letters: std.bytes.Bytes = std.bytes.Bytes.new(), names: Vec<(u32, u32)> = [], patches: Vec<(u32, u32)> = [] }
 
 pub fn read_countries(line: [u8], mut out: Countries) fails { std.json.Bad } {
-    if std.json.decode_bytes<DumpLineKind>(line)?.kind != "CountryInfo" { return }
-    for e in std.json.decode_bytes<CountryInfoLine>(line)?.content {
+    let c = std.json.Cursor.new(line)
+    if c.opt_str("type")? != .Some("CountryInfo") { return }
+    for e in c.decode<CountryInfoLine>()?.content {
         out.codes.push(e.country_code.clone())
         out.names.push([e.name.name.clone(), e.name.de.clone(), e.name.en.clone(), e.name.fr.clone()])
     }
@@ -362,7 +362,7 @@ priv fn forget_fame_of_chains(rows: capillary.dump.Rows, mut drafts: Vec<Draft>)
             list.push(((local_name(rows, d.names).to_u64() << 16) | d.importance.to_u64(), i.to_u32()))
         }
     }
-    list.sort_unstable_by { (a, b) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    sort_pairs(mut list)
     let from: u64 = 0
     while from < list.len() {
         let to = from + 1; while to < list.len() && list[to].0 == list[from].0 { to += 1 }
@@ -874,12 +874,9 @@ priv fn write_fine_cells(mut w: Writer, c: Country, houses: bool, mut out: CellR
                 if d.kind != KIND_STREET { items.push((fine_cell(d.lat, d.lon), number.to_u32())) }
             }
         }
-        sort_pairs(mut items); let deduped: Vec<(u64, u32)> = Vec.with_capacity(items.len())
-        for it in items {
-            if deduped.is_empty() || deduped[deduped.len() - 1].0 != it.0 || deduped[deduped.len() - 1].1 != it.1 { deduped.push(it) }
-        }
+        sort_pairs(mut items); items.dedup_by { a, b => a.0 == b.0 && a.1 == b.1 }
         let (bytes, guide) = (std.bytes.Bytes.new(), Vec.new<u64>())
-        capillary.index.pack_fine_cells(deduped, 0, mut bytes, mut guide); (move bytes, move guide)
+        capillary.index.pack_fine_cells(items, 0, mut bytes, mut guide); (move bytes, move guide)
     }
     emit_cell_runs(mut w, if houses { P_HOUSE_CELLS } else { P_DOC_CELLS }, runs, mut out)?
 }

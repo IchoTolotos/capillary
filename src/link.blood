@@ -349,7 +349,7 @@ priv fn join_postings(mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>, t
     for x in gather(parts, maps, terms.sums.view_of().beside, true) { packed.add(x, mut w, parts, maps)? }
     assert packed.count() < 1 << 31; packed.pack(true, mut w, parts, maps)?
     w.u64(0)?; w.end(capillary.index.POSTINGS)?; w.section_bytes(capillary.index.BLOCKS, packed.blocks)?
-    at.sort_unstable_by { (a, b) -> Ordering => a.0.cmp(b.0) }
+    at.sort_unstable_by { (a, b) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
     let beg_bytes = std.bytes.Bytes.with_capacity(at.len() * capillary.index.BeginningRow.fixed_size())
     for l in at { capillary.index.BeginningRow { hash: l.0, from: l.1.to_u32(), to: l.2.to_u32() }.write_le(mut beg_bytes) }
     w.section_bytes(capillary.index.BEGINNINGS, beg_bytes)?; first_beside

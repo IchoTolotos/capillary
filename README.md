@@ -41,16 +41,16 @@ Measured on a dedicated Hetzner Cloud CCX33 (4 dedicated AMD EPYC-Milan vCPUs pe
 
 ## Quick start
 
-Use x86-64 Linux with Blood `0.0.28` (or Docker Engine), Bash and curl. Run these commands from the repository root.
+Use x86-64 Linux with Blood `0.0.30` (or Docker Engine), Bash and curl. Run these commands from the repository root.
 This example builds a small Luxembourg index from OpenStreetMap. It needs no account or API key.
 
 ```sh
-# With a local Blood 0.0.28 install (no Docker daemon needed for compilation):
+# With a local Blood 0.0.30 install (no Docker daemon needed for compilation):
 (cd src && blood pkg fetch)
 ./build-programs.sh
 
 # Or inside the pinned compiler container (buildable with bpack or Docker):
-# bpack build -t capillary-blood:0.0.28 container   # or: docker build -t capillary-blood:0.0.28 container
+# bpack build -t capillary-blood:0.0.30 container   # or: docker build -t capillary-blood:0.0.30 container
 # ./run.sh --net blood pkg fetch
 # CAPILLARY_USE_DOCKER=1 ./build-programs.sh
 

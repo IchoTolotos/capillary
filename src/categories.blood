@@ -58,9 +58,8 @@ pub fn words_for(land: u64, tag: [u8], mut out: Vec<view str>) {
         if !std.bytes.eq(tag, rule_tag) { continue }
         let at: u64 = 0
         while at <= spec.len() {
-            let (end, colon) = (at, at)
-            while end < spec.len() && spec.byte(end) != '|' { end += 1 }
-            while colon < end && spec.byte(colon) != ':' { colon += 1 }
+            let end = std.bytes.find_byte(spec, at, spec.len(), '|')
+            let colon = std.bytes.find_byte(spec, at, end, ':')
             if colon == end { out.push(spec[at..end]) } else {
                 let (mask, c) = (0u32, at)
                 while c + 2 <= colon {

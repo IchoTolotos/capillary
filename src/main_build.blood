@@ -106,8 +106,8 @@ priv enum Done {
 @derive(std.Json) priv struct DumpHeaderContent { data_timestamp: str = "" }
 @derive(std.Json) priv struct DumpHeaderLine { content: DumpHeaderContent = DumpHeaderContent {} }
 priv fn invalid_stdin() -> std.sys.IoError { std.sys.IoError { path: "stdin", kind: std.sys.IoKind.Invalid } }
-priv fn decode_zstd(mut dec: std.compress.zstd.Decoder, input: [u8], mut scratch: Vec<u8>, mut out: std.bytes.Bytes) -> bool {
-    scratch.clear(); if (try dec.push(input, mut scratch)).is_ok() { out.push_bytes(scratch); true } else { false }
+priv fn decode_zstd(mut dec: std.compress.zstd.Decoder, input: [u8], mut out: std.bytes.Bytes) -> bool {
+    (try dec.drain_with(input, 4 << 20) { bytes => out.push_bytes(bytes) }).is_ok()
 }
 priv fn read_into(mut dst: std.bytes.Bytes, mut failed: Option<std.sys.IoError>, mut last: bool) -> u64 needs { std.sys.Stdio } {
     match try std.sys.Stdio.read_in(mut dst) { .Ok(n) => n, .Err(e) => { failed = .Some(move e); last = true; 0 } }
@@ -129,22 +129,23 @@ priv fn send_chunk_error(empty: std.sync.Channel<Chunk>, full: std.sync.Channel<
     }
 }
 priv fn fill_chunks_zstd(first: [u8], empty: std.sync.Channel<Chunk>, full: std.sync.Channel<Chunk>) needs { std.sys.Stdio } {
-    let (rest, raw_in, scratch) = (std.bytes.Bytes.new(), std.bytes.Bytes.with_capacity(262_144), Vec.with_capacity<u8>(4 << 20))
+    let (rest, raw_in) = (std.bytes.Bytes.new(), std.bytes.Bytes.with_capacity(262_144))
     let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {
         max_out: std.u64.MAX, max_window: 128 << 20, reject_large_window: false,
     })
-    if !decode_zstd(mut dec, first, mut scratch, mut rest) { send_chunk_error(empty, full, invalid_stdin()); return }
+    if !decode_zstd(mut dec, first, mut rest) { send_chunk_error(empty, full, invalid_stdin()); return }
     loop {
         let .Some(chunk) = move next_chunk(empty, mut rest) else { return }; let eof = false
         while !chunk.last && chunk.text.len() < CHUNK {
             raw_in.clear(); if read_into(mut raw_in, mut chunk.failed, mut chunk.last) == 0 { eof = !chunk.last; break }
-            if !decode_zstd(mut dec, raw_in.view_of(), mut scratch, mut chunk.text) {
+            if !decode_zstd(mut dec, raw_in.view_of(), mut chunk.text) {
                 chunk.failed = .Some(invalid_stdin()); chunk.last = true
             }
         }
         if eof {
-            scratch.clear()
-            if (try dec.finish(mut scratch)).is_ok() { chunk.text.push_bytes(scratch) } else { chunk.failed = .Some(invalid_stdin()) }
+            if (try std.compress.zstd.Decoder.finish_with(move dec) { bytes => chunk.text.push_bytes(bytes) }).is_err() {
+                chunk.failed = .Some(invalid_stdin())
+            }
             chunk.last = true; let _ = full.send(move chunk); return
         }
         if send_chunk(full, move chunk, mut rest) { return }
@@ -232,7 +233,7 @@ priv fn read_header(all: [u8], mut countries: Countries, mut date: std.bytes.Byt
     for _i in 0..2 {
         if at >= all.len() { return }
         let start = at; let line = all[start..std.bytes.next_line(all, mut at)]
-        if std.json.decode_bytes<DumpLineKind>(line)?.kind == "NominatimDumpFile" {
+        if std.json.Cursor.new(line).opt_str("type")? == .Some("NominatimDumpFile") {
             date.push_str(std.json.decode_bytes<DumpHeaderLine>(line)?.content.data_timestamp)
         }
         read_countries(line, mut countries)?

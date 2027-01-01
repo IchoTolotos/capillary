@@ -46,9 +46,9 @@ priv fn assert_all(db: capillary.index.Db, opts: str, want: str, qs: [str])
 { for q in qs { assert ask_db(db, q, opts)? == want } }
 priv fn build_bytes(dump: str, path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.registers.BadRegister }
-{ let _ = capillary.build.build_from_text(std.bytes.of_str(dump), path)?; std.sys.Fs.read(path)? }
+{ capillary.fixture.build_bytes(dump, path)? }
 priv fn db_of(d: [u8]) -> capillary.index.Db fails { capillary.index.BadIndex }
-{ capillary.index.Db { d, l: capillary.index.read_layout(d)? } }
+{ capillary.fixture.db_of(d)? }
 priv fn check_rows(start: str, rows: [str], cases: [(str, str, str)])
     needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump,
@@ -656,15 +656,87 @@ test "verify BitSet agrees with bool reference across set, mark_range, copy, col
 }
 
 @derive(Show)
-priv struct FixtureDiffCase { q: str, limit: u64, kinds: u32, whole: bool, houses: bool }
+priv struct FixtureDiffCase {
+    q: str, limit: u64, kinds: u32, whole: bool, houses: bool, lang: u64,
+    has_near: bool, near_lat: i32, near_lon: i32, has_box: bool,
+}
+
+priv fn gen_fixture_query(mut t: std.Tape) -> str {
+    let pool: [view str; 16] = [
+        "Königsberger Straße", "Neue Straße", "Halle", "Halle (Saale)", "Köln", "Cologne",
+        "Hamburg", "Marburg", "Gladenbach", "Cappel", "35043", "35075", "6", "6 a", "12-14", "Café",
+    ]
+    let out = std.bytes.Bytes.new()
+    let parts = 1 + t.pick(3)
+    for i in 0..parts {
+        if i > 0 { for _sp in 0..1 + t.pick(2) { out.push_byte(' ') } }
+        let piece = std.bytes.of_str(pool[t.pick(16)])
+        let start = out.len()
+        for b in piece {
+            let ch = if t.pick(12) == 0 && b >= 'a' && b <= 'z' { b - 32 }
+                else if t.pick(12) == 0 && b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            out.push_byte(ch)
+        }
+        if t.pick(6) == 0 && out.len() > start + 3 {
+            let pos = start + 1 + t.pick(out.len() - start - 2)
+            if out.byte(pos) < 128 && out.byte(pos + 1) < 128 {
+                let tmp = out.byte(pos); out.set(pos, out.byte(pos + 1)); out.set(pos + 1, tmp)
+            }
+        }
+    }
+    out.to_str() ?? "Halle"
+}
+
+priv fn fixture_req(inp: FixtureDiffCase, full_scan: bool) -> Request {
+    let near: Option<Point> = if inp.has_near { .Some(Point { lat: inp.near_lat, lon: inp.near_lon }) } else { .None }
+    let box: Option<capillary.dump.Bounds> = if inp.has_box {
+        .Some(capillary.dump.Bounds { west: 80_000_000, south: 500_000_000, east: 120_000_000, north: 540_000_000 })
+    } else { .None }
+    Request { limit: inp.limit, lang: inp.lang, kinds: inp.kinds, whole_name: inp.whole, houses: inp.houses, near, box, full_scan }
+}
 
 priv fn fixture_scores(db: capillary.index.Db, inp: FixtureDiffCase, full_scan: bool) -> Vec<i64> {
     let s = Searcher.new(); s.fetcher.disabled = true
-    let req = Request { limit: inp.limit, kinds: inp.kinds, whole_name: inp.whole, houses: inp.houses, full_scan }
-    provide { capillary.paging.Ahead.Off } { search(db, std.bytes.of_str(inp.q), req, mut s) }; [h.score for h in s.hits]
+    provide { capillary.paging.Ahead.Off } { search(db, std.bytes.of_str(inp.q), fixture_req(inp, full_scan), mut s) }
+    [h.score for h in s.hits]
 }
 
-test "verify EntryGroup, DetailsGroup, and search fast vs full_scan agree on fixture index" {
+@derive(Copy, Show) priv struct ReverseCase { lat: i32, lon: i32, limit: u64, radius_m: f64 }
+
+priv fn brute_reverse_houses(db: capillary.index.Db, inp: ReverseCase) -> Vec<(u32, u32)> {
+    let scale = capillary.geo.lon_scale(inp.lat)
+    let cutoff = inp.radius_m * inp.radius_m
+    let cands: Vec<(f64, u32, u32)> = []
+    for id in 0..db.l.docs {
+        let doc_id = id.to_u32(); if !db.has(doc_id) { continue }
+        let doc = db.doc(doc_id)
+        for h in doc.first_house..doc.first_house + doc.houses {
+            let hs = db.house(h)
+            let d2 = capillary.geo.distance_sq_scaled(inp.lat, inp.lon, hs.lat, hs.lon, scale)
+            if d2 <= cutoff { cands.push((d2, doc_id, h)) }
+        }
+        if doc.kind == capillary.dump.KIND_HOUSE && doc.houses == 0 {
+            let d2 = capillary.geo.distance_sq_scaled(inp.lat, inp.lon, doc.lat, doc.lon, scale)
+            if d2 <= cutoff { cands.push((d2, doc_id, NONE)) }
+        }
+    }
+    cands.sort_unstable_by { (a: (f64, u32, u32), b: (f64, u32, u32)) -> Ordering =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater }
+        else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    let out: Vec<(u32, u32)> = []
+    let seen_osm: Vec<u64> = []
+    for c in cands {
+        if out.len() >= inp.limit { break }
+        let osm = if c.2 != NONE { db.house(c.2).osm } else { db.doc(c.1).osm }
+        if osm != 0 && seen_osm.contains(osm) { continue }
+        if osm != 0 { seen_osm.push(osm) }
+        out.push((c.1, c.2))
+    }
+    out
+}
+
+test "verify EntryGroup, DetailsGroup, fast vs full_scan, Searcher reuse, and reverse oracle" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
         let d = build_bytes(base(), "verify_fixture.geo")?; let db = db_of(d)?
         let (eg, dg) = (capillary.index.EntryGroup.none(), capillary.index.DetailsGroup.none())
@@ -679,11 +751,65 @@ test "verify EntryGroup, DetailsGroup, and search fast vs full_scan agree on fix
             assert d1.tag == d2.tag && d1.west == d2.west && d1.north == d2.north
             assert d1.east == d2.east && d1.south == d2.south && dg.osm(db.d, k) == d1.osm
         }
-        let qs: [view str; 10] = ["Hauptstraße 12", "Halle", "Halle Hauptstraße", "Berlin", "Bahnhof",
-            "Hauptstr 1", "Neustadt", "München", "Am Markt", "Halle (Saale)"]
-        let o = verify.TrialOptions { seed: 73, trials: 80, shrink_replays: 4, replay: "", regress: [], name: "fixture_fast_vs_full" }
-        verify.compare(o, { mut t => FixtureDiffCase { q: qs[t.pick(10)].to_owned(), limit: 1 + t.pick(8),
-            kinds: if t.bool() { 0u32 } else { 1u32 << t.pick(9).to_u32() }, whole: t.bool(), houses: t.bool() } },
-            { inp => fixture_scores(db, inp, false) }, { inp => fixture_scores(db, inp, true) })
+        let o1 = verify.TrialOptions { seed: 73, trials: 40, shrink_replays: 2, replay: "", regress: [], name: "fixture_fast_vs_full" }
+        verify.compare(o1, { mut t => FixtureDiffCase {
+            q: gen_fixture_query(mut t), limit: 1 + t.pick(8),
+            kinds: if t.bool() { 0u32 } else { 1u32 << t.pick(9).to_u32() },
+            whole: t.bool(), houses: t.bool(), lang: t.pick(3),
+            has_near: t.pick(4) == 0, near_lat: 507_700_000 + t.pick(20_000).to_i32(),
+            near_lon: 85_800_000 + t.pick(20_000_000).to_i32(), has_box: t.pick(4) == 0,
+        } }, { inp => fixture_scores(db, inp, false) }, { inp => fixture_scores(db, inp, true) })
+
+        let o2 = verify.TrialOptions { seed: 79, trials: 30, shrink_replays: 2, replay: "", regress: [], name: "searcher_reuse" }
+        verify.compare(o2, { mut t =>
+            let seq: Vec<str> = []
+            for _i in 0..3 + t.pick(3) { seq.push(gen_fixture_query(mut t)) }
+            seq
+        }, { seq =>
+            let (s, out): (Searcher, Vec<Vec<(u32, u32, i64)>>) = (Searcher.new(), [])
+            s.fetcher.disabled = true
+            provide { capillary.paging.Ahead.Off } {
+                for q in seq {
+                    search(db, std.bytes.of_str(q), Request { limit: 5 }, mut s)
+                    out.push([(h.doc, h.house, h.score) for h in s.hits]); s.tidy()
+                }
+            }
+            out
+        }, { seq =>
+            let out: Vec<Vec<(u32, u32, i64)>> = []
+            provide { capillary.paging.Ahead.Off } {
+                for q in seq {
+                    let s = Searcher.new(); s.fetcher.disabled = true
+                    search(db, std.bytes.of_str(q), Request { limit: 5 }, mut s)
+                    out.push([(h.doc, h.house, h.score) for h in s.hits])
+                }
+            }
+            out
+        })
+
+        let house_kind = 1u32 << capillary.dump.KIND_HOUSE.to_u32()
+        let o3 = verify.TrialOptions { seed: 83, trials: 40, shrink_replays: 2, replay: "", regress: [], name: "reverse_house_oracle" }
+        verify.compare(o3, { mut t => ReverseCase {
+            lat: 507_650_000 + t.pick(200_000).to_i32(),
+            lon: 85_750_000 + t.pick(2_100_000).to_i32(),
+            limit: 1 + t.pick(6),
+            radius_m: 100.0 + t.pick(5_000).to_f64(),
+        } }, { inp =>
+            let (hits, f, r): (Vec<Hit>, capillary.paging.Fetcher, capillary.reverse.Scratch) =
+                ([], capillary.paging.Fetcher.new(), capillary.reverse.Scratch.new())
+            provide { capillary.paging.Ahead.Off } {
+                capillary.reverse.nearest_with(db, Point { lat: inp.lat, lon: inp.lon },
+                    Request { limit: inp.limit, radius_m: inp.radius_m, kinds: house_kind }, mut r, mut f, mut hits)
+            }
+            assert hits.len() <= inp.limit
+            let (scale, prev): (f64, f64) = (capillary.geo.lon_scale(inp.lat), 0.0)
+            for h in hits {
+                let (hlat, hlon) = if h.house != NONE { let hs = db.house(h.house); (hs.lat, hs.lon) }
+                    else { let doc = db.doc(h.doc); (doc.lat, doc.lon) }
+                let d2 = capillary.geo.distance_sq_scaled(inp.lat, inp.lon, hlat, hlon, scale)
+                assert d2 + 1.0e-6 >= prev; prev = d2
+            }
+            [(h.doc, h.house) for h in hits]
+        }, { inp => brute_reverse_houses(db, inp) })
     }
 }

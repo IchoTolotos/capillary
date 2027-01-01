@@ -42,10 +42,7 @@ priv struct Grid { cells: Vec<u64>, houses: u64 }
 @inline priv fn parse_coord(b: [u8]) -> f64 { std.num.parse_f64(std.bytes.to_str(b) ?? "") ?? 1000.0 }
 @inline priv fn house_spot(h: capillary.dump.House, street: u32) -> Spot { Spot { lat: h.lat, lon: h.lon, area: h.area, street } }
 @inline priv fn hdist(a: capillary.dump.House, b: capillary.dump.House) -> f64 { capillary.geo.distance(a.lat, a.lon, b.lat, b.lon) }
-@inline priv fn cell(lat: i32, lon: i32, down: i64, right: i64) -> u64 {
-    let c = capillary.geo.grid_cell(lat, lon, SHIFT)
-    (std.num.max((c >> 32).to_i64() + down, 0).to_u64() << 16) | std.num.max((c & 0xffff_ffff).to_i64() + right, 0).to_u64()
-}
+@inline priv fn cell(lat: i32, lon: i32, down: i64, right: i64) -> u64 { capillary.geo.cell_offset(lat, lon, SHIFT, down, right) }
 pub fn Tally.plus(a: Tally, b: Tally) -> Tally {
     Tally {
         read: a.read + b.read, known: a.known + b.known, corrected: a.corrected + b.corrected,
@@ -344,10 +341,7 @@ priv fn codes_of(keys: Keys, spots: Vec<Spot>) -> Vec<u64> {
     let all: Vec<u64> = [keys.code[s.area.to_u64()].to_u64() for s in spots]
     all.sort_u64(); all.dedup(); all
 }
-priv fn holds(codes: Vec<u64>, code: u32) -> bool {
-    let at = codes.view_of().partition_point(|c: u64| -> bool { c < code.to_u64() })
-    at < codes.len() && codes[at] == code.to_u64()
-}
+priv fn holds(codes: Vec<u64>, code: u32) -> bool { (try codes.binary_search(code.to_u64())) is .Ok(_) }
 
 priv fn settle_number(
     rows: capillary.dump.Rows, keys: Keys, spots: Vec<Spot>, codes: Vec<u64>, own: [u64], theirs: [u64], alone: bool,

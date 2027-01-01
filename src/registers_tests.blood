@@ -94,3 +94,44 @@ test "the nearest place on a street, and the nearest one with a postcode" {
     }
     assert far > 0
 }
+
+priv fn perm_houses(dump: [u8], rows: [str], order: [u64]) -> Vec<str> needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let lines = ""
+        for i in order { lines.push(rows[i]) }
+        let _ = try std.sys.Fs.make_dir_all("addresses")
+        let _ = try std.sys.Fs.write("addresses/counts", std.bytes.of_str("de\t${rows.len()}\n"))
+        let _ = try std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t${rows.len()}\n"))
+        let ok_opt: Option<capillary.build.Report> = try capillary.build.build_with_addresses(dump, "perm.geo", "addresses"); let .Some(_) = ok_opt else { return out }
+        let .Ok(d) = try std.sys.Fs.read("perm.geo") else { return out }
+        let .Ok(db) = try capillary.fixture.db_of(d) else { return out }
+        for h in 0..db.l.houses.to_u32() { out.push(fmt_house(db, h)) }
+        out.sort_unstable()
+    }
+    out
+}
+
+test "verify register build is invariant to TSV row permutation" {
+    let (k, m): (view str, view str) = ("Königsberger Straße", "Marburg an der Lahn")
+    let rows: Vec<str> = [
+        "50.7785\t8.7748\t6\t$k\t35043\t$m\t\n",
+        "50.7785\t8.7752\t8\t$k\t35043\t$m\t\n",
+        "50.7701\t8.5801\t6\t$k\t35076\tGladenbach\t\n",
+        "50.7790\t8.7760\t4\tWeg ohne Karte\t35043\t$m\t\n",
+        "50.7785\t8.7760\t12-14\t$k\t35043\t$m\t\n",
+    ]
+    let dump = std.bytes.of_str(capillary.fixture.dump())
+    provide { std.tasks.PoolTasks } {
+        let want = perm_houses(dump, rows, [i for i in 0..rows.len()])
+        assert !want.is_empty()
+        verify.property(seed: 43, trials: 25) { mut t =>
+            let idx: Vec<u64> = [i for i in 0..rows.len()]
+            for i in 0..idx.len() {
+                let j = i + t.pick(idx.len() - i)
+                let tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp
+            }
+            perm_houses(dump, rows, idx) == want
+        }
+    }
+}

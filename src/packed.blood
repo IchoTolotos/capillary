@@ -529,10 +529,8 @@ priv fn Db.bundles_span_of(db: Db, guide: u64, section: u64, from: u64, to: u64,
     let end = if to < n { db.guide_off(guide, to, fine) } else { span.len }
     (span.at + at, end - at)
 }
-pub fn Db.bundles(db: Db, guide: u64, from: u64, to: u64) -> (u64, u64) { db.bundles_of(guide, from, to, false) }
-pub fn Db.fine_bundles(db: Db, guide: u64, from: u64, to: u64) -> (u64, u64) { db.bundles_of(guide, from, to, true) }
-pub fn Db.bundles_span(db: Db, g: u64, s: u64, from: u64, to: u64) -> (u64, u64) { db.bundles_span_of(g, s, from, to, false) }
-pub fn Db.fine_bundles_span(db: Db, g: u64, s: u64, from: u64, to: u64) -> (u64, u64) { db.bundles_span_of(g, s, from, to, true) }
+pub fn Db.bundles(db: Db, guide: u64, from: u64, to: u64, fine: bool = false) -> (u64, u64) { db.bundles_of(guide, from, to, fine) }
+pub fn Db.bundles_span(db: Db, g: u64, s: u64, from: u64, to: u64, fine: bool = false) -> (u64, u64) { db.bundles_span_of(g, s, from, to, fine) }
 
 // ---- Packed Place Boxes (`PLACES` section) ----
 

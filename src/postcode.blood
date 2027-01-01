@@ -82,7 +82,7 @@ priv fn middle(mut values: Vec<i64>) -> (i64, i64, i64) {
 }
 priv fn land_of(db: capillary.index.Db, country: u32) -> Option<(u32, u32)> {
     let (s, w) = (capillary.index.COUNTRIES, capillary.index.COUNTRY_WORDS)
-    for i in 0..db.l.spans[s].len / (w * 4) {
+    for i in 0..db.country_count() {
         if db.u32_at(s, i * w) == country { return .Some((db.u32_at(s, i * w + 1), db.u32_at(s, i * w + 2))) }
     }
     .None

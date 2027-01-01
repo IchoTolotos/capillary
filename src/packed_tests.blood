@@ -101,3 +101,25 @@ test "verify packed places stay within grid tolerance" {
         true
     }
 }
+
+test "verify read_layout rejects arbitrary and mutated header bytes without trapping" {
+    verify.property(seed: 19, trials: 60) { mut t =>
+        let raw = t.bytes(512)
+        if !((try read_layout(raw)) is .Err(_)) { return false }
+        let hdr = std.bytes.Bytes.new(); hdr.push_bytes(b"CAPG"); hdr.push_bytes(t.bytes(256))
+        (try read_layout(hdr)) is .Err(_)
+    }
+}
+
+test "verify bits_for algebraic laws" {
+    assert bits_for(0) == 0 && bits_for(1) == 0
+    verify.property(seed: 23, trials: 60) { mut t =>
+        let a = t.uint_span(0, 1u64 << 60)
+        let b = a + t.uint_span(0, (1u64 << 60) - a)
+        let (ba, bb) = (bits_for(a), bits_for(b))
+        if ba > bb { return false }
+        let ok_a = a == 0 || ((1u64 << ba) >= a && (a == 1 || (1u64 << (ba - 1)) < a))
+        let ok_b = b == 0 || ((1u64 << bb) >= b && (b == 1 || (1u64 << (bb - 1)) < b))
+        ok_a && ok_b
+    }
+}

@@ -30,10 +30,7 @@ priv struct Found { same: Vec<(u32, u32)> = [], houses: Vec<(u32, u32)> = [], re
 @inline priv fn place_of(refs: [u64], piece: u32) -> u32 { refs.partition_point(|r| (r & 0xffff_ffff).to_u32() < piece).to_u32() }
 @inline priv fn says_street(t: [u8]) -> bool { t.len() > 1 && is_street_word(t) }
 @inline priv fn is_initial(t: [u8]) -> bool { t.len() == 1 && t[0] != 'd' && t[0] != 'l' }
-@inline priv fn grid_cell(lat: i32, lon: i32, down: i64, right: i64) -> u64 {
-    let c = capillary.geo.grid_cell(lat, lon, SHIFT)
-    (std.num.max((c >> 32).to_i64() + down, 0).to_u64() << 16) | std.num.max((c & 0xffff_ffff).to_i64() + right, 0).to_u64()
-}
+@inline priv fn grid_cell(lat: i32, lon: i32, down: i64, right: i64) -> u64 { capillary.geo.cell_offset(lat, lon, SHIFT, down, right) }
 priv fn is_small(t: [u8]) -> bool {
     t.len() <= 3 && !capillary.text.starts_with_digit(t)
         && !capillary.text.is_one_of(t, ["sul", "sud", "est", "ost", "alt", "neu", "new", "old"])

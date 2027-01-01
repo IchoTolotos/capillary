@@ -15,14 +15,22 @@ pub fn targets(body: [u8], options: [u8]) -> Vec<std.bytes.Bytes> fails { BadBat
             if out.len() == MOST { fail BadBatch.TooMany }
             let target = std.bytes.Bytes.new(); target.push_str("/geocode?limit=1&"); target.push_bytes(options)
             match kind {
-                .Str => { target.push_str("&q="); text.clear(); encode(pull.read_str_bytes(mut text)?, mut target) },
+                .Str => {
+                    target.push_str("&q="); text.clear()
+                    target.push_str(std.enc.percent_encode(pull.read_str_bytes(mut text)?, std.enc.PercentSet.Component))
+                },
                 .Object => {
                     pull.enter_object()?
                     while pull.next_field_key()? is .Some(key) {
-                        target.push_byte('&'); encode(key, mut target); target.push_byte('=')
+                        target.push_byte('&')
+                        target.push_str(std.enc.percent_encode(key, std.enc.PercentSet.Component))
+                        target.push_byte('=')
                         match pull.peek_kind()? {
-                            .Str => { text.clear(); encode(pull.read_str_bytes(mut text)?, mut target) },
-                            .Number => encode(pull.read_raw()?, mut target),
+                            .Str => {
+                                text.clear()
+                                target.push_str(std.enc.percent_encode(pull.read_str_bytes(mut text)?, std.enc.PercentSet.Component))
+                            },
+                            .Number => target.push_str(std.enc.percent_encode(pull.read_raw()?, std.enc.PercentSet.Component)),
                             .Null => pull.skip_value()?,
                             _ => fail BadBatch.Item { number: out.len() + 1 },
                         }
@@ -34,9 +42,6 @@ pub fn targets(body: [u8], options: [u8]) -> Vec<std.bytes.Bytes> fails { BadBat
         }
     } catch { std.json.Bad { .. } => fail BadBatch.Json, e => fail e }
     if !pull.at_end() { fail BadBatch.Json }; out
-}
-priv fn encode(text: [u8], mut out: std.bytes.Bytes) {
-    let s = ""; std.enc.push_percent_bytes(mut s, text, std.enc.PercentSet.Component); out.push_str(s)
 }
 
 test "a batch becomes one request per address" {

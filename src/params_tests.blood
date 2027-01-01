@@ -67,3 +67,41 @@ pub fn bench_params_read_into(mut b: std.perf.Bencher) -> u64 {
     let (s, p, raw, acc) = (Scratch.new(), Params.new(), b"q=Stephansplatz+1,+Wien&lat=48.2082&lon=16.3738&zoom=15&limit=5", 0u64)
     while b.step() { let _ = try read_into(raw, .Typing, mut s, mut p); acc = acc.wrapping_add(p.query.len()) }; acc
 }
+
+test "verify params.read is invariant to parameter order" {
+    let langs: [view str; 3] = ["de", "en", "fr"]
+    let layers: [view str; 3] = ["city", "street", "house"]
+    verify.property(seed: 57, trials: 50) { mut t =>
+        let parts: Vec<str> = [
+            "q=Halle+Saale",
+            "limit=${1 + t.pick(20)}",
+            "lang=${langs[t.pick(3)]}",
+            "layer=${layers[t.pick(3)]}",
+            "lat=50.778",
+            "lon=8.775",
+            "zoom=${1 + t.pick(18)}",
+            "dedupe=${t.pick(2)}",
+        ]
+        let (orig, shuf) = ("", "")
+        for i in 0..parts.len() { if i > 0 { orig.push("&") }; orig.push(parts[i]) }
+        let idx: Vec<u64> = [i for i in 0..parts.len()]
+        for i in 0..idx.len() {
+            let j = i + t.pick(idx.len() - i)
+            let tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp
+        }
+        for i in 0..idx.len() { if i > 0 { shuf.push("&") }; shuf.push(parts[idx[i]]) }
+        match (try read(std.bytes.of_str(orig), .Typing), try read(std.bytes.of_str(shuf), .Typing)) {
+            (.Ok(a), .Ok(b)) => std.bytes.eq(a.query, b.query) && a.request.limit == b.request.limit
+                && a.request.lang == b.request.lang && a.request.kinds == b.request.kinds
+                && a.request.dedupe == b.request.dedupe && a.request.finished == b.request.finished,
+            _ => false,
+        }
+    }
+}
+
+test "verify batch.targets never traps on arbitrary bytes" {
+    verify.property(seed: 59, trials: 60) { mut t =>
+        let _ = try capillary.batch.targets(t.bytes(256), t.bytes(32))
+        true
+    }
+}

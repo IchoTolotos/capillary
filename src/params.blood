@@ -23,7 +23,7 @@ priv fn index_of(s: [u8], names: [view str]) -> Option<u64> {
 priv fn decode(raw: [u8], name: str, mut out: std.bytes.Bytes) -> [u8] from { out } fails { BadRequest } {
     out.clear(); out.resize(raw.len(), 0u8)
     let .Ok(n) = try std.enc.percent_decode_form_into(raw, mut out.slice_mut(0, raw.len())) else { out.clear(); fail inv(name) }
-    out.truncate(n); if !(try std.bytes.validate_utf8(out)).is_ok() { fail inv(name) }; out.view_of()
+    out.truncate(n); if !std.bytes.is_valid_utf8(out) { fail inv(name) }; out.view_of()
 }
 priv fn bounded_f64(val: [u8], name: str, lo: f64, hi: f64) -> f64 fails { BadRequest } {
     let .Ok(x) = try std.num.parse_f64_bytes(std.bytes.trim_ascii(val)) else { fail inv(name) }
@@ -33,7 +33,7 @@ priv fn angle(s: [u8], n: str, m: f64) -> i32 fails { BadRequest } { capillary.d
 priv fn country(v: [u8]) -> Option<u32> {
     if v.len() != 2 { return .None }
     let (a, b) = (std.text.ascii_lower(v[0]), std.text.ascii_lower(v[1]))
-    if a < 'a' || a > 'z' || b < 'a' || b > 'z' { .None } else { .Some((a.to_u32() << 8) | b.to_u32()) }
+    if !std.text.is_ascii_lower(a) || !std.text.is_ascii_lower(b) { .None } else { .Some((a.to_u32() << 8) | b.to_u32()) }
 }
 priv fn parse_flag(s: [u8], name: str) -> bool fails { BadRequest } {
     if capillary.text.is_one_of(s, ["1", "true"]) { true } else if capillary.text.is_one_of(s, ["0", "false"]) { false }
@@ -90,8 +90,8 @@ priv fn apply_param(
         if std.bytes.trim_ascii(v).is_empty() || v.len() > 20 { fail inv(name) }; return }
     let v = decode(coded, name, mut s.value)?
     match idx {
-        0 => { let parsed: Option<u64> = try std.num.parse_u64(s.value.to_str() ?? "")
-            let .Some(n) = parsed else { fail inv(name) }; p.request.limit = if n == 0 { 1 } else { std.num.min(n, 50) } },
+        0 => { let n_opt: Option<u64> = try std.num.parse_u64_bytes(v); let .Some(n) = n_opt else { fail inv(name) }
+            p.request.limit = if n == 0 { 1 } else { std.num.min(n, 50) } },
         1 => if index_of(v, ["default", "de", "en", "fr", "it"]) is .Some(l) { p.request.lang = l } else { fail inv(name) },
         2 => lat = .Some(angle(v, name, 90.0)?),
         3 => lon = .Some(angle(v, name, 180.0)?),

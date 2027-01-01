@@ -103,3 +103,51 @@ test "bad dumps, stale versions and inconsistent house-number offsets are refuse
         }
     }
 }
+
+priv fn perm_sig(dump: str) -> Vec<str> needs { std.tasks.Tasks } {
+    let qs: [view str; 4] = ["Halle", "Königsberger Straße 6, Marburg", "Hamburg", "Neue Straße"]
+    let out: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Stdio.Null, capillary.paging.Ahead.Off } {
+        let d_opt: Option<Vec<u8>> = try capillary.fixture.build_bytes(dump, "perm.geo"); let .Some(d) = d_opt else { return out }
+        let .Ok(db) = try capillary.fixture.db_of(d) else { return out }
+        let s = capillary.search.Searcher.new()
+        for q in qs {
+            capillary.search.search(db, std.bytes.of_str(q), capillary.search.Request { limit: 3 }, mut s)
+            let line = "${s.hits.len()}:"
+            for h in s.hits {
+                let doc = db.doc(h.doc)
+                line.push(utf8(capillary.index.display_name(db, doc.names, 0)))
+                if h.house != capillary.search.NONE { line.push(" "); line.push(utf8(db.string(db.house(h.house).number))) }
+                line.push("|")
+            }
+            out.push(line)
+        }
+    }
+    out
+}
+
+test "verify build is invariant to input row permutation" {
+    let mb = capillary.fixture.mar("35043")
+    let rows: Vec<str> = [
+        capillary.fixture.city_row(1, "city", "0.66", "Halle (Saale)", "de", "11.97", "51.48"),
+        capillary.fixture.city_row(2, "village", "0.41", "Halle", "de", "9.56", "51.99"),
+        capillary.fixture.city_row(4, "city", "0.78", "Hamburg", "de", "10.0", "53.55"),
+        capillary.fixture.st_row(10, "Königsberger Straße", mb, "8.775", "50.778"),
+        capillary.fixture.st_row(12, "Neue Straße", mb, "8.776", "50.7781"),
+        capillary.fixture.hs_row(20, "6", mb, "Königsberger Straße", "8.7748", "50.7785"),
+    ]
+    provide { std.tasks.PoolTasks } {
+        let want = perm_sig(capillary.fixture.with_rows(capillary.fixture.header(), rows))
+        assert want.len() == 4
+        verify.property(seed: 41, trials: 25) { mut t =>
+            let idx: Vec<u64> = [i for i in 0..rows.len()]
+            for i in 0..idx.len() {
+                let j = i + t.pick(idx.len() - i)
+                let tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp
+            }
+            let perm = capillary.fixture.header()
+            for i in idx { perm.push(rows[i]) }
+            perm_sig(perm) == want
+        }
+    }
+}
