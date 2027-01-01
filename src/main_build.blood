@@ -107,7 +107,7 @@ priv enum Done {
 @derive(std.Json) priv struct DumpHeaderLine { content: DumpHeaderContent = DumpHeaderContent {} }
 priv fn invalid_stdin() -> std.sys.IoError { std.sys.IoError { path: "stdin", kind: std.sys.IoKind.Invalid } }
 priv fn decode_zstd(mut dec: std.compress.zstd.Decoder, input: [u8], mut out: std.bytes.Bytes) -> bool {
-    (try dec.drain_with(input, 4 << 20) { bytes => out.push_bytes(bytes) }).is_ok()
+    (try dec.drain_with(input, 0) { bytes => out.push_bytes(bytes) }).is_ok()
 }
 priv fn read_into(mut dst: std.bytes.Bytes, mut failed: Option<std.sys.IoError>, mut last: bool) -> u64 needs { std.sys.Stdio } {
     match try std.sys.Stdio.read_in(mut dst) { .Ok(n) => n, .Err(e) => { failed = .Some(move e); last = true; 0 } }

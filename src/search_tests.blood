@@ -813,3 +813,58 @@ test "verify EntryGroup, DetailsGroup, fast vs full_scan, Searcher reuse, and re
         }, { inp => brute_reverse_houses(db, inp) })
     }
 }
+
+test "reverse longitude scaling, radius vs ranking penalty, and long winding street geometry" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let mb = capillary.fixture.mar("35043")
+        let rows: Vec<str> = [
+            // 1. East-west street ~10 m north of (50.7780, 8.7750)
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"501\",\"object_type\":\"W\",\"object_id\":501,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"Near Street\"},${capillary.fixture.bare(mb)},\"centroid\":[8.7750,50.77809],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.7740,50.77809],[8.7760,50.77809]]}}]}\n",
+            // 2. North-south street ~150 m east of (50.7780, 8.7750) (previously underestimated ~90x as ~1.7 m)
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"502\",\"object_type\":\"W\",\"object_id\":502,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"East Street\"},${capillary.fixture.bare(mb)},\"centroid\":[8.77713,50.7780],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.77713,50.7770],[8.77713,50.7790]]}}]}\n",
+            // 3. Footway (25 m ranking penalty) directly under (50.7850, 8.7750)
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"503\",\"object_type\":\"W\",\"object_id\":503,\"osm_key\":\"highway\",\"osm_value\":\"footway\",\"address_type\":\"street\",\"importance\":0.01,\"name\":{\"name\":\"Close Path\"},${capillary.fixture.bare(mb)},\"centroid\":[8.7750,50.7850],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.7745,50.7850],[8.7755,50.7850]]}}]}\n",
+            // 4. Waterway (30 m ranking penalty) directly under (50.7900, 8.7750)
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"504\",\"object_type\":\"W\",\"object_id\":504,\"osm_key\":\"waterway\",\"osm_value\":\"stream\",\"address_type\":\"other\",\"importance\":0.01,\"name\":{\"name\":\"Close Creek\"},${capillary.fixture.bare(mb)},\"centroid\":[8.7750,50.7900]}]}\n",
+            // 5. House 26 m north + street 22 m north of (50.7800, 8.7850): house beats penalized street across 25 m ring
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"505\",\"object_type\":\"W\",\"object_id\":505,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"Ring Street\"},${capillary.fixture.bare(mb)},\"centroid\":[8.7850,50.780198],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.7845,50.780198],[8.7855,50.780198]]}}]}\n",
+            capillary.fixture.hs_row(506, "1", mb, "Ring Street", "8.7850", "50.780234"),
+        ]
+        // 6. Long winding street with 70 alternating bends (past old 48-point truncation limit)
+        let coords = ""
+        for i in 0..70 {
+            if i > 0 { coords.push(",") }
+            let lon_u = 87_900_000 + i * 3_000
+            let lat_u = 507_800_000u64 + if i % 2 == 0 { 0u64 } else { 4_000u64 }
+            coords.push("[${lon_u / 10_000_000}.${lon_u % 10_000_000},${lat_u / 10_000_000}.${lat_u % 10_000_000}]")
+        }
+        rows.push("{\"type\":\"Place\",\"content\":[{\"place_id\":\"507\",\"object_type\":\"W\",\"object_id\":507,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"Winding Road\"},${capillary.fixture.bare(mb)},\"centroid\":[8.8000,50.7802],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[${coords}]}}]}\n")
+
+        let d = build_bytes(capillary.fixture.with_rows(capillary.fixture.header(), rows), "rev_fixes.geo")?
+        let db = db_of(d)?
+        let (sc, f, hits) = (capillary.reverse.Scratch.new(), capillary.paging.Fetcher.disabled(), Vec.new<Hit>())
+
+        // (a) East-west longitude scaling: Near Street (10 m north) beats East Street (150 m east); 50 m radius excludes East Street
+        capillary.reverse.nearest_with(db, Point { lat: 507_780_000, lon: 87_750_000 }, Request { limit: 5, radius_m: 50.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Near Street")
+
+        // (b) Radius filtering ignores ranking penalties: 3 m search finds street, footway, and waterway directly beneath query
+        capillary.reverse.nearest_with(db, Point { lat: 507_780_900, lon: 87_750_000 }, Request { limit: 1, radius_m: 3.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Near Street")
+
+        capillary.reverse.nearest_with(db, Point { lat: 507_850_000, lon: 87_750_000 }, Request { limit: 1, radius_m: 3.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Close Path")
+
+        capillary.reverse.nearest_with(db, Point { lat: 507_900_000, lon: 87_750_000 }, Request { limit: 1, radius_m: 3.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Close Creek")
+
+        // (c) Ring early-stop uses penalized key: house at 26 m beats street at 22 m (22 + 5 = 27 m > 26 m)
+        capillary.reverse.nearest_with(db, Point { lat: 507_800_000, lon: 87_850_000 }, Request { limit: 1, radius_m: 100.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && hits[0].house != NONE
+
+        // (d) Long winding street: vertex 65 (past old 48-point limit) is preserved and matched within 3 m
+        let (v65_lon, v65_lat) = (87_900_000i32 + 65 * 3_000, 507_800_000i32 + 4_000)
+        capillary.reverse.nearest_with(db, Point { lat: v65_lat, lon: v65_lon }, Request { limit: 1, radius_m: 3.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Winding Road")
+    }
+}

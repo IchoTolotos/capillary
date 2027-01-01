@@ -1,14 +1,15 @@
 /// HTTP server for Photon-style requests against one read-only `.geo` index.
 ///
-/// Indexes <= `RAM_INDEX_MAX` load once into `Shared<Vec<u8>>` and run inline on per-core `SO_REUSEPORT` reactors;
-/// larger indexes use `ReadMap` + `Ahead.Live` + `http.WorkerPool`. In-flight targets are recorded in shared memory
+/// Always maps the index via read-only shared `std.ReadMap` so multiple processes share one OS page-cache copy.
+/// When the index fits comfortably inside `memory_budget()`, requests run inline on per-core `SO_REUSEPORT` reactors;
+/// otherwise blocking lookups offload to `http.WorkerPool`. In-flight targets are recorded in shared memory
 /// so repeat crashers/hangs are quarantined after isolated `--try` subprocess trials.
 namespace capillary.server
 
 priv const RECORD: u64 = 4096; priv const LONGEST_TARGET: u64 = 4000; priv const TEXT_AT: u64 = 24
 priv const MOST_REFUSED: u64 = RECORD / 8 - 1
 priv const HANGS_NS: u64 = 10_000_000_000; priv const STOPS_NS: u64 = 5_000_000_000; priv const REPORT_NS: u64 = 15_000_000_000
-priv const RAM_INDEX_MAX: u64 = 2 * 1024 * 1024 * 1024; priv const WARM_MIN_BUDGET: u64 = 6 * 1024 * 1024 * 1024
+priv const INLINE_HEADROOM: u64 = 128 * 1024 * 1024; priv const WARM_MIN_BUDGET: u64 = 6 * 1024 * 1024 * 1024
 priv const ROUTE_STATUS: u32 = 8; priv const ROUTE_BATCH: u32 = 9
 priv const DURATION_BUCKETS: [f64; 11] = [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 1.0]
 priv const HOT_SECTIONS: [u64; 17] = [
@@ -52,17 +53,18 @@ priv fn report(file: str, reg: metrics.Registry) needs { std.sys.Fs } fails { st
     std.sys.Fs.write_atomic(file, std.bytes.of_str(reg.export_prometheus()))?
 }
 
-priv linear enum IndexBacking { Ram { bytes: std.sync.Shared<Vec<u8>> }, Disk { map: std.ReadMap } }
+
+
 priv linear struct SharedState {
     blooms: std.sync.Shared<capillary.index.Blooms>, has_refused: std.sync.Shared<std.sync.Atomic<bool>>,
     warmed: std.sync.Shared<std.sync.Atomic<bool>>, req_count: std.sync.Shared<std.sync.Atomic<u64>>,
     layout: capillary.index.Layout, sample: u32, refused_at: u64, fault: Option<str>,
 }
 priv fn SharedState.new(
-    db: capillary.index.Db, has_refused: bool, in_ram: bool, refused_at: u64, fault: Option<str>,
+    db: capillary.index.Db, has_refused: bool, warmed: bool, refused_at: u64, fault: Option<str>,
 ) -> SharedState needs { capillary.paging.Ahead } { SharedState {
     blooms: std.sync.Shared.new(capillary.index.Blooms.from_db(db)), has_refused: std.sync.Shared.new_atomic(has_refused),
-    warmed: std.sync.Shared.new_atomic(in_ram), req_count: std.sync.Shared.new_atomic(0u64),
+    warmed: std.sync.Shared.new_atomic(warmed), req_count: std.sync.Shared.new_atomic(0u64),
     layout: db.l, sample: sample_term(db), refused_at, fault: fault.clone(),
 } }
 priv fn SharedState.share(s: SharedState) -> SharedState { SharedState {
@@ -75,26 +77,29 @@ priv fn SharedState.close(move s: SharedState) {
     std.sync.Shared.release_atomic(move warmed); std.sync.Shared.release_atomic(move req_count)
 }
 
-priv linear struct Loop {
-    backing: IndexBacking, shared: SharedState, searcher: capillary.search.Searcher,
+priv linear struct LoopState {
+    shared: SharedState, searcher: capillary.search.Searcher,
     rev_scratch: capillary.reverse.Scratch, params: capillary.params.Params, param_scratch: capillary.params.Scratch,
     target_buf: std.bytes.Bytes, record_pin: Option<std.SharedRwPin>, record_at: u64, stats: Option<ServerMetrics>,
 }
-priv fn make_loop(
-    move backing: IndexBacking, move shared: SharedState, record: std.SharedRwHandle,
-    record_at: u64, move stats: Option<ServerMetrics>, in_ram: bool,
-) -> Loop {
-    let searcher = capillary.search.Searcher.new(); if in_ram { searcher.fetcher = capillary.paging.Fetcher.disabled() }
-    Loop {
-        backing: move backing, shared: move shared, searcher, rev_scratch: capillary.reverse.Scratch.new(),
+priv linear struct Loop { map: Option<std.ReadMap>, state: LoopState }
+priv fn make_state(
+    move shared: SharedState, record: std.SharedRwHandle,
+    record_at: u64, move stats: Option<ServerMetrics>, warmed: bool,
+) -> LoopState {
+    let searcher = capillary.search.Searcher.new(); if warmed { searcher.fetcher = capillary.paging.Fetcher.disabled() }
+    LoopState {
+        shared: move shared, searcher, rev_scratch: capillary.reverse.Scratch.new(),
         params: capillary.params.Params.new(), param_scratch: capillary.params.Scratch.new(),
         target_buf: std.bytes.Bytes.with_capacity(256), record_pin: record.try_pin(), record_at, stats: move stats,
     }
 }
-priv fn close_loop(move h: Loop) {
-    let Loop { backing, shared, record_pin, stats, .. } = move h
+priv fn close_state(move s: LoopState) {
+    let LoopState { shared, record_pin, stats, .. } = move s
     if move record_pin is .Some(pin) { pin.release() }; if move stats is .Some(m) { m.close() }; shared.close()
-    match move backing { .Ram { bytes } => std.sync.Shared.release(move bytes), .Disk { map } => map.close() ?? () }
+}
+priv fn close_loop(move h: Loop) {
+    let Loop { map, state } = move h; close_state(move state); if move map is .Some(m) { m.close() ?? () }
 }
 priv fn push_loop(scratch: std.sync.Shared<std.sync.Channel<Loop>>, move h: Loop) {
     let slot: Option<Loop> = .Some(move h)
@@ -136,7 +141,7 @@ priv layer CapillaryExchange: http.Exchange {
         reject_match(m) ?? .Reply(json_msg(404, "Not found.")) }
 }
 priv layer CapillaryInlineExchange(
-    slot: std.sync.Mutex<Loop>, ram: std.sync.Shared<Vec<u8>>,
+    slot: std.sync.Mutex<LoopState>, d: [u8],
 ): http.Exchange needs { capillary.paging.Ahead } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b, http.BodyPlan.Discard, http.BodyPlan.Buffer { max_bytes: .Some(capillary.batch.LONGEST) })?
@@ -144,32 +149,35 @@ priv layer CapillaryInlineExchange(
     fn check_head(_m: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { check_request_head(req) }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _b: http.CompletedBody) -> http.Outcome {
         if reject_match(meta) is .Some(r) { return r }; let out = std.bytes.Bytes.with_capacity(2048)
-        let st = ram.with { v => slot.with { mut h => dispatch_request(mut h, .Some(v.view_of()), meta, req, mut out) } }
+        let st = slot.with { mut h => dispatch_request(mut h, d, meta, req, mut out) }
         .Reply(json_response(st, move out))
     }
 }
-priv layer CapillaryWorker(scratch: std.sync.Shared<std.sync.Channel<Loop>>): http.WorkerHandler needs { capillary.paging.Ahead } {
+priv layer CapillaryWorker(
+    scratch: std.sync.Shared<std.sync.Channel<Loop>>,
+): http.WorkerHandler needs { capillary.paging.Ahead } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _b: http.CompletedBody) -> http.Outcome {
         let got: Result<Loop, std.sync.ChannelClosed> = scratch.with { ch => try ch.recv() }
-        let .Ok(h) = move got else { return .Reply(json_msg(503, "Server is stopping.")) }
-        let out = std.bytes.Bytes.with_capacity(2048); let st = dispatch_request(mut h, .None, meta, req, mut out)
-        push_loop(scratch, move h); .Reply(json_response(st, move out))
+        let .Ok(Loop { map, state }) = move got else { return .Reply(json_msg(503, "Server is stopping.")) }
+        let out = std.bytes.Bytes.with_capacity(2048)
+        let st = if map is .Some(m) { dispatch_request(mut state, m.view_of(), meta, req, mut out) } else { 500 }
+        push_loop(scratch, Loop { map: move map, state: move state }); .Reply(json_response(st, move out))
     }
 }
 
 priv fn dispatch_request(
-    mut h: Loop, ram_d: Option<[u8]>, meta: http.RequestMeta, req: http.Request, mut out: std.bytes.Bytes,
+    mut h: LoopState, d: [u8], meta: http.RequestMeta, req: http.Request, mut out: std.bytes.Bytes,
 ) -> u16 needs { capillary.paging.Ahead } {
-    if meta.route_id == ROUTE_STATUS { return write_status(h.backing, h.shared, mut h.searcher, ram_d, mut out) }
-    let query = req.query(); if meta.route_id == ROUTE_BATCH { return answer_batch(mut h, ram_d, query, req.body_bytes(), mut out) }
+    if meta.route_id == ROUTE_STATUS { return write_status(h.shared, mut h.searcher, d, mut out) }
+    let query = req.query(); if meta.route_id == ROUTE_BATCH { return answer_batch(mut h, d, query, req.body_bytes(), mut out) }
     let (kind, check_ref) = (route_ask(meta.route_id), h.shared.has_refused.with { a => a.load(std.sync.Ordering.Relaxed) })
-    if h.record_pin is .None && !check_ref { return answer_kind(mut h, ram_d, .None, false, query, kind, mut out) }
+    if h.record_pin is .None && !check_ref { return answer_kind(mut h, d, .None, false, query, kind, mut out) }
     let buf = std.mem.replace(mut h.target_buf, std.bytes.Bytes.new()); buf.clear(); buf.push_bytes(req.path())
     if req.head().target.len > req.head().path_len { buf.push_byte('?'); buf.push_bytes(query) }
-    let st = answer_kind(mut h, ram_d, .Some(buf.view_of()), check_ref, query, kind, mut out); h.target_buf = move buf; st
+    let st = answer_kind(mut h, d, .Some(buf.view_of()), check_ref, query, kind, mut out); h.target_buf = move buf; st
 }
 priv fn answer_batch(
-    mut h: Loop, ram_d: Option<[u8]>, options: [u8], body: [u8], mut out: std.bytes.Bytes,
+    mut h: LoopState, d: [u8], options: [u8], body: [u8], mut out: std.bytes.Bytes,
 ) -> u16 needs { capillary.paging.Ahead } {
     let list = capillary.batch.targets(body, options) catch { e => {
         if h.stats is .Some(m) { m.bad.inc() }
@@ -181,23 +189,23 @@ priv fn answer_batch(
     } }
     out.clear(); out.reserve(list.len() * 256); out.push_byte('['); let item_out = std.bytes.Bytes.with_capacity(1024)
     for i in 0..list.len() {
-        if i > 0 { out.push_byte(',') }; let _ = answer(mut h, ram_d, list[i], mut item_out); out.push_bytes(item_out)
+        if i > 0 { out.push_byte(',') }; let _ = answer(mut h, d, list[i], mut item_out); out.push_bytes(item_out)
     }; out.push_byte(']'); 200
 }
-priv fn answer(mut h: Loop, ram_d: Option<[u8]>, target: [u8], mut out: std.bytes.Bytes) -> u16 needs { capillary.paging.Ahead } {
+priv fn answer(mut h: LoopState, d: [u8], target: [u8], mut out: std.bytes.Bytes) -> u16 needs { capillary.paging.Ahead } {
     out.clear(); if target.len() > LONGEST_TARGET { message(mut out, "The request is too long."); return 414 }
     let cut = target.find_byte(0, target.len(), '?')
     let (path, query) = (target[0..cut], if cut < target.len() { target[cut + 1..target.len()] } else { target[cut..cut] })
-    if std.bytes.eq(path, b"/status") { return write_status(h.backing, h.shared, mut h.searcher, ram_d, mut out) }
+    if std.bytes.eq(path, b"/status") { return write_status(h.shared, mut h.searcher, d, mut out) }
     let ask: Option<capillary.params.Ask> = if capillary.text.is_one_of(path, ["/api", "/api/", "/autocomplete"]) { .Some(.Typing) }
         else if capillary.text.is_one_of(path, ["/geocode", "/structured"]) { .Some(.Address) }
         else if capillary.text.is_one_of(path, ["/reverse", "/reverse/"]) { .Some(.Point) } else { .None }
     let .Some(kind) = ask else { message(mut out, "Not found."); return 404 }
     let check_ref = h.shared.has_refused.with { a => a.load(std.sync.Ordering.Relaxed) }
-    answer_kind(mut h, ram_d, .Some(target), check_ref, query, kind, mut out)
+    answer_kind(mut h, d, .Some(target), check_ref, query, kind, mut out)
 }
 priv fn answer_kind(
-    mut h: Loop, ram_d: Option<[u8]>, target: Option<[u8]>, check_ref: bool,
+    mut h: LoopState, d: [u8], target: Option<[u8]>, check_ref: bool,
     query: [u8], kind: capillary.params.Ask, mut out: std.bytes.Bytes,
 ) -> u16 needs { capillary.paging.Ahead } {
     out.clear()
@@ -209,8 +217,7 @@ priv fn answer_kind(
         }; note(h.record_pin, h.record_at, key, t)
     }
     let start = if h.stats is .Some(_) { std.perf.now_ns() } else { 0 }
-    let st = work(h.backing, h.shared, mut h.param_scratch, mut h.params, mut h.searcher, mut h.rev_scratch,
-        ram_d, query, kind, mut out)
+    let st = work(h.shared, mut h.param_scratch, mut h.params, mut h.searcher, mut h.rev_scratch, d, query, kind, mut out)
     if target is .Some(_) { note(h.record_pin, h.record_at, 0, b"") }
     if h.stats is .Some(m) {
         let is_rev = kind == capillary.params.Ask.Point; if is_rev { m.req_reverse.inc() } else { m.req_api.inc() }
@@ -220,10 +227,23 @@ priv fn answer_kind(
     }; st
 }
 
-priv fn work_with_bytes(
-    shared: SharedState, p: capillary.params.Params, mut s: capillary.search.Searcher,
-    mut rev: capillary.reverse.Scratch, d: [u8], is_rev: bool, mut out: std.bytes.Bytes,
+priv fn work(
+    shared: SharedState, mut ps: capillary.params.Scratch, mut p: capillary.params.Params,
+    mut s: capillary.search.Searcher, mut rev: capillary.reverse.Scratch, d: [u8], query: [u8],
+    ask: capillary.params.Ask, mut out: std.bytes.Bytes,
 ) -> u16 needs { capillary.paging.Ahead } {
+    let is_rev = ask == capillary.params.Ask.Point
+    if (try capillary.params.read_into(query, ask, mut ps, mut p)) is .Err(e) {
+        message(mut out, match e {
+            .Unknown { name } => "Unknown query parameter '$name'.", .Invalid { name } => "Invalid value for query parameter '$name'.",
+            .Missing { name } => "Missing query parameter '$name'.",
+        }); return 400
+    }
+    if shared.fault is .Some(word) { fail_on_purpose(word, p.query) }
+    if !s.fetcher.disabled {
+        if (shared.warmed.with { a => a.load(std.sync.Ordering.Acquire) }) { s.fetcher.disable() }
+        else { let _ = shared.req_count.with { a => a.fetch_add(1, std.sync.Ordering.Relaxed) } }
+    }
     let db = capillary.index.Db { d, l: shared.layout }
     if (p.postcode.len() > 0 || is_rev) && !s.fetcher.disabled { s.fetcher.begin(std.perf.now_ns()) }
     if p.postcode.len() > 0 {
@@ -240,33 +260,7 @@ priv fn work_with_bytes(
         db, s.hits, p.request.lang, !is_rev && s.cut_short, p.request.finished, mut s.fetcher, mut out, p.request.debug,
     ); s.tidy(); 200
 }
-priv fn work(
-    backing: IndexBacking, shared: SharedState, mut ps: capillary.params.Scratch, mut p: capillary.params.Params,
-    mut s: capillary.search.Searcher, mut rev: capillary.reverse.Scratch, ram_d: Option<[u8]>, query: [u8],
-    ask: capillary.params.Ask, mut out: std.bytes.Bytes,
-) -> u16 needs { capillary.paging.Ahead } {
-    let is_rev = ask == capillary.params.Ask.Point
-    if (try capillary.params.read_into(query, ask, mut ps, mut p)) is .Err(e) {
-        message(mut out, match e {
-            .Unknown { name } => "Unknown query parameter '$name'.", .Invalid { name } => "Invalid value for query parameter '$name'.",
-            .Missing { name } => "Missing query parameter '$name'.",
-        }); return 400
-    }
-    if shared.fault is .Some(word) { fail_on_purpose(word, p.query) }
-    if !s.fetcher.disabled {
-        if (shared.warmed.with { a => a.load(std.sync.Ordering.Acquire) }) { s.fetcher.disable() }
-        else { let _ = shared.req_count.with { a => a.fetch_add(1, std.sync.Ordering.Relaxed) } }
-    }
-    if ram_d is .Some(d) { return work_with_bytes(shared, p, mut s, mut rev, d, is_rev, mut out) }
-    match backing {
-        .Ram { bytes } => {
-            let r = bytes.share(); defer { std.sync.Shared.release(move r) }
-            r.with { v => work_with_bytes(shared, p, mut s, mut rev, v.view_of(), is_rev, mut out) }
-        },
-        .Disk { map } => work_with_bytes(shared, p, mut s, mut rev, map.view_of(), is_rev, mut out),
-    }
-}
-priv fn status_with_bytes(
+priv fn write_status(
     shared: SharedState, mut s: capillary.search.Searcher, d: [u8], mut out: std.bytes.Bytes,
 ) -> u16 needs { capillary.paging.Ahead } {
     let db = capillary.index.Db { d, l: shared.layout }; let sample = db.term(shared.sample)
@@ -275,18 +269,6 @@ priv fn status_with_bytes(
     out.push_str(std.json.encode(StatusReply {
         status: if ok { "Ok" } else { "Error" }, import_date: date, version: "capillary ${capillary.index.APP_VERSION}", entries: db.l.docs, houses: db.l.houses,
     })); if ok { 200 } else { 500 }
-}
-priv fn write_status(
-    backing: IndexBacking, shared: SharedState, mut s: capillary.search.Searcher, ram_d: Option<[u8]>, mut out: std.bytes.Bytes,
-) -> u16 needs { capillary.paging.Ahead } {
-    if ram_d is .Some(d) { return status_with_bytes(shared, mut s, d, mut out) }
-    match backing {
-        .Ram { bytes } => {
-            let r = bytes.share(); defer { std.sync.Shared.release(move r) }
-            r.with { v => status_with_bytes(shared, mut s, v.view_of(), mut out) }
-        },
-        .Disk { map } => status_with_bytes(shared, mut s, map.view_of(), mut out),
-    }
 }
 @inline(never) priv fn fail_on_purpose(fault: str, query: [u8]) {
     let text: [u8] = fault; let colon = text.find_byte(0, text.len(), ':')
@@ -369,7 +351,7 @@ priv fn load_refused(list: str, record: std.SharedRwHandle, record_at: u64) -> u
 
 priv struct ServeConfig {
     index: str, refused: str, warmed: str, name: str, metrics: str,
-    port: u16, workers: u64, seen: u64, in_ram: bool, no_warm: bool,
+    port: u16, workers: u64, seen: u64, file_len: u64, budget: u64, inline_mode: bool, no_warm: bool,
 }
 priv fn watch_signals(
     cfg: ServeConfig, shared: SharedState, reg: metrics.Registry, record: std.SharedRwHandle,
@@ -408,10 +390,11 @@ priv fn open_mmap(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys
 priv fn try_one(path: str, target: str, fault: Option<str>) -> u8
     needs { capillary.paging.Ahead, std.sys.Fs } fails { std.sys.IoError, capillary.index.BadIndex }
 {
-    let map = open_mmap(path)?; let layout = capillary.index.read_layout(map.view_of()) catch { e => { map.close() ?? (); fail e } }
+    let map = open_mmap(path)?; defer { map.close() ?? () }
+    let layout = capillary.index.read_layout(map.view_of())?
     let shared = SharedState.new(capillary.index.Db { d: map.view_of(), l: layout }, false, false, 0, fault)
-    let h = make_loop(IndexBacking.Disk { map: move map }, move shared, std.SharedRwHandle.empty(), 0, .None, false)
-    let out = std.bytes.Bytes.with_capacity(4096); let st = answer(mut h, .None, target, mut out); close_loop(move h)
+    let h = make_state(move shared, std.SharedRwHandle.empty(), 0, .None, false)
+    let out = std.bytes.Bytes.with_capacity(4096); let st = answer(mut h, map.view_of(), target, mut out); close_state(move h)
     if st < 600 { 0 } else { 1 }
 }
 priv fn sample_term(db: capillary.index.Db) -> u32 needs { capillary.paging.Ahead } {
@@ -425,7 +408,14 @@ priv fn sample_term(db: capillary.index.Db) -> u32 needs { capillary.paging.Ahea
     }; 0
 }
 
-/// 80% of the smaller of cgroup v2 `memory.max` and host `MemTotal`, or 0 if unreadable.
+priv fn parse_meminfo_kib(line: [u8], prefix: [u8]) -> u64 {
+    if !std.bytes.starts_with(line, prefix) { return 0 }
+    let p = prefix.len(); while p < line.len() && (line[p] == ' ' || line[p] == '\t') { p += 1 }
+    let q = p; while q < line.len() && capillary.text.is_digit(line[q]) { q += 1 }
+    (std.num.parse_u64(std.text.from_utf8_lossy(line[p..q])) ?? 0) * 1024
+}
+
+/// 80% of the smaller of cgroup v2 `memory.max` and host `MemAvailable` (falling back to `MemTotal`), or 0 if unreadable.
 priv fn memory_budget() -> u64 needs { std.sys.Fs } {
     let limit = std.u64.MAX
     if (try std.sys.Fs.read("/sys/fs/cgroup/memory.max")) is .Ok(raw) {
@@ -433,16 +423,21 @@ priv fn memory_budget() -> u64 needs { std.sys.Fs } {
         if v > 0 && v < limit { limit = v }
     }
     if (try std.sys.Fs.read("/proc/meminfo")) is .Ok(raw) {
-        let at: u64 = 0
+        let (at, avail, total) = (0u64, 0u64, 0u64)
         while at < raw.len() {
             let s = at; let line = raw.view_of()[s..std.bytes.next_line(raw, mut at)]
-            if !std.bytes.starts_with(line, b"MemTotal:") { continue }
-            let p: u64 = 9; while p < line.len() && (line[p] == ' ' || line[p] == '\t') { p += 1 }
-            let q = p; while q < line.len() && capillary.text.is_digit(line[q]) { q += 1 }
-            let bytes = (std.num.parse_u64(std.text.from_utf8_lossy(line[p..q])) ?? 0) * 1024
-            if bytes > 0 && bytes < limit { limit = bytes }; break
+            let a = parse_meminfo_kib(line, b"MemAvailable:"); if a > 0 { avail = a }
+            let t = parse_meminfo_kib(line, b"MemTotal:"); if t > 0 { total = t }
         }
+        let host = if avail > 0 { avail } else { total }
+        if host > 0 && host < limit { limit = host }
     }; if limit == std.u64.MAX { 0 } else { (limit / 5) * 4 }
+}
+
+/// Enables inline reactors only when the entire index fits comfortably inside `budget`
+/// with headroom for OS and two-process private overhead (`<= budget / 2` and `<= budget - INLINE_HEADROOM`).
+pub fn fits_in_memory(file_len: u64, budget: u64) -> bool {
+    file_len > 0 && budget > INLINE_HEADROOM && file_len <= budget - INLINE_HEADROOM && file_len <= budget / 2
 }
 priv fn warm_span(
     d: [u8], at: u64, len: u64, budget: u64, req_count: std.sync.Shared<std.sync.Atomic<u64>>, mut prev: u64, mut wb: u64,
@@ -501,8 +496,8 @@ priv fn bind_and_run(port: u16, name: str, handles: std.sync.Mutex<Vec<http.Serv
     }
 }
 priv fn run_shard(
-    scratch: std.sync.Shared<std.sync.Channel<Loop>>, port: u16, shard_workers: u64, name: str,
-    handles: std.sync.Mutex<Vec<http.ServerHandle>>, failed: std.sync.Atomic<bool>,
+    scratch: std.sync.Shared<std.sync.Channel<Loop>>, port: u16,
+    shard_workers: u64, name: str, handles: std.sync.Mutex<Vec<http.ServerHandle>>, failed: std.sync.Atomic<bool>,
 ) needs { capillary.paging.Ahead, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let pool = http.WorkerPool.new(http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight: std.num.max(shard_workers * 32, 256), retry_after_secs: .Some(1) },
@@ -520,38 +515,40 @@ priv fn run_shard(
         }; pool.close(); std.tasks.Task.join_ok(move t_pool)
     }
 }
-priv fn run_ram_reactor(
-    slot: std.sync.Mutex<Loop>, ram: std.sync.Shared<Vec<u8>>, port: u16, name: str,
+priv fn run_inline_reactor(
+    slot: std.sync.Mutex<LoopState>, d: [u8], port: u16, name: str,
     handles: std.sync.Mutex<Vec<http.ServerHandle>>, failed: std.sync.Atomic<bool>,
 ) needs { capillary.paging.Ahead, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, http.WorkerLane.None, CapillaryInlineExchange(slot, ram) } {
-        bind_and_run(port, name, handles, failed) }
+    provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, http.WorkerLane.None, CapillaryInlineExchange(slot, d) } {
+        bind_and_run(port, name, handles, failed)
+    }
 }
-priv fn run_ram_shard(
-    move h: Loop, port: u16, name: str, handles: std.sync.Mutex<Vec<http.ServerHandle>>, failed: std.sync.Atomic<bool>,
+priv fn run_inline_shard(
+    move h: Loop, d: [u8], port: u16, name: str, handles: std.sync.Mutex<Vec<http.ServerHandle>>, failed: std.sync.Atomic<bool>,
 ) needs { capillary.paging.Ahead, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let ram = match h.backing { .Ram { bytes } => bytes.share(), .Disk { .. } => std.sync.Shared.new<Vec<u8>>([]) }
-    let slot = std.sync.Mutex.new<Loop>(move h)
-    defer { close_loop(std.sync.Mutex.into_inner(move slot)); std.sync.Shared.release(move ram) }
-    run_ram_reactor(slot, ram, port, name, handles, failed)
+    let Loop { map, state } = move h
+    if move map is .Some(m) { m.close() ?? () }
+    let slot = std.sync.Mutex.new<LoopState>(move state)
+    defer close_state(std.sync.Mutex.into_inner(move slot))
+    run_inline_reactor(slot, d, port, name, handles, failed)
 }
 
 priv fn serve_workers(
-    cfg: ServeConfig, shared: SharedState, scratch: std.sync.Shared<std.sync.Channel<Loop>>,
+    cfg: ServeConfig, d: [u8], shared: SharedState, scratch: std.sync.Shared<std.sync.Channel<Loop>>,
     reg: metrics.Registry, record: std.SharedRwHandle, signals: std.sys.SignalWatcher,
 ) -> bool needs {
     capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
 } {
-    let shards: u64 = if cfg.in_ram { cfg.workers } else if cfg.workers >= 6 { 2 } else { 1 }
-    let warm_budget = if !cfg.in_ram && !cfg.no_warm && is_primary_server(cfg.name) { memory_budget() } else { 0 }
+    let shards: u64 = if cfg.inline_mode { cfg.workers } else if cfg.workers >= 6 { 2 } else { 1 }
+    let warm_budget = if !cfg.no_warm && is_primary_server(cfg.name) { cfg.budget } else { 0 }
     let (failed, running) = (std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<u64>(shards))
     let handles = std.sync.Mutex.new<Vec<http.ServerHandle>>(Vec.new_linear<http.ServerHandle>())
     let (sh_warmed, sh_reqs) = (shared.warmed.share(), shared.req_count.share())
     defer { std.sync.Shared.release_atomic(move sh_warmed); std.sync.Shared.release_atomic(move sh_reqs) }
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        if warm_budget >= WARM_MIN_BUDGET {
+        if warm_budget >= WARM_MIN_BUDGET || (cfg.inline_mode && warm_budget >= cfg.file_len) {
             let wt: std.tasks.Task<(), std.tasks.NoError> = fork {
                 warm_background(cfg.index, warm_budget, cfg.warmed, sh_warmed, sh_reqs) }
             tasks.push_linear(move wt)
@@ -560,10 +557,10 @@ priv fn serve_workers(
             let sw = cfg.workers / shards + (if s < cfg.workers % shards { 1 } else { 0 })
             let t: std.tasks.Task<(), std.tasks.NoError> = fork {
                 let s_scratch = scratch.share()
-                if cfg.in_ram {
+                if cfg.inline_mode {
                     let got: Result<Loop, std.sync.ChannelClosed> = s_scratch.with { ch => try ch.recv() }
                     release_scratch(move s_scratch)
-                    if move got is .Ok(own_h) { run_ram_shard(move own_h, cfg.port, cfg.name, handles, failed) }
+                    if move got is .Ok(own_h) { run_inline_shard(move own_h, d, cfg.port, cfg.name, handles, failed) }
                 } else {
                     defer release_scratch(move s_scratch); run_shard(s_scratch, cfg.port, sw, cfg.name, handles, failed)
                 }; let _ = running.fetch_sub(1, std.sync.Ordering.AcqRel)
@@ -608,17 +605,17 @@ priv fn build_name(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sy
     .Some("capillary ${capillary.index.APP_VERSION} ${prog.len} ${prog.modified.ns} | $date ${map.view_of().len()}")
 }
 priv fn load_shared(
-    d: [u8], name: str, path: str, has_ref: bool, in_ram: bool, ref_at: u64, fault: Option<str>,
+    d: [u8], name: str, path: str, has_ref: bool, warmed: bool, ref_at: u64, fault: Option<str>,
 ) -> Option<SharedState> needs { capillary.paging.Ahead, std.sys.Stdio } {
     let .Ok(layout) = try capillary.index.read_layout(d) else {
         std.sys.Stdio.eprintln("server $name: $path: not an index file of this version"); return .None
     }
-    if !in_ram {
+    if !warmed {
         let pre = capillary.paging.Fetcher.new()
         for i in 0..capillary.index.GUIDES { pre.fetch(d, layout.spans[i].at, layout.spans[i].len) }
         for i in 0..4 { let sp = layout.spans[HOT_SECTIONS[i]]; pre.fetch(d, sp.at, sp.len) }
     }
-    .Some(SharedState.new(capillary.index.Db { d, l: layout }, has_ref, in_ram, ref_at, fault))
+    .Some(SharedState.new(capillary.index.Db { d, l: layout }, has_ref, warmed, ref_at, fault))
 }
 priv fn run_trial(argv: Vec<str>) -> u8 needs {
     capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks,
@@ -664,29 +661,25 @@ priv fn run() -> u8 needs {
     }; defer reg.close(); defer base_stats.close()
     let seen = load_refused(list, handle, workers * RECORD)?
     if is_primary_server(name) { std.sys.Fs.remove(warmed_file) ?? () }
-    let in_ram = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len <= RAM_INDEX_MAX
+    let map = open_mmap(path)?; defer { map.close() ?? () }
+    let d = map.view_of()
+    let (file_len, budget) = (d.len(), memory_budget())
+    let inline_mode = fits_in_memory(file_len, budget)
+    let already_warm = !is_primary_server(name) && (std.sys.Fs.exists(warmed_file) ?? false)
     let scratch = std.sync.Shared.new<std.sync.Channel<Loop>>(std.sync.Channel.new<Loop>(workers)); defer release_scratch(move scratch)
     let signals = std.sys.Signals.open([.Int, .Term])?; defer { signals.close() ?? () }
-    let (shared, ram_buf): (SharedState, Option<std.sync.Shared<Vec<u8>>>) = if in_ram {
-        let bytes = std.sys.Fs.read(path)?
-        let .Some(sh) = load_shared(bytes.view_of(), name, path, seen > 0, true, workers * RECORD, args.fault) else { return 1 }
-        (move sh, .Some(std.sync.Shared.new<Vec<u8>>(move bytes)))
-    } else {
-        let probe = open_mmap(path)?; defer { probe.close() ?? () }
-        let .Some(sh) = load_shared(probe.view_of(), name, path, seen > 0, false, workers * RECORD, args.fault) else { return 1 }
-        (move sh, .None)
-    }
-    defer shared.close(); defer { if move ram_buf is .Some(r) { std.sync.Shared.release(move r) } }
+    let .Some(shared) = load_shared(d, name, path, seen > 0, already_warm, workers * RECORD, args.fault) else { return 1 }
+    defer shared.close()
     for i in 0..workers {
-        let b = if ram_buf is .Some(r) { IndexBacking.Ram { bytes: r.share() } } else { IndexBacking.Disk { map: open_mmap(path)? } }
-        push_loop(scratch, make_loop(move b, shared.share(), handle, i * RECORD, .Some(base_stats.share()), in_ram))
+        let wmap: Option<std.ReadMap> = if inline_mode { .None } else { .Some(open_mmap(path)?) }
+        let state = make_state(shared.share(), handle, i * RECORD, .Some(base_stats.share()), already_warm)
+        push_loop(scratch, Loop { map: move wmap, state: move state })
     }
-    std.sys.Stdio.eprintln("server $name: $path on port $port, $workers workers (${if in_ram { "ram-inline" } else { "disk" }})")
+    std.sys.Stdio.eprintln("server $name: $path on port $port, $workers workers (${if inline_mode { "inline" } else { "disk" }})")
     let cfg = ServeConfig {
         index: path, refused: list, warmed: warmed_file, name, metrics: "$dir/$name.prom",
-        port, workers, seen, in_ram, no_warm: args.no_warm,
+        port, workers, seen, file_len, budget, inline_mode, no_warm: args.no_warm,
     }
-    let failed = if in_ram { provide { capillary.paging.Ahead.Off } { serve_workers(cfg, shared, scratch, reg, handle, signals) } }
-        else { serve_workers(cfg, shared, scratch, reg, handle, signals) }
+    let failed = serve_workers(cfg, d, shared, scratch, reg, handle, signals)
     if failed { 1 } else { 0 }
 }

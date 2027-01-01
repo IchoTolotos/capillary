@@ -1,7 +1,7 @@
 /// Distances on small scales, in metres. Coordinates are degrees x 10,000,000.
 namespace capillary.geo
 
-priv const METRES_PER_UNIT: f64 = 0.011131949
+pub const METRES_PER_UNIT: f64 = 0.011131949
 
 pub fn lon_scale(lat: i32) -> f64 { std.f64.cos(lat.to_f64() * 0.0000001 * 0.017453292519943295) * METRES_PER_UNIT }
 

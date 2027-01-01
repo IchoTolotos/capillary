@@ -453,6 +453,11 @@ priv fn street_parts(mut rows: capillary.dump.Rows, joined: capillary.streets.Jo
                 let pc = rows.pieces[by_part.items[idx].to_u64()]; let b = drafts[d].bounds
                 b.west = std.num.min(b.west, pc.bounds.west); b.east = std.num.max(b.east, pc.bounds.east)
                 b.south = std.num.min(b.south, pc.bounds.south); b.north = std.num.max(b.north, pc.bounds.north)
+                for pi in 0..pc.count.to_u64() {
+                    let (plat, plon) = (rows.points[pc.first + pi * 2], rows.points[pc.first + pi * 2 + 1])
+                    b.south = std.num.min(b.south, plat); b.north = std.num.max(b.north, plat)
+                    b.west = std.num.min(b.west, plon); b.east = std.num.max(b.east, plon)
+                }
                 drafts[d].bounds = b; sample_piece_cells(rows.points, pc, mut tmp)
             }
             tmp.sort_u64(); tmp.dedup(); cells.append_copy(tmp)
@@ -482,29 +487,51 @@ priv fn attach_part_houses(
         if drafts[d].names == 0 { drafts[d].names = add_pair(mut rows.names, mut key, 0, rows.houses[first_h].street) }
     }
 }
-priv fn simplify_piece(points: Vec<i32>, pc: capillary.dump.Piece, budget: u64, mut simp: Vec<i32>) -> u64 {
-    let n = pc.count.to_u64(); if n == 0 { return 0 }
-    let (prev_lat, prev_lon, emitted) = (points[pc.first] / 100, points[pc.first + 1] / 100, 1u64)
-    simp.push(prev_lat); simp.push(prev_lon); if n == 1 { return 1 }
-    for i in 1..n - 1 {
-        if emitted + 1 >= budget { break }
+priv const STREET_GEOM_EPS_SQ: f64 = 4.0 // 2.0 m max perpendicular deviation from OSM centerline
+
+priv fn simplify_piece(
+    points: Vec<i32>, pc: capillary.dump.Piece, mut simp: Vec<i32>,
+    mut qpts: Vec<i32>, mut keep: Vec<bool>, mut stack: Vec<(u64, u64)>,
+) -> u64 {
+    let raw_n = pc.count.to_u64(); if raw_n == 0 { return 0 }
+    qpts.clear()
+    let (prev_lat, prev_lon) = (points[pc.first] / 100, points[pc.first + 1] / 100)
+    qpts.push(prev_lat); qpts.push(prev_lon)
+    for i in 1..raw_n {
         let (qlat, qlon) = (points[pc.first + i * 2] / 100, points[pc.first + i * 2 + 1] / 100)
-        if (qlat - prev_lat).abs() >= 18 || (qlon - prev_lon).abs() >= 18 {
-            simp.push(qlat); simp.push(qlon); prev_lat = qlat; prev_lon = qlon; emitted += 1
-        }
+        if qlat != prev_lat || qlon != prev_lon { qpts.push(qlat); qpts.push(qlon); prev_lat = qlat; prev_lon = qlon }
     }
-    let (last_lat, last_lon) = (points[pc.first + (n - 1) * 2] / 100, points[pc.first + (n - 1) * 2 + 1] / 100)
-    if last_lat != prev_lat || last_lon != prev_lon { simp.push(last_lat); simp.push(last_lon); emitted += 1 }; emitted
+    let n = qpts.len() / 2
+    if n <= 2 { for v in qpts { simp.push(v) }; return n }
+    keep.clear(); for _ in 0..n { keep.push(false) }
+    keep[0] = true; keep[n - 1] = true
+    let (sy, sx) = (capillary.geo.METRES_PER_UNIT * 100.0, capillary.geo.lon_scale(points[pc.first]) * 100.0)
+    stack.clear(); stack.push((0u64, n - 1))
+    while (try stack.pop()) is .Ok((a, b)) {
+        if b <= a + 1 { continue }
+        let (alat, alon) = (qpts[a * 2].to_f64(), qpts[a * 2 + 1].to_f64())
+        let (abx, aby) = ((qpts[b * 2 + 1].to_f64() - alon) * sx, (qpts[b * 2].to_f64() - alat) * sy)
+        let (best_i, best_d2) = (a, 0.0f64)
+        for i in a + 1..b {
+            let (px, py) = ((alon - qpts[i * 2 + 1].to_f64()) * sx, (alat - qpts[i * 2].to_f64()) * sy)
+            let d2 = capillary.geo.segment_sq(px, py, px + abx, py + aby)
+            if d2 > best_d2 { best_d2 = d2; best_i = i }
+        }
+        if best_d2 > STREET_GEOM_EPS_SQ { keep[best_i] = true; stack.push((a, best_i)); stack.push((best_i, b)) }
+    }
+    let emitted: u64 = 0
+    for i in 0..n { if keep[i] { simp.push(qpts[i * 2]); simp.push(qpts[i * 2 + 1]); emitted += 1 } }
+    emitted
 }
 priv fn encode_street_geom(
     points: Vec<i32>, pieces: Vec<capillary.dump.Piece>, piece_ids: Vec<u32>,
     lo: u64, hi: u64, base_lat_raw: i32, base_lon_raw: i32, mut simp: Vec<i32>, mut out: std.bytes.Bytes,
 ) {
-    let (valid_pieces, total_pts): (Vec<(u64, u64)>, u64) = ([], 0); simp.clear()
-    for k in 0..std.num.min(hi - lo, 24) {
-        if total_pts >= 48 { break }
-        let start = simp.len(); let emitted = simplify_piece(points, pieces[piece_ids[lo + k].to_u64()], 48 - total_pts, mut simp)
-        if emitted > 0 { valid_pieces.push((start, emitted)); total_pts += emitted }
+    let (valid_pieces, qpts, keep, stack): (Vec<(u64, u64)>, Vec<i32>, Vec<bool>, Vec<(u64, u64)>) = ([], [], [], [])
+    simp.clear()
+    for k in lo..hi {
+        let start = simp.len(); let emitted = simplify_piece(points, pieces[piece_ids[k].to_u64()], mut simp, mut qpts, mut keep, mut stack)
+        if emitted > 0 { valid_pieces.push((start, emitted)) }
     }
     if valid_pieces.is_empty() { return }
     let (plat, plon) = ((base_lat_raw / 100).to_i64(), (base_lon_raw / 100).to_i64())

@@ -151,3 +151,15 @@ test "verify build is invariant to input row permutation" {
         }
     }
 }
+test "decode_zstd drains multi-megabyte expansion without truncation" {
+    let raw = std.bytes.Bytes.with_capacity(5 << 20)
+    for _ in 0..80_000 { raw.push_bytes(b"{\"type\":\"Place\",\"content\":[]}\n") }
+    let compressed = std.compress.zstd.compress(raw.view_of())
+    let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {
+        max_out: std.u64.MAX, max_window: 128 << 20, reject_large_window: false,
+    })
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    assert decode_zstd(mut dec, compressed.view_of(), mut out)
+    let _ = std.compress.zstd.Decoder.finish_with(move dec) { bytes => out.push_bytes(bytes) }?
+    assert std.bytes.eq(out.view_of(), raw.view_of())
+}

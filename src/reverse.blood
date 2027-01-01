@@ -3,7 +3,7 @@ namespace capillary.reverse
 
 priv const NONE: u32 = capillary.search.NONE
 priv const MAX_METRES: f64 = 50_000.0
-priv const METRES_PER_UNIT: f64 = 0.0111195
+priv const METRES_PER_UNIT: f64 = capillary.geo.METRES_PER_UNIT
 priv const STREET_OFFSET_METRES: f64 = 5.0     // prefer houses/POIs over street centerline when kinds == 0
 priv const PATH_OFFSET_METRES: f64 = 25.0      // de-prioritize paths/routes vs roads when kinds == 0
 priv const WATERWAY_OFFSET_METRES: f64 = 30.0  // de-prioritize waterways when kinds == 0
@@ -70,7 +70,7 @@ pub fn nearest_with(
     let prev_f = GridBox { valid: false, r_lo: 0, r_hi: 0, c_lo: 0, c_hi: 0 }; let prev_s = prev_f
     for r_raw in [25.0f64, 65.0, 160.0, 450.0, 1_500.0, max_m] {
         let radius = std.num.min(r_raw, max_m)
-        let (dlat, dlon) = ((radius / METRES_PER_UNIT).to_i64(), (radius / std.num.max(q.scale * METRES_PER_UNIT, 1.0e-6)).to_i64())
+        let (dlat, dlon) = ((radius / METRES_PER_UNIT).to_i64(), (radius / std.num.max(q.scale, 1.0e-6)).to_i64())
         let lat_lo = std.num.clamp(q.at.lat.to_i64() - dlat, -900_000_000, 900_000_000).to_i32()
         let lat_hi = std.num.clamp(q.at.lat.to_i64() + dlat, -900_000_000, 900_000_000).to_i32()
         let (lon_lo, lon_hi) = (q.at.lon.to_i64() - dlon, q.at.lon.to_i64() + dlon)
@@ -91,7 +91,7 @@ pub fn nearest_with(
         eval_houses(db, q, mut s); eval_docs(db, q, request.osm_tags, mut s)
         if cur_f.valid { prev_f = cur_f }; if cur_s.valid { prev_s = cur_s }
         let full = s.found.len() == q.limit
-        if radius >= max_m || (q.dist_sort && full && s.found[q.limit - 1].metres_sq <= radius * radius) { break }
+        if radius >= max_m || (q.dist_sort && full && s.found[q.limit - 1].key <= radius * radius) { break }
     }
     for n in mut s.found { if n.house != NONE { n.doc = db.doc_of_house(n.house); load_group(db, n.doc, mut f) } }
     for n in s.found {
@@ -104,27 +104,30 @@ pub fn nearest_with(
 priv fn load_group(db: capillary.index.Db, doc: u32, mut f: capillary.paging.Fetcher) needs { capillary.paging.Ahead } {
     if !f.disabled { let (at, len) = db.whole_group(doc); f.fetch(db.d, at, len) }
 }
-@overflow(wrap) priv fn street_geom_distance_sq(q: Query, e_lat: i32, e_lon: i32, geom: [u8], off: f64) -> f64 {
+@overflow(wrap) priv fn street_geom_distance_sq(q: Query, e_lat: i32, e_lon: i32, geom: [u8]) -> f64 {
     let pos: u64 = 0
     let (pieces, plat, plon) = (capillary.index.read_varint(geom, mut pos), (e_lat / 100).to_i64(), (e_lon / 100).to_i64())
-    let (at_lat, at_lon, sx, best_sq) = (q.at.lat.to_i64(), q.at.lon.to_i64(), q.scale * METRES_PER_UNIT, 1.0e18f64)
+    let (at_lat, at_lon, sx, best_sq) = (q.at.lat.to_i64(), q.at.lon.to_i64(), q.scale, 1.0e18f64)
     for _p in 0..pieces {
         let (cnt, ax, ay) = (capillary.index.read_varint(geom, mut pos), 0.0f64, 0.0f64)
         for i in 0..cnt {
             plat += capillary.index.zigzag_decode(capillary.index.read_varint(geom, mut pos))
             plon += capillary.index.zigzag_decode(capillary.index.read_varint(geom, mut pos))
-            let (bx, by) = ((plon * 100 - at_lon).to_f64() * sx, (plat * 100 - at_lat).to_f64() * METRES_PER_UNIT)
+            let raw_dlon = plon * 100 - at_lon
+            let dlon = if raw_dlon > 1_800_000_000 { raw_dlon - 3_600_000_000 }
+                else if raw_dlon < -1_800_000_000 { raw_dlon + 3_600_000_000 } else { raw_dlon }
+            let (bx, by) = (dlon.to_f64() * sx, (plat * 100 - at_lat).to_f64() * METRES_PER_UNIT)
             let d2 = if i == 0 { bx * bx + by * by } else { capillary.geo.segment_sq(ax, ay, bx, by) }
             if d2 < best_sq { best_sq = d2 }; ax = bx; ay = by
         }
     }
-    let d = best_sq.sqrt() + off; d * d
+    best_sq
 }
 @inline priv fn bbox_distance_sq(q: Query, south: i32, north: i32, west: i32, east: i32) -> f64 {
     let (lat, lon) = (std.num.clamp(q.at.lat, south, north), std.num.clamp(q.at.lon, west, east))
     capillary.geo.distance_sq_scaled(q.at.lat, q.at.lon, lat, lon, q.scale)
 }
-priv fn street_cell_distance_sq(q: Query, cell: u64, e_lat: i32, e_lon: i32, more: capillary.index.Details, off: f64) -> f64 {
+priv fn street_cell_distance_sq(q: Query, cell: u64, e_lat: i32, e_lon: i32, more: capillary.index.Details) -> f64 {
     let (step, cols) = (capillary.index.CELL_UNITS, capillary.index.LAST_COLUMN + 1)
     let (cs, cw) = ((cell / cols).to_i64() * step - 900_000_000, (cell % cols).to_i64() * step - 1_800_000_000)
     let (s, n) = (std.num.max(cs, more.south.to_i64()), std.num.min(cs + step, more.north.to_i64()))
@@ -132,7 +135,7 @@ priv fn street_cell_distance_sq(q: Query, cell: u64, e_lat: i32, e_lon: i32, mor
     let (s2, n2) = if s <= n { (s.to_i32(), n.to_i32()) } else { (cs.to_i32(), (cs + step).to_i32()) }
     let (w2, e2) = if w <= e { (w.to_i32(), e.to_i32()) } else { (cw.to_i32(), (cw + step).to_i32()) }
     let dm = capillary.geo.distance_scaled(q.at.lat, q.at.lon, e_lat, e_lon, q.scale)
-    let d = bbox_distance_sq(q, s2, n2, w2, e2).sqrt() + 0.02 * dm + off; d * d
+    let d = bbox_distance_sq(q, s2, n2, w2, e2).sqrt() + 0.02 * dm; d * d
 }
 
 @inline priv fn col_of(fine: bool, lon: i32) -> u64 {
@@ -208,7 +211,7 @@ priv fn scan_grid(
 ) {
     capillary.index.house_coords_block(d, blk_at, mut blk_lats, mut blk_lons)
     let (v_at_lat, v_at_lon) = (std.simd.i32x8.splat(q.at.lat), std.simd.i32x8.splat(q.at.lon))
-    let (v_sy, v_sx) = (std.simd.f32x8.splat(METRES_PER_UNIT.to_f32()), std.simd.f32x8.splat((q.scale * METRES_PER_UNIT).to_f32()))
+    let (v_sy, v_sx) = (std.simd.f32x8.splat(METRES_PER_UNIT.to_f32()), std.simd.f32x8.splat(q.scale.to_f32()))
     let (cnt, b) = (d[blk_at].to_u64(), 0u64)
     while b < cnt {
         let dlat = std.simd.i32x8.wrapping_sub(std.simd.i32x8.load_slice(blk_lats, b), v_at_lat)
@@ -264,9 +267,8 @@ priv fn scan_grid(
         if dg.grp != grp { dg.open(db, grp) }
         let tag = db.string(dg.get(k, elat, elon).tag)
         if !tags.is_empty() && !capillary.search.tag_matches(tag, tags) { continue }
-        let m_sq = if q.kinds == 0 && std.bytes.starts_with(tag, b"waterway\0") { let d = d_sq.sqrt() + WATERWAY_OFFSET_METRES; d * d }
-            else { d_sq }
-        keep_doc(db, q, id, k, dg, m_sq, true, mut s.found)
+        let off = if q.kinds == 0 && std.bytes.starts_with(tag, b"waterway\0") { WATERWAY_OFFSET_METRES } else { 0.0 }
+        keep_doc(db, q, id, k, dg, d_sq, off, true, mut s.found)
     }
     if s.wanted_streets.len() > 1 { sort_streets(mut s.wanted_streets) }
     let last_done = NONE
@@ -281,22 +283,26 @@ priv fn scan_grid(
             "highway\0cycleway", "highway\0footway", "highway\0path", "highway\0track", "highway\0steps", "highway\0bridleway",
         ])
         let off = if q.kinds != 0 { 0.0 } else if minor { PATH_OFFSET_METRES } else { STREET_OFFSET_METRES }
-        let min_d = bbox_distance_sq(q, more.south, more.north, more.west, more.east).sqrt() + off
-        if min_d * min_d > q.cutoff || (q.dist_sort && pruned(s.found, q, min_d * min_d, true)) { last_done = id; continue }
+        let box_sq = bbox_distance_sq(q, more.south, more.north, more.west, more.east)
+        if box_sq > q.cutoff { last_done = id; continue }
+        let min_key = if off > 0.0 { let d = box_sq.sqrt() + off; d * d } else { box_sq }
+        if q.dist_sort && pruned(s.found, q, min_key, true) { last_done = id; continue }
         let geom = db.street_geom(id); let done = !geom.is_empty()
         if done { s.seen_streets.push(id); last_done = id }
-        let m_sq = if done { street_geom_distance_sq(q, elat, elon, geom, off) }
-            else { street_cell_distance_sq(q, cell, elat, elon, more, off) }
-        keep_doc(db, q, id, k, dg, m_sq, false, mut s.found)
+        let d_sq = if done { street_geom_distance_sq(q, elat, elon, geom) }
+            else { street_cell_distance_sq(q, cell, elat, elon, more) }
+        keep_doc(db, q, id, k, dg, d_sq, off, false, mut s.found)
     }
 }
 
 @inline priv fn keep_doc(
     db: capillary.index.Db, q: Query, id: u32, k: u64, dg: capillary.index.DetailsGroup,
-    metres_sq: f64, with_num: bool, mut found: Vec<Near>,
+    metres_sq: f64, off: f64, with_num: bool, mut found: Vec<Near>,
 ) {
     if metres_sq > q.cutoff { return }
-    let key = if q.dist_sort { metres_sq } else { -(db.entry(id).importance.to_f64()) }
+    let key = if q.dist_sort {
+        if off > 0.0 { let d = metres_sq.sqrt() + off; d * d } else { metres_sq }
+    } else { -(db.entry(id).importance.to_f64()) }
     if pruned(found, q, key, q.dist_sort) { return }
     let osm = dg.osm(db.d, k)
     let num = if with_num { db.entry(id).number } else { 0u32 }

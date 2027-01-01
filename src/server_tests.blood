@@ -1,0 +1,23 @@
+namespace capillary.server
+
+test "verify fits_in_memory respects small machines, headroom, and monotonicity" {
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * mib
+    // Tiny machines stay in disk mode for medium/large indexes; unreadable budget (0) stays in disk mode
+    assert !fits_in_memory(117 * mib, 0)
+    assert !fits_in_memory(117 * mib, 204 * mib)  // 256 MiB host (80% = 204 MiB)
+    assert fits_in_memory(117 * mib, 409 * mib)   // 512 MiB host (80% = 409 MiB)
+    assert !fits_in_memory(12 * gib, 12 * gib)    // 16 GiB host (80% = 12.8 GiB) + 12 GiB planet -> disk
+    assert fits_in_memory(12 * gib, 50 * gib)     // 64 GiB host + 12 GiB planet -> inline (no hardcoded 2 GiB cap)
+
+    verify.property(seed: 91, trials: 60) { mut t =>
+        let file_len = t.uint_span(0, 32 * gib)
+        let budget = t.uint_span(0, 64 * gib)
+        let ok = fits_in_memory(file_len, budget)
+        // Monotonic in budget and anti-monotonic in file_len; never true if headroom or half-budget violated
+        let sound = !ok || (file_len > 0 && budget > INLINE_HEADROOM && file_len <= budget - INLINE_HEADROOM && file_len <= budget / 2)
+        let mono_budget = !ok || fits_in_memory(file_len, budget.saturating_add(64 * mib))
+        let mono_file = ok || !fits_in_memory(file_len.saturating_add(64 * mib), budget)
+        sound && mono_budget && mono_file
+    }
+}
