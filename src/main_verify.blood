@@ -78,17 +78,18 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
     let .Ok(l) = try capillary.index.read_layout(d) else {
         std.sys.Stdio.eprintln("verify: not an index file of this version"); return 1 }
     let db = capillary.index.Db { d, l }; if db.l.docs == 0 { std.sys.Stdio.eprintln("verify: the index is empty"); return 1 }
+    let index = capillary.search.Prepared.new(db)
     let (fast, full, query) = (capillary.search.Searcher.new(), capillary.search.Searcher.new(), std.bytes.Bytes.new())
     let tape = std.tape.fresh(if args.seed == 0 { 1 } else { args.seed })
     let (wrong, cut, slowest, most, least_looked, full_looked) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     for _i in 0..args.rounds {
         let (land, request) = (generate_query(db, mut tape, mut query), random_request(db, mut tape))
         if land != 0 { request.countries = [land] }
-        let start = std.perf.now_ns(); capillary.search.search(db, query, request, mut fast)
+        let start = std.perf.now_ns(); index.search(db, query, request, mut fast)
         slowest = std.num.max(slowest, (std.perf.now_ns() - start) / 1000); most = std.num.max(most, fast.looked_at)
         if fast.cut_short { cut += 1; if cut <= 5 { std.sys.Stdio.eprintln("cut short: \"${query.to_str() ?? "?"}\"") }; continue }
         least_looked += fast.looked_at; let full_req = capillary.search.Request { full_scan: true, ..request }
-        capillary.search.search(db, query, full_req, mut full); full_looked += full.looked_at
+        index.search(db, query, full_req, mut full); full_looked += full.looked_at
         let diff_at: Option<u64> = .None
         for k in 0..std.num.min(fast.hits.len(), full.hits.len()) {
             if fast.hits[k].score != full.hits[k].score { diff_at = .Some(k); break } }

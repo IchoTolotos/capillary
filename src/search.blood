@@ -215,7 +215,6 @@ pub struct Searcher {
     priv typed_tokens: capillary.text.Tokens = capillary.text.Tokens.new(), priv w_all: u32 = 0, priv w_last: u32 = 0,
     priv w_fillers: u32 = 0, priv w_real: u64 = 0, priv w_ways: u32 = 0, priv w_telling: u32 = 0,
     priv typo_hashes: Vec<u64> = Vec.with_capacity(32), priv saved_hits: Vec<Hit> = Vec.with_capacity(32),
-    priv blooms: capillary.index.Blooms = capillary.index.Blooms.empty(), priv bloom_key: u64 = 0, priv home_key: u64 = 0,
     pub fetcher: capillary.paging.Fetcher = capillary.paging.Fetcher.new(),
 }
 pub fn Searcher.new() -> Searcher { Searcher {} }
@@ -268,8 +267,32 @@ priv fn retokenize_words(
     s.tokens.clear(); capillary.text.tokenize(text, mut s.tokens); read_words(db, blooms, text, unfinished, mut s)
 }
 
-/// Leaves the best entries in `s.hits`, best first. Uses pre-loaded shared Bloom filters when supplied.
-pub fn search_with_blooms(
+/// Keep index-specific data with the open index. A Searcher is reusable scratch,
+/// including across different indexes with identical section sizes.
+pub struct Prepared { priv blooms: capillary.index.Blooms, priv home: Vec<Range> }
+
+priv fn home_ranges(db: capillary.index.Db, mut home: Vec<Range>) {
+    find_lands(db, [0x6465u32, 0x6174, 0x6368], mut home)
+}
+pub fn Prepared.new(db: capillary.index.Db) -> Prepared {
+    let home = Vec.with_capacity<Range>(3)
+    home_ranges(db, mut home)
+    Prepared { blooms: capillary.index.Blooms.from_db(db), home }
+}
+pub fn Prepared.search(
+    index: Prepared, db: capillary.index.Db, asked: [u8], wish: Request, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    s.home.clear(); s.home.append_copy(index.home)
+    search_with_blooms(db, index.blooms, asked, wish, mut s)
+}
+
+/// One-off queries can use exact term lookups without decoding either Bloom filter.
+pub fn search(db: capillary.index.Db, asked: [u8], wish: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
+    home_ranges(db, mut s.home)
+    search_with_blooms(db, capillary.index.Blooms.empty(), asked, wish, mut s)
+}
+
+priv fn search_with_blooms(
     db: capillary.index.Db, blooms: capillary.index.Blooms, asked: [u8], wish: Request, mut s: Searcher,
 ) needs { capillary.paging.Ahead } {
     answer(db, blooms, asked, wish, mut s)
@@ -277,24 +300,6 @@ pub fn search_with_blooms(
     let (before, cut_short, looked_at) = (s.hits.clone(), s.cut_short, s.looked_at)
     answer(db, blooms, asked, Request { finished: false, ..clone_req(wish) }, mut s); s.looked_at += looked_at
     if !before.is_empty() && (s.hits.is_empty() || s.hits[0].lost >= before[0].lost) { s.hits = move before; s.cut_short = cut_short }
-}
-@overflow(wrap) priv fn db_identity(db: capillary.index.Db) -> u64 {
-    let h = 0xcbf29ce484222325u64
-    for v in [
-        db.d.len(), db.l.terms, db.l.docs, db.l.houses, db.l.strasse_term.to_u64(),
-        db.l.spans[capillary.index.TERM_BLOOM].at, db.l.spans[capillary.index.TERM_BLOOM].len,
-        db.l.spans[capillary.index.FAMOUS_BLOOM].at, db.l.spans[capillary.index.COUNTRIES].at,
-    ] { h = (h ^ v) * 0x100000001b3 }
-    let tb = db.l.spans[capillary.index.TERM_BLOOM]
-    if tb.len >= 8 { h = (h ^ std.bytes.load_u64_le(db.d, tb.at)) * 0x100000001b3 }
-    h | 1
-}
-/// Leaves the best entries in `s.hits`, best first (lazily caches Bloom filters on `s`).
-pub fn search(db: capillary.index.Db, asked: [u8], wish: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
-    let key = db_identity(db)
-    if s.bloom_key != key { s.bloom_key = key; s.blooms = capillary.index.Blooms.from_db(db) }
-    let blooms = std.mem.replace(mut s.blooms, capillary.index.Blooms.empty())
-    search_with_blooms(db, blooms, asked, wish, mut s); s.blooms = move blooms
 }
 
 priv fn try_fuzzy_fallbacks(
@@ -352,11 +357,6 @@ priv fn answer(
     if use_cleaned || query.len() != asked.len() { s.tokens.clear(); capillary.text.tokenize(query, mut s.tokens) }
     if s.tokens.len() == 0 || db.l.docs == 0 { return }
     find_lands(db, request.countries, mut s.lands)
-    let id_key = db_identity(db)
-    if s.home_key != id_key {
-        let home_cc: [u32; 3] = [0x6465, 0x6174, 0x6368]
-        find_lands(db, home_cc, mut s.home); s.home_key = id_key
-    }
     if !request.countries.is_empty() && s.lands.is_empty() { return }
     if s.lands.len() == 1 && s.lands[0].from == 0 && s.lands[0].to.to_u64() == db.l.docs { s.lands.clear() }
     let unfinished = !request.whole_name && !request.finished

@@ -879,3 +879,69 @@ test "reverse longitude scaling, radius vs ranking penalty, and long winding str
         assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db2, db2.doc(hits[0].doc).names, 0), b"Rounded Origin Way")
     }
 }
+
+test "reverse finds the nearest street in a cell crossed between vertices" {
+    let area = bare(mar("35043"))
+    let diag = "\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.0001,50.0019],[8.00205,50.0038]]}"
+    let side = "\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.0008,50.00295],[8.0013,50.00295]]}"
+    let dump = with_rows(hdr(), [
+        pl(1, "highway", "residential", "street", "0.05", "${jn("Diagonal Road")},$area,$diag", "8.001075", "50.00285"),
+        pl(2, "highway", "residential", "street", "0.05", "${jn("Side Road")},$area,$side", "8.00105", "50.00295")])
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let d = build_bytes(dump, "diagonal.geo")?; let l = read_l(d)?; let db = mk_db(d, l)
+        let (s, r) = (Searcher.new(), capillary.reverse.Scratch.new())
+        let pt = Point { lat: 500_028_500, lon: 80_010_750 }
+        for radius in [3.0f64, 1000.0] {
+            capillary.reverse.nearest_with(db, pt, Request { limit: 1, radius_m: radius }, mut r, mut s.fetcher, mut s.hits)
+            assert s.hits.len() == 1
+            assert std.bytes.eq(capillary.index.display_name(db, db.doc(s.hits[0].doc).names, 0), b"Diagonal Road")
+        }
+    }
+}
+
+test "dense house blocks use the short distance across the date line in both directions" {
+    let a = mar("35043")
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        for sign in [-1i32, 1] {
+            let prefix = if sign > 0 { "-" } else { "" }
+            let dump = with_rows(hdr(), [st_row(1, "Ocean Road", a, "${prefix}179.99990", "0.001"),
+                hs_row(2, "12", a, "Ocean Road", "${prefix}179.99990", "0.001"),
+                hs_row(3, "14", a, "Ocean Road", "${prefix}179.99989", "0.001"),
+                hs_row(4, "16", a, "Ocean Road", "${prefix}179.99988", "0.001")])
+            let d = build_bytes(dump, "date.geo")?; let l = read_l(d)?; let db = mk_db(d, l)
+            let (s, r) = (Searcher.new(), capillary.reverse.Scratch.new())
+            let pt = Point { lat: 10_000, lon: sign * 1_799_999_000 }
+            let req = Request { limit: 5, radius_m: 30.0, kinds: 1 }
+            capillary.reverse.nearest_with(db, pt, req, mut r, mut s.fetcher, mut s.hits)
+            assert s.hits.len() == 3
+            assert std.bytes.eq(db.string(db.house(s.hits[0].house).number), b"12")
+        }
+    }
+}
+
+test "reusing a searcher across equal sized indexes refreshes terms and country ranges" {
+    let a = mar("35043")
+    let one = with_rows(hdr(), [st_row(1, "Oak Road", cc_ar(a, "fr"), "8.0", "50.0")])
+    let two = with_rows(hdr(), [st_row(1, "Oak Lane", cc_ar(a, "at"), "8.0", "50.0")])
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let d1 = build_bytes(one, "one.geo")?; let l1 = read_l(d1)?; let db1 = mk_db(d1, l1)
+        let d2 = build_bytes(two, "two.geo")?; let l2 = read_l(d2)?; let db2 = mk_db(d2, l2)
+        let (s, fresh) = (Searcher.new(), Searcher.new())
+        let req = Request { limit: 5, finished: true }
+        search(db1, b"Oak Road", req, mut s)
+        assert s.hits.len() == 1 && s.home.is_empty()
+        search(db2, b"Ln", req, mut fresh)
+        assert fresh.hits.len() == 1 && fresh.home.len() == 1
+        search(db2, b"Ln", req, mut s)
+        assert s.hits.len() == 1 && s.hits[0].score == fresh.hits[0].score
+        assert s.home.len() == 1
+        search(db1, b"Rd", req, mut s)
+        assert s.hits.len() == 1 && s.home.is_empty()
+
+        let (first, second) = (Prepared.new(db1), Prepared.new(db2))
+        second.search(db2, b"Ln", req, mut s)
+        assert s.hits.len() == 1 && s.hits[0].score == fresh.hits[0].score && s.home.len() == 1
+        first.search(db1, b"Rd", req, mut s)
+        assert s.hits.len() == 1 && s.home.is_empty()
+    }
+}

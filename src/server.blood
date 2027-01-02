@@ -80,7 +80,7 @@ priv fn report(file: str, reg: metrics.Registry) needs { std.sys.Fs } fails { st
 }
 
 priv linear struct SharedState {
-    blooms: std.sync.Shared<capillary.index.Blooms>, has_refused: std.sync.Shared<std.sync.Atomic<bool>>,
+    prepared: std.sync.Shared<capillary.search.Prepared>, has_refused: std.sync.Shared<std.sync.Atomic<bool>>,
     warmed: std.sync.Shared<std.sync.Atomic<bool>>, warming: std.sync.Shared<std.sync.Atomic<bool>>,
     req_count: std.sync.Shared<std.sync.Atomic<u64>>,
     layout: capillary.index.Layout, sample: u32, refused_at: u64, fault: Option<str>,
@@ -88,20 +88,20 @@ priv linear struct SharedState {
 priv fn SharedState.new(
     db: capillary.index.Db, flags: StartupFlags, refused_at: u64, fault: Option<str>,
 ) -> SharedState needs { capillary.paging.Ahead } { SharedState {
-    blooms: std.sync.Shared.new(capillary.index.Blooms.from_db(db)),
+    prepared: std.sync.Shared.new(capillary.search.Prepared.new(db)),
     has_refused: std.sync.Shared.new_atomic(flags.has_refused),
     warmed: std.sync.Shared.new_atomic(flags.warmed), warming: std.sync.Shared.new_atomic(flags.warming),
     req_count: std.sync.Shared.new_atomic(0u64),
     layout: db.l.to_owned(), sample: sample_term(db), refused_at, fault: fault.clone(),
 } }
 priv fn SharedState.share(s: SharedState) -> SharedState { SharedState {
-    blooms: s.blooms.share(), has_refused: s.has_refused.share(), warmed: s.warmed.share(),
+    prepared: s.prepared.share(), has_refused: s.has_refused.share(), warmed: s.warmed.share(),
     warming: s.warming.share(), req_count: s.req_count.share(),
     layout: s.layout.clone(), sample: s.sample, refused_at: s.refused_at, fault: s.fault.clone(),
 } }
 priv fn SharedState.close(move s: SharedState) {
-    let SharedState { blooms, has_refused, warmed, warming, req_count, .. } = move s
-    std.sync.Shared.release(move blooms); std.sync.Shared.release_atomic(move has_refused)
+    let SharedState { prepared, has_refused, warmed, warming, req_count, .. } = move s
+    std.sync.Shared.release(move prepared); std.sync.Shared.release_atomic(move has_refused)
     std.sync.Shared.release_atomic(move warmed); std.sync.Shared.release_atomic(move warming)
     std.sync.Shared.release_atomic(move req_count)
 }
@@ -297,7 +297,7 @@ priv fn work(
         if p.request.near is .Some(pt) {
             capillary.reverse.nearest_with(db, pt, p.request, mut rev, mut s.fetcher, mut s.hits)
         }
-    } else { shared.blooms.with { b => capillary.search.search_with_blooms(db, b, p.query, p.request, mut s) } }
+    } else { shared.prepared.with { index => index.search(db, p.query, p.request, mut s) } }
     let (empty, incomplete) = (s.hits.is_empty(), !is_rev && s.cut_short)
     capillary.reply.features(
         db, s.hits, p.request.lang,
@@ -310,7 +310,7 @@ priv fn write_status(
     shared: SharedState, mut s: capillary.search.Searcher, d: [u8], mut out: std.bytes.Bytes,
 ) -> u16 needs { capillary.paging.Ahead } {
     let db = capillary.index.Db { d, l: shared.layout }; let sample = db.term(shared.sample)
-    shared.blooms.with { b => capillary.search.search_with_blooms(db, b, sample, capillary.search.Request { limit: 1 }, mut s) }
+    shared.prepared.with { index => index.search(db, sample, capillary.search.Request { limit: 1 }, mut s) }
     let ok = !s.hits.is_empty(); s.tidy(); let date = std.bytes.to_str(capillary.index.data_date(db.d)) ?? ""
     out.push_str(std.json.encode(StatusReply {
         status: if ok { "Ok" } else { "Error" }, import_date: date, version: "capillary ${capillary.index.APP_VERSION}", entries: db.l.docs, houses: db.l.houses,

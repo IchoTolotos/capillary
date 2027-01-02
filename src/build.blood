@@ -43,7 +43,9 @@ priv fn invert_order(o: [u32]) -> Vec<u32> {
 priv fn add_pair(mut t: capillary.intern.Interner, mut k: std.bytes.Bytes, a: u32, b: u32) -> u32 {
     k.clear(); k.push_u32_le(a); k.push_u32_le(b); t.add(k)
 }
-priv fn street_cell(lat: i32, lon: i32) -> u64 { capillary.index.Grid.Streets.cell(lat, lon) }
+priv fn street_cell(lat: i32, lon: i32) -> u64 {
+    capillary.index.Grid.Streets.cell(lat, if lon == 1_800_000_000 { -1_800_000_000 } else { lon })
+}
 priv fn fine_cell(lat: i32, lon: i32) -> u64 { capillary.index.Grid.Houses.cell(lat, lon) }
 priv fn short_text(all: capillary.intern.Interner, id: u32) -> [u8] from { all } {
     let t = all.at(id); t[0..std.num.min(t.len(), 65_535)]
@@ -454,7 +456,7 @@ priv fn street_parts(mut rows: capillary.dump.Rows, joined: capillary.streets.Jo
                     b.south = std.num.min(b.south, plat); b.north = std.num.max(b.north, plat)
                     b.west = std.num.min(b.west, plon); b.east = std.num.max(b.east, plon)
                 }
-                drafts[d].bounds = b; sample_piece_cells(rows.points, pc, mut tmp)
+                drafts[d].bounds = b; index_piece_cells(rows.points, pc, mut tmp)
             }
             tmp.sort_u64(); tmp.dedup(); cells.append_copy(tmp)
             encode_street_geom(rows.points, rows.pieces, by_part.items, lo, hi, drafts[d].lat, drafts[d].lon, mut gsc, mut geom)
@@ -545,21 +547,46 @@ priv fn encode_street_geom(
         }
     }
 }
-priv fn sample_piece_cells(points: Vec<i32>, pc: capillary.dump.Piece, mut out: Vec<u64>) {
-    let n = pc.count.to_u64(); if n == 0 { out.push(street_cell(pc.lat, pc.lon)); return }
-    let (step, lat0, lon0) = (capillary.index.CELL_UNITS, points[pc.first], points[pc.first + 1]); out.push(street_cell(lat0, lon0))
-    for i in 1..n {
-        let (lat1, lon1) = (points[pc.first + i * 2], points[pc.first + i * 2 + 1]); out.push(street_cell(lat1, lon1))
-        let span = std.num.max((lat1.to_i64() - lat0.to_i64()).abs(), (lon1.to_i64() - lon0.to_i64()).abs())
-        if span > step {
-            let steps = std.num.min((span + step - 1) / step, 256)
-            for s in 1..steps {
-                let la = (lat0.to_i64() + (lat1.to_i64() - lat0.to_i64()) * s / steps).to_i32()
-                let lo = (lon0.to_i64() + (lon1.to_i64() - lon0.to_i64()) * s / steps).to_i32()
-                out.push(street_cell(la, lo))
-            }
+/// Walk grid boundaries in segment order. Sampling at fixed intervals skips short
+/// crossings near corners. The caller sorts and deduplicates cells across pieces.
+priv fn index_piece_cells(points: Vec<i32>, pc: capillary.dump.Piece, mut out: Vec<u64>) {
+    if pc.count == 0 { out.push(street_cell(pc.lat, pc.lon)); return }
+    let (lat, lon) = (points[pc.first], points[pc.first + 1])
+    out.push(street_cell(lat, lon))
+    for i in 1..pc.count.to_u64() {
+        let (next_lat, next_lon) = (points[pc.first + i * 2], points[pc.first + i * 2 + 1])
+        cross_cells(lat, lon, next_lat, next_lon, mut out)
+        lat = next_lat; lon = next_lon
+    }
+}
+
+priv fn cross_cells(lat: i32, lon: i32, next_lat: i32, next_lon: i32, mut out: Vec<u64>) {
+    let (grid, step) = (capillary.index.Grid.Streets, capillary.index.CELL_UNITS)
+    let (x, y) = (lon.to_i64() + 1_800_000_000, lat.to_i64() + 900_000_000)
+    let (end_x, end_y) = (next_lon.to_i64() + 1_800_000_000, next_lat.to_i64() + 900_000_000)
+    // Keep a date-line crossing continuous and wrap columns only when writing them.
+    if end_x - x > 1_800_000_000 { x += 3_600_000_000 }
+    else if x - end_x > 1_800_000_000 { end_x += 3_600_000_000 }
+    let (col, row, last_col, last_row) = (x / step, y / step, end_x / step, end_y / step)
+    if col == last_col && row == last_row { return }
+    let (dx, dy) = ((end_x - x).abs(), (end_y - y).abs())
+    let (sx, sy) = (if end_x > x { 1i64 } else { -1 }, if end_y > y { 1i64 } else { -1 })
+    let bx = if sx > 0 { step - x % step } else { x % step }
+    let by = if sy > 0 { step - y % step } else { y % step }
+    while col != last_col || row != last_row {
+        // Compare bx/dx and by/dy exactly. At a corner both axes advance.
+        let (tx, ty) = (bx * dy, by * dx)
+        let move_x = col != last_col && (row == last_row || tx <= ty)
+        let move_y = row != last_row && (col == last_col || ty <= tx)
+        // The corner itself belongs to the cell on its north-east side.
+        if move_x && move_y && sx != sy {
+            let north = if sy > 0 { row + 1 } else { row }
+            let east = if sx > 0 { col + 1 } else { col }
+            out.push(grid.key(north.to_u64(), east.to_u64() % grid.last_column()))
         }
-        lat0 = lat1; lon0 = lon1
+        if move_x { col += sx; bx += step }
+        if move_y { row += sy; by += step }
+        out.push(grid.key(row.to_u64(), col.to_u64() % grid.last_column()))
     }
 }
 priv fn order_in_parts(rows: capillary.dump.Rows, part_of_house: Vec<u32>, parts: u64) -> (Vec<u32>, Vec<u32>)

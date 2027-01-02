@@ -94,7 +94,7 @@ pub fn nearest_with(
             for id in s.wanted_pois { load_group(db, id, mut f) }
             for (_cell, id) in s.wanted_streets { load_group(db, id, mut f) }
         }
-        eval_houses(db, q, mut s); eval_docs(db, q, request.osm_tags, mut s)
+        eval_houses(db, q, cur_f.cols, mut s); eval_docs(db, q, request.osm_tags, mut s)
         if cur_f.cols is .Span { .. } { prev_f = .Some(cur_f) }
         if cur_s.cols is .Span { .. } { prev_s = .Some(cur_s) }
         let full = s.found.len() == q.limit
@@ -151,8 +151,9 @@ priv fn street_cell_distance_sq(q: Query, cell: u64, e_lat: i32, e_lon: i32, mor
 
 priv fn grid_box(grid: capillary.index.Grid, lat_lo: i32, lat_hi: i32, lon_lo: i64, lon_hi: i64) -> GridBox {
     let (r_lo, r_hi) = (grid.row(lat_lo), grid.row(lat_hi))
-    let cols = if lon_lo < -1_800_000_000 || lon_hi > 1_800_000_000 {
-        let (right, left) = if lon_lo < -1_800_000_000 { (lon_lo + 3_600_000_000, std.num.min(lon_hi, 1_800_000_000)) }
+    let cols = if lon_hi - lon_lo >= 3_600_000_000 { GridCols.Span { lo: 0, hi: grid.last_column() } }
+    else if lon_lo <= -1_800_000_000 || lon_hi >= 1_800_000_000 {
+        let (right, left) = if lon_lo <= -1_800_000_000 { (lon_lo + 3_600_000_000, std.num.min(lon_hi, 1_800_000_000)) }
             else { (std.num.max(lon_lo, -1_800_000_000), lon_hi - 3_600_000_000) }
         let (left_hi, right_lo) = (grid.column(left.to_i32()), grid.column(right.to_i32()))
         if left_hi + 1 >= right_lo { GridCols.Span { lo: 0, hi: grid.last_column() } }
@@ -234,9 +235,15 @@ priv fn scan_grid(
     cp
 }
 /// Evaluates candidate houses using 8-wide SIMD for dense blocks or direct prefix decode for sparse hits.
-@overflow(wrap) priv fn eval_houses(db: capillary.index.Db, q: Query, mut s: Scratch) {
+@overflow(wrap) priv fn eval_houses(db: capillary.index.Db, q: Query, cols: GridCols, mut s: Scratch) {
     let n = s.wanted_houses.len(); if n == 0 { return }
     if n > 1 { sort_u32(mut s.wanted_houses) }
+    // SIMD subtracts signed longitudes directly. Use the exact wrapped distance
+    // for windows crossing the date line, including full-width polar searches.
+    let linear = match cols {
+        .Span { lo, hi } => hi - lo < capillary.index.HOUSE_LAST_COLUMN / 2,
+        .Wrapped { .. } => false,
+    }
     let (cur_blk, cur_cp, last_hid) = (std.u64.MAX, 0u64, NONE)
     let (blk_lats, blk_lons, blk_d2) = ([0i32; 64], [0i32; 64], [0.0f32; 64])
     let row = capillary.index.CountryRow.r#default()
@@ -246,7 +253,7 @@ priv fn scan_grid(
         let rel = (id - row.house_from).to_u64()
         let blk_at = row.houses_at + db.u32_at(capillary.index.HOUSES_AT, row.house_blocks.to_u64() + rel / capillary.index.BLOCK).to_u64()
         let k = rel % capillary.index.BLOCK
-        let (hlat, hlon) = if blk_at == cur_blk || (i + 2 < n && s.wanted_houses[i + 2] - id < 64) {
+        let (hlat, hlon) = if linear && (blk_at == cur_blk || (i + 2 < n && s.wanted_houses[i + 2] - id < 64)) {
             if blk_at != cur_blk { cur_cp = score_house_block_simd(db.d, blk_at, q, mut blk_lats, mut blk_lons, mut blk_d2); cur_blk = blk_at }
             let approx = blk_d2[k].to_f64()
             if approx > q.cutoff * 1.005 { continue }

@@ -21,13 +21,14 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
     let .Ok(l) = try capillary.index.read_layout(d) else {
         std.sys.Stdio.eprintln("query: not an index file of this version"); return 1 }
     let db = capillary.index.Db { d, l }
+    let index = capillary.search.Prepared.new(db)
     let (s, opts, ans, out) = (capillary.search.Searcher.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
     for query in args.queries {
         let bytes = std.bytes.of_str(query).view_of(); let cut = bytes.find_byte(0, bytes.len(), '&')
         opts.clear(); opts.push_str("q=x&limit=8&lang=de"); opts.push_bytes(bytes[cut..bytes.len()])
         let .Ok(p) = try capillary.params.read(opts, capillary.params.Ask.Typing) else {
             std.sys.Stdio.eprintln("query: wrong parameters: $query"); continue }
-        let start = std.perf.now_ns(); capillary.search.search(db, bytes[0..cut], p.request, mut s)
+        let start = std.perf.now_ns(); index.search(db, bytes[0..cut], p.request, mut s)
         ans.clear(); capillary.reply.features(db, s.hits, p.request.lang, capillary.reply.Shape { cut_short: s.cut_short, sure: true }, mut s.fetcher, mut ans)
         let us = (std.perf.now_ns() - start) / 1000; let tail = if s.cut_short { ", cut short" } else { "" }
         out.clear(); out.push_str("== $query  ($us us, ${s.looked_at} looked at, ${s.fetcher.asked} asked$tail)\n")

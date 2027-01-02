@@ -164,3 +164,21 @@ test "decode_zstd drains multi-megabyte expansion without truncation" {
     let _ = std.compress.zstd.Decoder.finish_with(move dec) { bytes => out.push_bytes(bytes) }?
     assert std.bytes.eq(out.view_of(), raw.view_of())
 }
+
+test "street traversal covers corners, long segments and the date line in either direction" {
+    for seg in [
+        (10_000i32, -10_000i32, -10_000i32, 10_000i32, 3u64),
+        (0, -6_000_000, 0, 6_000_000, 601),
+        (-6_000_000, 0, 6_000_000, 0, 601),
+        (0, 1_799_990_000, 0, -1_799_990_000, 2),
+        (0, 1_800_000_000, 0, -1_799_990_000, 1),
+    ] {
+        let fwd: Vec<u64> = [street_cell(seg.0, seg.1)]
+        let rev: Vec<u64> = [street_cell(seg.2, seg.3)]
+        cross_cells(seg.0, seg.1, seg.2, seg.3, mut fwd)
+        cross_cells(seg.2, seg.3, seg.0, seg.1, mut rev)
+        assert fwd.len() == seg.4 && rev.len() == seg.4
+        for i in 0..seg.4 { assert fwd[i] == rev[seg.4 - i - 1] }
+        if seg.4 == 3 { assert fwd[1] == street_cell(0, 0) }
+    }
+}
