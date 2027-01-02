@@ -5,6 +5,7 @@ pub struct Shorts {
     priv others_map: Map<Vec<u8>, Vec<str>>,
     priv others_bloom: Option<sketch.Bloom>,
     priv ways: Vec<str>,
+    priv ways_by_len: Vec<(u64, u64)>,
     priv ways_max_len: u64,
     priv ways_set: Set<str>,
 }
@@ -79,11 +80,19 @@ pub fn Shorts.new() -> Shorts {
         let _ = ways_set.insert(s.clone())
         ways.push(move s)
     }
+    ways.sort_unstable_by { (a: str, b: str) -> Ordering => a.len().cmp(b.len()) }
+    let ways_by_len = Vec.filled(ways_max_len + 1, (0u64, 0u64))
+    let wi: u64 = 0
+    while wi < ways.len() {
+        let wl = ways[wi].len(); let start = wi
+        while wi < ways.len() && ways[wi].len() == wl { wi += 1 }
+        ways_by_len[wl] = (start, wi)
+    }
     let others_bloom: Option<sketch.Bloom> = if (try sketch.Bloom.with_fpr(512, 0.01, 0x243f_6a88_85a3_08d3u64)) is .Ok(b) {
         for k in others_map.keys_view() { b.insert_bytes(k.view_of()) }
         .Some(b)
     } else { .None }
-    Shorts { others_map, others_bloom, ways, ways_max_len, ways_set }
+    Shorts { others_map, others_bloom, ways, ways_by_len, ways_max_len, ways_set }
 }
 
 @inline pub fn Shorts.is_way(s: Shorts, word: [u8]) -> bool { s.ways_set.contains_bytes(word) }
@@ -106,9 +115,11 @@ pub fn Shorts.dates(_s: Shorts, word: [u8], next: [u8], mut out: Vec<str>) {
 pub fn Shorts.is_nearly_way(s: Shorts, word: [u8]) -> bool {
     let n = word.len()
     if n < 3 || n > s.ways_max_len + 2 { return false }
-    for w in s.ways {
-        let wl = w.len()
-        if wl <= n + 2 && n <= wl + 2 && (wl > 3 || (wl == 3 && n > 3)) && capillary.text.edits(w, word, 1) <= 1 { return true }
+    let lo = std.num.max(n.saturating_sub(2), if n > 3 { 3u64 } else { 4u64 })
+    let hi = std.num.min(n + 2, s.ways_max_len)
+    for wl in lo..hi + 1 {
+        let (a, b) = s.ways_by_len[wl]
+        for i in a..b { if capillary.text.edits(s.ways[i], word, 1) <= 1 { return true } }
     }
     false
 }

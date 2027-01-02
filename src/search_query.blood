@@ -64,12 +64,13 @@ priv fn try_spoken_number(
     retokenize_words(db, blooms, spoken, unfinished, mut s); collect(db, spoken, request, mut s)
     s.penalty = penalty; retokenize_words(db, blooms, query, unfinished, mut s)
 }
+@derive(Copy, Eq) priv enum TypoScope { UnknownWords, AllWords, FamousOnly }
 priv fn try_typos(
     db: capillary.index.Db, blooms: capillary.index.Blooms, query: [u8], request: Request, mut s: Searcher,
 ) needs { capillary.paging.Ahead } {
-    for only_unknown in [true, false] {
-        if !only_unknown && !poor(s) { break }
-        if add_typos_ex(db, blooms, query, 0, only_unknown, false, mut s) {
+    for scope in [TypoScope.UnknownWords, TypoScope.AllWords] {
+        if scope is .AllWords && !poor(s) { break }
+        if add_typos_ex(db, blooms, query, 0, scope, mut s) {
             collect(db, query, request, mut s); if s.hits.is_empty() { try_without_place_suffix(db, query, request, false, mut s) }
         }
     }
@@ -124,9 +125,10 @@ priv fn try_other_spaces(
         }
     }
     if ways.is_empty() { return }
+    let prev_penalty = s.penalty
     s.penalty = capillary.rank.SPACE_PENALTY.to_i64()
     for way in ways { retokenize_words(db, blooms, way, unfinished, mut s); collect(db, way, request, mut s) }
-    s.penalty = 0; retokenize_words(db, blooms, query, unfinished, mut s)
+    s.penalty = prev_penalty; retokenize_words(db, blooms, query, unfinished, mut s)
 }
 
 priv fn mend_street(db: capillary.index.Db, query: [u8], mut tokens: capillary.text.Tokens, mut out: std.bytes.Bytes) -> bool {
@@ -161,10 +163,11 @@ priv fn lead_blank(typed: [u8]) -> u64 {
     let n: u64 = 0; while n < typed.len() && std.bytes.trim_ascii(typed[n..n + 1]).len() == 0 { n += 1 }; n
 }
 priv fn poor(s: Searcher) -> bool { s.hits.is_empty() || s.hits[0].score < capillary.rank.WEAK_ANSWER }
-priv fn find_lands(db: capillary.index.Db, countries: Vec<u32>, mut lands: Vec<Range>) {
+priv fn find_lands(db: capillary.index.Db, countries: [u32], mut lands: Vec<Range>) {
     lands.clear(); if countries.is_empty() { return }
     for i in 0..db.country_count() {
-        let row = i * capillary.index.COUNTRY_WORDS; if !countries.contains(db.u32_at(capillary.index.COUNTRIES, row)) { continue }
+        let row = i * capillary.index.COUNTRY_WORDS; let cc = db.u32_at(capillary.index.COUNTRIES, row)
+        if !(for c in countries { if c == cc { break true } } else { false }) { continue }
         let (from, to, n) = (db.u32_at(capillary.index.COUNTRIES, row + 1), db.u32_at(capillary.index.COUNTRIES, row + 2), lands.len())
         if n > 0 && lands[n - 1].to == from { lands[n - 1].to = to } else { lands.push(Range { from, to }) }
     }
@@ -279,14 +282,21 @@ priv fn read_words(
             && (i == 0 || s.words[i].after_comma || s.words[i - 1].way || s.words[i - 1].numeric) { s.words[i].way = false }
     }
     mark_codes(query, mut s); mark_twins(mut s)
-    let (real, begins) = (0u64, true); for i in 0..count { if !can_miss(query, s, i) { real += 1 } }
+    let (missable, real, begins) = ([false; 32], 0u64, true)
+    for i in 0..count { let cm = can_miss(query, s, i); missable[i] = cm; if !cm { real += 1 } }
     for i in 0..count {
-        if real > 0 && can_miss(query, s, i) {
+        if real > 0 && missable[i] {
             s.words[i].filler = true
             s.words[i].price = if begins && is_filler(s.tokens.token(i), false) { capillary.rank.MISSING_PENALTY.to_i64() }
                 else { capillary.rank.FILLER_PENALTY.to_i64() }
         } else { begins = false }
         if i > 0 && s.tokens.from_at(i) == s.tokens.from_at(i - 1) { s.words[i].joined = true }
+        if s.words[i].numeric { read_number(query, i, mut s) } else if s.numbers.is_empty() { read_lettered(query, i, mut s) }
+    }
+}
+priv fn read_numbers_only(query: [u8], mut s: Searcher) {
+    s.numbers.clear(); invalidate_filters(mut s)
+    for i in 0..s.words.len() {
         if s.words[i].numeric { read_number(query, i, mut s) } else if s.numbers.is_empty() { read_lettered(query, i, mut s) }
     }
 }
@@ -469,18 +479,20 @@ priv fn try_street_ending(
 ) needs { capillary.paging.Ahead } {
     let last = s.words.len() - 1; if s.tokens.len() - 1 != last || last + 2 > MAX_WORDS { return }
     let (text, strasse) = (s.tokens.token(last), db.l.strasse_term); if text.len() < 4 || strasse == NONE { return }
-    let (ending, before, n) = (b"strass", s.words[last], 1u64)
+    let (ending, saved, n): ([u8], Option<Word>, u64) = (b"strass", .None, 1)
     while n <= ending.len() && text.len() >= n + 3 {
         if std.bytes.eq(text[text.len() - n..text.len()], ending[0..n]) {
             let head = find_term_b(db, blooms, text[0..text.len() - n])
             if head != NONE {
+                if saved is .None { saved = .Some(s.words[last].clone()) }
                 s.words[last] = Word { exact: head, len: (text.len() - n).to_u32(), spans: db.term_spans_one(head) }
                 s.words.push(Word { from: strasse, to: strasse + 1, len: n.to_u32(), joined: true, spans: db.term_spans_one(strasse) })
-                collect(db, query, request, mut s); let _ = s.words.pop() ?? before; s.words[last] = before
+                collect(db, query, request, mut s); s.words.truncate(last + 1)
             }
         }
         n += 1
     }
+    if move saved is .Some(w) { s.words[last] = move w }
 }
 priv fn try_whole_word(db: capillary.index.Db, query: [u8], request: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
     let n = s.tokens.len()
@@ -488,18 +500,18 @@ priv fn try_whole_word(db: capillary.index.Db, query: [u8], request: Request, mu
         || std.text.ascii_lower(query[s.tokens.to_at(n - 1) - 1]) != 'r' { return }
     s.begun.clear(); s.begun.push_bytes(s.tokens.token(n - 2)); s.begun.push_str("str")
     let (from, exact_begun) = db.lower_term_exact(s.begun); let to = db.prefix_end(s.begun, from); if to == from { return }
-    let (street, head) = (s.words[n - 1], s.words[n - 2]); let _ = s.words.pop() ?? street
-    s.words[n - 2] = Word {
+    let .Ok(street) = try s.words.pop() else { return }
+    let head = std.mem.replace(mut s.words[n - 2], Word {
         exact: if exact_begun { from } else { NONE }, from, to, len: s.begun.len().to_u32(), spans: db.term_spans(from, to),
-    }
-    collect(db, query, request, mut s); s.words[n - 2] = head; s.words.push(street)
+    })
+    collect(db, query, request, mut s); s.words[n - 2] = move head; s.words.push(move street)
 }
 
 priv fn add_typos_ex(
     db: capillary.index.Db, blooms: capillary.index.Blooms, query: [u8], first: u64,
-    only_unknown: bool, famous_only: bool, mut s: Searcher,
+    scope: TypoScope, mut s: Searcher,
 ) -> bool needs { capillary.paging.Ahead } {
-    let gained = false
+    let (only_unknown, famous_only, gained) = (scope is .UnknownWords, scope is .FamousOnly, false)
     for i in first..s.words.len() {
         let w = s.words[i]
         let min_len = capillary.index.TYPO_SHORTEST - if i + 1 < s.words.len() && s.words[i + 1].joined { 1 } else { 0 }
@@ -579,7 +591,7 @@ priv fn find_near_terms(
         let n_famous = db.l.spans[capillary.index.FAMOUS_TYPOS].len / 8; if n_famous == 0 { return }
         for h in s.typo_hashes {
             let h32 = h & 0xffff_ffff; if blooms.famous is .Some(fb) && !fb.contains_u64(h32) { continue }
-            let lo = bsearch(0, n_famous) { m => db.u64_at(capillary.index.FAMOUS_TYPOS, m) < (h32 << 32) }
+            let lo = capillary.index.lower_bound(0, n_famous) { m => db.u64_at(capillary.index.FAMOUS_TYPOS, m) < (h32 << 32) }
             while lo < n_famous {
                 let pair = db.u64_at(capillary.index.FAMOUS_TYPOS, lo); if (pair >> 32) != h32 { break }
                 lo += 1; if s.also.len() - at >= MOST_CANDIDATES { return }
@@ -723,7 +735,7 @@ priv fn try_most_words(db: capillary.index.Db, query: [u8], request: Request, mu
         if round == 1 { towns.retain { (t: (i64, u64)) -> bool => codes >> t.1.to_u32() & 1 == 0 } }
         for k in 0..std.num.min(towns.len(), MOST_ANCHORS) {
             if s.work > MOST_WORK && !request.full_scan { break }
-            let set = keep_most(db, towns, k, false, [], mut s); if set.ranges.is_empty() { continue }
+            let set = keep_most(db, towns, k, .Place, [], mut s); if set.ranges.is_empty() { continue }
             if codes & ~set.lost != 0 && round == 0 && (codes & set.lost != 0 || !only_with_code(db, s, codes, mut set.ranges)) {
                 continue
             }
@@ -848,7 +860,7 @@ priv fn find_sets(
     for k in 0..order.len() {
         if (s.work > MOST_WORK && !request.full_scan) || anchors == MOST_ANCHORS { break }
         if (known | ways) >> order[k].1.to_u32() & 1 == 1 { continue }; anchors += 1
-        let set = keep_most(db, order, k, true, start, mut s); if set.ranges.is_empty() { continue }
+        let set = keep_most(db, order, k, .Street, start, mut s); if set.ranges.is_empty() { continue }
         add_set(set.lost, prices, mut sets)
         if codes & known & ~set.lost != 0 { add_set(set.lost | (known & ~codes), prices, mut sets) }
     }
@@ -950,26 +962,27 @@ priv fn box_around(m: capillary.postcode.Middle, wanted: Option<capillary.dump.B
         east: std.num.min(b.east, w.east), north: std.num.min(b.north, w.north),
     }
 }
+@derive(Copy, Eq) priv enum AnchorKind { Street, Place }
 priv fn keep_most(
-    db: capillary.index.Db, order: Vec<(i64, u64)>, first: u64, street: bool, start: Vec<Range>, mut s: Searcher,
+    db: capillary.index.Db, order: Vec<(i64, u64)>, first: u64, kind: AnchorKind, start: Vec<Range>, mut s: Searcher,
 ) -> Kept needs { capillary.paging.Ahead } {
     let request = Request { full_scan: false }; load_lands_ranges(mut s)
     if s.ranges.is_empty() { s.ranges.push(Range { from: 0, to: db.l.docs.to_u32() }) }
-    let anchor = s.words[order[first].1]; s.places = if street { IN_NAMES } else { IN_AREAS }
-    let found = narrow(db, request, anchor, mut s)
+    let anchor_scope = match kind { .Street => Scope.Names, .Place => Scope.Areas }
+    let found = narrow(db, request, s.words[order[first].1], anchor_scope, mut s)
     if !found && !start.is_empty() {
-        s.ranges.clear(); for r in start { s.ranges.push(r) }; found = narrow(db, request, anchor, mut s)
+        s.ranges.clear(); for r in start { s.ranges.push(r) }; found = narrow(db, request, s.words[order[first].1], anchor_scope, mut s)
     }
-    s.places = if street { NOT_BESIDE } else { IN_AREAS }
-    if !found || s.ranges.is_empty() { s.places = EVERYWHERE; return Kept { lost: 0, price: 0, ranges: [] } }
+    if !found || s.ranges.is_empty() { return Kept { lost: 0, price: 0, ranges: [] } }
+    let rest_scope = match kind { .Street => Scope.NamesAndAreasNoBeside, .Place => Scope.Areas }
     let set = Kept { lost: 0, price: 0, ranges: s.ranges.clone() }
     for k in 0..order.len() {
         if k == first { continue }
-        let i = order[k].1; let _ = narrow(db, request, s.words[i], mut s)
+        let i = order[k].1; let _ = narrow(db, request, s.words[i], rest_scope, mut s)
         if s.ranges.is_empty() { set.lost |= 1u32 << i.to_u32(); set.price += order[k].0; for r in set.ranges { s.ranges.push(r) } }
         else { set.ranges.clear(); for r in s.ranges { set.ranges.push(r) } }
     }
-    s.places = EVERYWHERE; set
+    set
 }
 priv fn show_postcode(db: capillary.index.Db, request: Request, m: capillary.postcode.Middle, price: i64, mut s: Searcher) {
     if !kind_wanted(request, capillary.dump.KIND_OTHER) || !in_box(request, m.lat, m.lon) { return }

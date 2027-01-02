@@ -20,12 +20,23 @@ pub fn Bits.end(mut b: Bits, mut out: std.bytes.Bytes) {
     while left > 7 { b.put(mut out, (left & 7) | 8, 4); left = left >> 3 }
     b.put(mut out, left, 4)
 }
-@inline @overflow(wrap) priv fn short_at(d: [u8], mut at: u64) -> u64 {
-    let word = u64_le(d, at / 2) >> (at % 2 * 4)
-    let (x, shift): (u64, u32) = (word & 7, 3)
-    at += 1
-    while word & 8 != 0 { word = word >> 4; x |= (word & 7) << shift; shift += 3; at += 1 }
-    x
+/// Register-buffered nibble reader for packed 3-bit-per-nibble short integers (max 15 nibbles).
+@derive(Copy) priv struct ShortReader { word: u64, left: u32, at: u64 }
+@inline @overflow(wrap) priv fn ShortReader.open(d: [u8], at: u64) -> ShortReader {
+    let odd = at & 1
+    ShortReader { word: u64_le(d, at >> 1) >> (odd * 4), left: 16 - odd.to_u32(), at }
+}
+@inline @overflow(wrap) priv fn ShortReader.next(mut r: ShortReader, d: [u8]) -> u64 {
+    if r.left > 0 && (r.word & 8) == 0 {
+        let x = r.word & 7; r.word = r.word >> 4; r.left -= 1; r.at += 1; return x
+    }
+    if r.left < 15 {
+        let odd = r.at & 1
+        r.word = u64_le(d, r.at >> 1) >> (odd * 4); r.left = 16 - odd.to_u32()
+    }
+    let (w, x, shift, used) = (r.word, r.word & 7, 3u32, 1u32)
+    while w & 8 != 0 { w = w >> 4; x |= (w & 7) << shift; shift += 3; used += 1 }
+    r.word = w >> 4; r.left -= used; r.at += used.to_u64(); x
 }
 @inline @overflow(wrap) pub fn put_varint(mut out: std.bytes.Bytes, x: u64) {
     let v = x
@@ -51,7 +62,7 @@ pub fn Bits.end(mut b: Bits, mut out: std.bytes.Bytes) {
 priv const COORD_STEP: i64 = 100; priv const OSM_ID_MASK: u64 = 0x3fff_ffff_ffff_ffff
 pub const PLAIN_NUMBERS: u32 = 1_000; pub const PLAIN: u32 = 0xffff_ffff
 
-@inline @overflow(wrap) priv fn q_coord(x: i32) -> i64 { let v = x.to_i64(); (v + if v >= 0 { 50 } else { -50 }) / COORD_STEP }
+@inline @overflow(wrap) pub fn quantize_coord(x: i32) -> i64 { let v = x.to_i64(); (v + if v >= 0 { 50 } else { -50 }) / COORD_STEP }
 @inline priv fn osm_kind(x: u64) -> u64 { if x == 0 { 0 } else { x >> 62 } }
 
 @inline @overflow(wrap) pub fn plain_string(value: u32) -> u32 {
@@ -129,13 +140,13 @@ pub fn pack_houses(rows: Vec<HouseRow>, mut out: std.bytes.Bytes) {
     let block_start = out.len()
     out.push_byte(n.to_u8()); out.push_byte(numbers.len().to_u8())
     let coords_off_at = out.len(); out.push_u16_le(0)
-    let (prev_lat, prev_lon) = (q_coord(rows[0].lat), q_coord(rows[0].lon))
+    let (prev_lat, prev_lon) = (quantize_coord(rows[0].lat), quantize_coord(rows[0].lon))
     out.push_u32_le(rows[0].value); out.push_u32_le(prev_lat.to_i32().to_u32()); out.push_u32_le(prev_lon.to_i32().to_u32())
     if !numbers.is_empty() { out.push_u64_le(plain_mask); for num in numbers { out.push_u32_le(num) } }
     for i in 1..n { put_varint(mut out, zigzag_encode(rows[i].value.to_i64() - rows[i - 1].value.to_i64())) }
     out.put_u16_le(coords_off_at, (out.len() - block_start).to_u16())
     for i in 1..n {
-        let (qlat, qlon) = (q_coord(rows[i].lat), q_coord(rows[i].lon))
+        let (qlat, qlon) = (quantize_coord(rows[i].lat), quantize_coord(rows[i].lon))
         put_varint(mut out, zigzag_encode(qlat - prev_lat)); put_varint(mut out, zigzag_encode(qlon - prev_lon))
         prev_lat = qlat; prev_lon = qlon
     }
@@ -188,7 +199,7 @@ pub fn pack_houses(rows: Vec<HouseRow>, mut out: std.bytes.Bytes) {
     for _i in 0..k { lat += read_delta(d, mut cp); lon += read_delta(d, mut cp) }
     ((lat * COORD_STEP).to_i32(), (lon * COORD_STEP).to_i32())
 }
-@overflow(wrap) pub fn house_coords_block(d: [u8], at: u64, mut lats: [i32; 64], mut lons: [i32; 64]) {
+@overflow(wrap) pub fn house_coords_block(d: [u8], at: u64, mut lats: [i32; 64], mut lons: [i32; 64]) -> u64 {
     let h = house_head(d, at)
     let (cp, lat, lon) = (h.coords_at, h.lat, h.lon)
     lats[0] = (lat * COORD_STEP).to_i32(); lons[0] = (lon * COORD_STEP).to_i32()
@@ -196,12 +207,32 @@ pub fn pack_houses(rows: Vec<HouseRow>, mut out: std.bytes.Bytes) {
         lat += read_delta(d, mut cp); lon += read_delta(d, mut cp)
         lats[i] = (lat * COORD_STEP).to_i32(); lons[i] = (lon * COORD_STEP).to_i32()
     }
+    cp
+}
+/// Decodes `(number, osm)` for house `k` using a cached `coords_end` offset from `house_coords_block`.
+@inline @overflow(wrap) pub fn house_meta_at(d: [u8], at: u64, cp: u64, k: u64) -> (u32, u64) {
+    let h = house_head(d, at)
+    let (number, non_plain_all, plain) = (0u32, 0u64, true)
+    if h.num_count > 0 {
+        let pm = u64_le(d, at + 16)
+        non_plain_all = if h.n == 64 { (~pm).popcount() } else { (((1u64 << h.n.to_u32()) - 1) & ~pm).popcount() }
+        if (pm >> k.to_u32()) & 1 == 0 {
+            plain = false
+            let before = if k == 0 { 0u64 } else { ((1u64 << k.to_u32()) - 1) & ~pm }
+            number = u32_le(d, at + 24 + d[cp + before.popcount()].to_u64() * 4) & ~(OWN_STREET | SECOND_NUMBER)
+        }
+    }
+    if plain {
+        let (p, value) = (h.vals_at, h.value)
+        for _i in 0..k { value += read_delta(d, mut p) }
+        number = plain_string(value.to_u32())
+    }
+    (number, read_osm_at(d, cp + non_plain_all, h.n, k))
 }
 
 @inline pub fn Db.house_block(db: Db, id: u32) -> (u64, u64) {
-    let row = db.country_row(3, id)
-    let i = (id - db.word(row + 12)).to_u64()
-    (u64_le(db.d, row + 24) + db.u32_at(HOUSES_AT, db.word(row + 20).to_u64() + i / BLOCK).to_u64(), i % BLOCK)
+    let r = db.house_country(id); let i = (id - r.house_from).to_u64()
+    (r.houses_at + db.u32_at(HOUSES_AT, r.house_blocks.to_u64() + i / BLOCK).to_u64(), i % BLOCK)
 }
 pub fn Db.house(db: Db, id: u32) -> House { let (at, k) = db.house_block(id); house_in(db.d, at, k) }
 @inline pub fn Db.house_no_osm(db: Db, id: u32) -> House { let (at, k) = db.house_block(id); decode_house(db.d, at, k, false) }
@@ -234,7 +265,7 @@ pub fn pack_entries(rows: Vec<EntryRow>, first_area_dist: u32, mut out: std.byte
     let (south, west, least, first_street) = (std.i32.MAX, std.i32.MAX, std.u32.MAX, std.u32.MAX)
     let numbers: Vec<u32> = []
     for r in rows {
-        south = std.num.min(south, q_coord(r.lat).to_i32()); west = std.num.min(west, q_coord(r.lon).to_i32())
+        south = std.num.min(south, quantize_coord(r.lat).to_i32()); west = std.num.min(west, quantize_coord(r.lon).to_i32())
         least = std.num.min(least, r.importance)
         if is_street(r.standing) { first_street = std.num.min(first_street, r.street) }
         if r.number != 0 && !numbers.contains(r.number) { numbers.push(r.number) }
@@ -242,7 +273,7 @@ pub fn pack_entries(rows: Vec<EntryRow>, first_area_dist: u32, mut out: std.byte
     let (widths, columns): ([u32; 9], Vec<[u64; 9]>) = ([0u32; 9], [])
     for r in rows {
         let row: [u64; 9] = [
-            (q_coord(r.lat) - south.to_i64()).to_u64(), (q_coord(r.lon) - west.to_i64()).to_u64(),
+            (quantize_coord(r.lat) - south.to_i64()).to_u64(), (quantize_coord(r.lon) - west.to_i64()).to_u64(),
             (r.importance - least).to_u64(), r.area.to_u64(), r.names.to_u64(),
             (if is_street(r.standing) { r.street - first_street } else { r.street }).to_u64(),
             r.first_house.to_u64(), r.houses.to_u64(),
@@ -267,7 +298,7 @@ pub fn pack_entries(rows: Vec<EntryRow>, first_area_dist: u32, mut out: std.byte
 }
 
 /// Cached header of one 64-entry group for fast sequential decoding.
-@derive(Copy, Default) pub struct EntryGroup {
+@derive(Default) pub struct EntryGroup {
     pub grp: u64, group: u64, from: u64, size: u64, first_house_base: u32, h: EntryHead,
 }
 pub fn EntryGroup.none() -> EntryGroup { let eg = EntryGroup.r#default(); eg.grp = std.u64.MAX; eg }
@@ -288,6 +319,29 @@ pub fn EntryGroup.none() -> EntryGroup { let eg = EntryGroup.r#default(); eg.grp
         ((eg.h.south.to_i64() + bits_at(d, eg.from, bit, w0).to_i64()) * COORD_STEP).to_i32(),
         ((eg.h.west.to_i64() + bits_at(d, eg.from, bit + w0, w1).to_i64()) * COORD_STEP).to_i32(),
     )
+}
+@inline @overflow(wrap) pub fn EntryGroup.importance(eg: EntryGroup, d: [u8], k: u64) -> u16 {
+    let w = eg.h.widths
+    let off = k * eg.size + (w & 0xff) + ((w >> 8) & 0xff)
+    eg.h.least + bits_at(d, eg.from, off, (w >> 16) & 0xff).to_u16()
+}
+@inline @overflow(wrap) pub fn EntryGroup.names(eg: EntryGroup, d: [u8], k: u64) -> u64 {
+    let w = eg.h.widths
+    let off = k * eg.size + (w & 0xff) + ((w >> 8) & 0xff) + ((w >> 16) & 0xff) + ((w >> 24) & 0xff)
+    eg.group + eg.h.names_off.to_u64() + bits_at(d, eg.from, off, (w >> 32) & 0xff)
+}
+@inline @overflow(wrap) pub fn EntryGroup.number(eg: EntryGroup, db: Db, k: u64) -> u32 {
+    let nw = eg.h.number_width.to_u64()
+    if nw == 0 { return 0 }
+    let n = bits_at(db.d, eg.from, (k + 1) * eg.size - nw, nw)
+    if n == 0 { 0 } else { db.word(eg.group + ENTRIES_HEAD + (n - 1) * 4) }
+}
+@inline @overflow(wrap) pub fn EntryGroup.house_range(eg: EntryGroup, d: [u8], k: u64) -> (u32, u32) {
+    let (w, nw) = (eg.h.widths, eg.h.number_width.to_u64())
+    let (w6, w7, end) = ((w >> 48) & 0xff, w >> 56, (k + 1) * eg.size - nw)
+    let houses = bits_at(d, eg.from, end - w7, w7).to_u32()
+    if houses == 0 { return (0, 0) }
+    (eg.first_house_base + bits_at(d, eg.from, end - w7 - w6, w6).to_u32(), houses)
 }
 
 @inline @overflow(wrap) pub fn EntryGroup.entry(eg: EntryGroup, db: Db, id: u32, k: u64) -> Entry {
@@ -310,9 +364,6 @@ pub fn EntryGroup.none() -> EntryGroup { let eg = EntryGroup.r#default(); eg.grp
     }
 }
 
-@inline @overflow(wrap) pub fn Db.entry_point(db: Db, id: u32) -> (i32, i32) {
-    let eg = EntryGroup.none(); eg.open(db, id.to_u64() / BLOCK); eg.point(db.d, id.to_u64() % BLOCK)
-}
 @overflow(wrap) pub fn Db.entry(db: Db, id: u32) -> Entry {
     let eg = EntryGroup.none(); eg.open(db, id.to_u64() / BLOCK); eg.entry(db, id, id.to_u64() % BLOCK)
 }
@@ -388,8 +439,8 @@ pub fn pack_details(rows: Vec<Details>, points: Vec<(i32, i32)>, mut out: std.by
         let boxed = r.west != lon || r.east != lon || r.north != lat || r.south != lat
         put_varint(mut out, ((tags.index_of(r.tag) ?? 0) << 1) | if boxed { 1 } else { 0 })
         if boxed {
-            let (qlat, qlon) = (q_coord(lat), q_coord(lon))
-            for delta in [qlon - q_coord(r.west), q_coord(r.north) - qlat, q_coord(r.east) - qlon, qlat - q_coord(r.south)] {
+            let (qlat, qlon) = (quantize_coord(lat), quantize_coord(lon))
+            for delta in [qlon - quantize_coord(r.west), quantize_coord(r.north) - qlat, quantize_coord(r.east) - qlon, qlat - quantize_coord(r.south)] {
                 put_varint(mut out, zigzag_encode(delta))
             }
         }
@@ -484,14 +535,14 @@ pub fn pack_fine_cells(items: [(u64, u32)], base: u64, mut out: std.bytes.Bytes,
 
 @inline @overflow(wrap)
 priv fn visit_cell_bundle(d: [u8], base: u64, first_cell: u64, off: u64, from: u64, to: u64, f: (u64, u64) -> ()) {
-    let (at, cell, last) = ((base + off) * 2, first_cell, 0i64)
-    for _c in 0..short_at(d, mut at) {
-        cell += short_at(d, mut at)
+    let (r, cell, last) = (ShortReader.open(d, (base + off) * 2), first_cell, 0i64)
+    for _c in 0..r.next(d) {
+        cell += r.next(d)
         if cell >= to { return }
-        let n = short_at(d, mut at)
-        last += zigzag_decode(short_at(d, mut at))
-        if cell < from { for _k in 1..n { last += short_at(d, mut at).to_i64() }; continue }
-        for k in 0..n { if k > 0 { last += short_at(d, mut at).to_i64() }; f(cell, last.to_u64()) }
+        let n = r.next(d)
+        last += zigzag_decode(r.next(d))
+        if cell < from { for _k in 1..n { last += r.next(d).to_i64() }; continue }
+        for k in 0..n { if k > 0 { last += r.next(d).to_i64() }; f(cell, last.to_u64()) }
     }
 }
 
@@ -500,9 +551,6 @@ priv fn visit_cell_bundle(d: [u8], base: u64, first_cell: u64, off: u64, from: u
         out.push((c << CELL_NUMBER_BITS) | id)
     }
 }
-@overflow(wrap) pub fn unpack_fine_cells_ids(d: [u8], base: u64, first_cell: u64, off: u64, from: u64, to: u64, mut out: Vec<u32>) {
-    visit_cell_bundle(d, base, first_cell, off, from, to) { _c, id => out.push(id.to_u32()) }
-}
 @overflow(wrap)
 pub fn unpack_fine_cells_pairs(
     d: [u8], base: u64, first_cell: u64, off: u64, from: u64, to: u64, id_base: u32, mut out: Vec<(u64, u32)>,
@@ -510,27 +558,93 @@ pub fn unpack_fine_cells_pairs(
     visit_cell_bundle(d, base, first_cell, off, from, to) { c, id => out.push((c, id.to_u32() + id_base)) }
 }
 
-@inline priv fn Db.guide_cell(db: Db, g: u64, i: u64, fine: bool) -> u64 {
-    if fine { db.u64_at(g, i * 2) } else { db.u64_at(g, i) >> CELL_NUMBER_BITS }
+/// Monotone streaming cursor over a `Grid`'s guide and cell bundles for ascending `[lo, hi)` cell spans.
+/// Uses galloping guide lookups and mid-bundle resume so no bundle is ever decoded twice across rows.
+pub struct GridCursor {
+    pub grid: Grid, guide_at: u64, data_at: u64, data_len: u64, n_bundles: u64, g_pos: u64,
+    cur_bundle: u64, reader: ShortReader, cur_cell: u64, rem_cells: u64, last_id: i64,
 }
-@inline priv fn Db.guide_off(db: Db, g: u64, i: u64, fine: bool) -> u64 {
-    if fine { db.u64_at(g, i * 2 + 1) } else { db.u64_at(g, i) & CELL_NUMBERS }
+@inline pub fn GridCursor.new(db: Db, grid: Grid) -> GridCursor {
+    let (gs, ds) = (db.l.spans[grid.guide()], db.l.spans[grid.data()])
+    GridCursor {
+        grid, guide_at: gs.at, data_at: ds.at, data_len: ds.len,
+        n_bundles: gs.len / if grid.is_fine() { 16 } else { 8 },
+        g_pos: 0, cur_bundle: std.u64.MAX, reader: ShortReader { word: 0, left: 0, at: 0 },
+        cur_cell: 0, rem_cells: 0, last_id: 0,
+    }
 }
-priv fn Db.bundles_of(db: Db, guide: u64, from: u64, to: u64, fine: bool) -> (u64, u64) {
-    let n = db.l.spans[guide].len / if fine { 16 } else { 8 }
-    if n == 0 { return (0, 0) }
-    let first = partition_point(n) { m => db.guide_cell(guide, m, fine) < from + 1 }
-    (std.num.max(first, 1) - 1, partition_point(n) { m => db.guide_cell(guide, m, fine) < to })
+@inline @overflow(wrap) priv fn GridCursor.cell_of(c: GridCursor, d: [u8], i: u64) -> u64 {
+    if c.grid.is_fine() { u64_le(d, c.guide_at + i * 16) } else { u64_le(d, c.guide_at + i * 8) >> CELL_NUMBER_BITS }
 }
-priv fn Db.bundles_span_of(db: Db, guide: u64, section: u64, from: u64, to: u64, fine: bool) -> (u64, u64) {
-    if from >= to { return (0, 0) }
-    let (span, n) = (db.l.spans[section], db.l.spans[guide].len / if fine { 16 } else { 8 })
-    let at = db.guide_off(guide, from, fine)
-    let end = if to < n { db.guide_off(guide, to, fine) } else { span.len }
-    (span.at + at, end - at)
+@inline @overflow(wrap) priv fn GridCursor.off_of(c: GridCursor, d: [u8], i: u64) -> u64 {
+    if c.grid.is_fine() { u64_le(d, c.guide_at + i * 16 + 8) } else { u64_le(d, c.guide_at + i * 8) & CELL_NUMBERS }
 }
-pub fn Db.bundles(db: Db, guide: u64, from: u64, to: u64, fine: bool = false) -> (u64, u64) { db.bundles_of(guide, from, to, fine) }
-pub fn Db.bundles_span(db: Db, g: u64, s: u64, from: u64, to: u64, fine: bool = false) -> (u64, u64) { db.bundles_span_of(g, s, from, to, fine) }
+@inline @overflow(wrap) priv fn GridCursor.gallop_gt(c: GridCursor, d: [u8], start: u64, target: u64) -> u64 {
+    let (lo, step) = (start, 1u64)
+    while lo + step < c.n_bundles && c.cell_of(d, lo + step) <= target { lo += step; step = step << 1 }
+    let hi = std.num.min(lo + step + 1, c.n_bundles)
+    while lo < hi { let m = lo + (hi - lo) / 2; if c.cell_of(d, m) <= target { lo = m + 1 } else { hi = m } }
+    lo
+}
+@inline @overflow(wrap) priv fn GridCursor.gallop_ge(c: GridCursor, d: [u8], start: u64, target: u64) -> u64 {
+    let (lo, step) = (start, 1u64)
+    while lo + step < c.n_bundles && c.cell_of(d, lo + step) < target { lo += step; step = step << 1 }
+    let hi = std.num.min(lo + step + 1, c.n_bundles)
+    while lo < hi { let m = lo + (hi - lo) / 2; if c.cell_of(d, m) < target { lo = m + 1 } else { hi = m } }
+    lo
+}
+@inline @overflow(wrap) priv fn GridCursor.advance(mut c: GridCursor, d: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    if c.n_bundles == 0 || lo >= hi { return (0, 0) }
+    if c.cell_of(d, c.g_pos) <= lo {
+        if c.g_pos + 1 < c.n_bundles && c.cell_of(d, c.g_pos + 1) <= lo {
+            c.g_pos = c.gallop_gt(d, c.g_pos + 1, lo) - 1
+        }
+    }
+    let from_b = c.g_pos
+    if c.cell_of(d, from_b) >= hi { return (from_b, from_b) }
+    let to_b = if from_b + 1 == c.n_bundles || c.cell_of(d, from_b + 1) >= hi { from_b + 1 }
+        else { c.gallop_ge(d, from_b + 1, hi) }
+    c.g_pos = to_b - 1
+    (from_b, to_b)
+}
+@inline @overflow(wrap) pub fn GridCursor.span_bytes(mut c: GridCursor, d: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let (from_b, to_b) = c.advance(d, lo, hi)
+    if from_b >= to_b { return (0, 0) }
+    let at = c.off_of(d, from_b)
+    let end = if to_b < c.n_bundles { c.off_of(d, to_b) } else { c.data_len }
+    (c.data_at + at, end - at)
+}
+@inline @overflow(wrap) priv fn GridCursor.visit_span(mut c: GridCursor, d: [u8], lo: u64, hi: u64, f: (u64, u64) -> ()) {
+    let (from_b, to_b) = c.advance(d, lo, hi)
+    for b in from_b..to_b {
+        if b != c.cur_bundle {
+            let (fc, off) = (c.cell_of(d, b), c.off_of(d, b))
+            let r = ShortReader.open(d, (c.data_at + off) * 2)
+            let rem = r.next(d)
+            c.cur_bundle = b; c.last_id = 0; c.rem_cells = rem
+            if rem > 0 { c.cur_cell = fc + r.next(d) }
+            c.reader = r
+        }
+        while c.rem_cells > 0 {
+            if c.cur_cell >= hi { break }
+            let n = c.reader.next(d)
+            c.last_id += zigzag_decode(c.reader.next(d))
+            if c.cur_cell < lo {
+                for _k in 1..n { c.last_id += c.reader.next(d).to_i64() }
+            } else {
+                for k in 0..n { if k > 0 { c.last_id += c.reader.next(d).to_i64() }; f(c.cur_cell, c.last_id.to_u64()) }
+            }
+            c.rem_cells -= 1
+            if c.rem_cells > 0 { c.cur_cell += c.reader.next(d) }
+        }
+    }
+}
+@overflow(wrap) pub fn GridCursor.visit_ids(mut c: GridCursor, d: [u8], lo: u64, hi: u64, mut out: Vec<u32>) {
+    c.visit_span(d, lo, hi) { _cell, id => out.push(id.to_u32()) }
+}
+@overflow(wrap) pub fn GridCursor.visit_pairs(mut c: GridCursor, d: [u8], lo: u64, hi: u64, mut out: Vec<(u64, u32)>) {
+    c.visit_span(d, lo, hi) { cell, id => out.push((cell, id.to_u32())) }
+}
 
 // ---- Packed Place Boxes (`PLACES` section) ----
 
@@ -572,10 +686,14 @@ pub fn PlaceBoxes.none() -> PlaceBoxes { PlaceBoxes.r#default() }
 @inline pub fn Db.group_places(db: Db, group: u64) -> u64 { db.l.spans[PLACES].at + db.u32_at(PLACES_AT, group).to_u64() }
 
 test "short numbers, folded numbers and numbers of any width" {
-    let (out, bits, at) = (std.bytes.Bytes.new(), Bits.new(), 0u64)
-    let list: Vec<u64> = [0, 7, 8, 63, 64, 5_000_000_000, (1 << 45) - 1, 1]
+    let (out, bits) = (std.bytes.Bytes.new(), Bits.new())
+    let list: Vec<u64> = [0, 7, 8, 63, 64, 5_000_000_000, (1 << 45) - 1, 1, 0, 1, 2, 7, 8, 511, 512, (1 << 45) - 1, 3, 4]
     for x in list { bits.put_short(mut out, x) }
     bits.end(mut out); out.push_u64_le(0)
-    for x in list { assert short_at(out, mut at) == x }
+    let r = ShortReader.open(out, 0)
+    for x in list { assert r.next(out) == x }
+    // Also verify starting at an odd nibble offset (offset 1, right after the 1-nibble 0)
+    let r_odd = ShortReader.open(out, 1)
+    for i in 1..list.len() { assert r_odd.next(out) == list[i] }
     for x in [0i64, 1, -1, 2, -2, 1_800_000_000, -1_800_000_000] { assert zigzag_decode(zigzag_encode(x)) == x }
 }

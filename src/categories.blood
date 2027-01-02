@@ -3,14 +3,19 @@
 /// even when their proper name does not contain the category word.
 namespace capillary.categories
 
+priv fn lang_table() -> [(view str, view str); 11] {
+    [
+        ("de", "atdelichlu"), ("fr", "chlufrmcbe"), ("es", "esmxarcoclpe"), ("it", "chitsm"),
+        ("nl", "benl"), ("pl", "pl"), ("pt", "ptbr"), ("ru", "rubykzua"),
+        ("tr", "tr"), ("el", "grcy"), ("ja", "jp"),
+    ]
+}
+
 priv fn langs_for_land(land: u64) -> u32 {
     if land >= 26 * 26 { return 0 }
-    let lands: [view str; 11] = [
-        "atdelichlu", "chlufrmcbe", "esmxarcoclpe", "chitsm", "benl", "pl", "ptbr", "rubykzua", "tr", "grcy", "jp",
-    ]
-    let (a, b, mask) = ('a' + (land / 26).to_u8(), 'a' + (land % 26).to_u8(), 0u32)
-    for i in 0..11 {
-        let s = lands[i]
+    let (langs, a, b, mask) = (lang_table(), 'a' + (land / 26).to_u8(), 'a' + (land % 26).to_u8(), 0u32)
+    for i in 0..langs.len() {
+        let s = langs[i].1
         for j in 0..s.len() / 2 { if s.byte(j * 2) == a && s.byte(j * 2 + 1) == b { mask |= 1u32 << i.to_u32(); break } }
     }
     mask
@@ -18,7 +23,7 @@ priv fn langs_for_land(land: u64) -> u32 {
 
 /// Appends concise category synonym words for core OSM POI tags ("key\0value") in country `land`.
 pub fn words_for(land: u64, tag: [u8], mut out: Vec<view str>) {
-    let codes: [view str; 11] = ["de", "fr", "es", "it", "nl", "pl", "pt", "ru", "tr", "el", "ja"]
+    let langs = lang_table()
     let rules: [(view str, view str); 32] = [
         ("amenity\0pharmacy", "pharmacy|de:apotheke|fr:pharmacie|es,it,pt:farmacia|nl:apotheek|pl:apteka|ru:аптека|tr:eczane|el:φαρμακείο|ja:薬局"),
         ("amenity\0fuel", "fuel|de:tankstelle|fr:carburant|es:gasolinera|it:benzinaio|nl:tankstation|pl:stacja|pt:posto|ru:азс|tr:benzin|el:βενζινάδικο|ja:ガソリンスタンド"),
@@ -64,7 +69,7 @@ pub fn words_for(land: u64, tag: [u8], mut out: Vec<view str>) {
                 let (mask, c) = (0u32, at)
                 while c + 2 <= colon {
                     let (b0, b1) = (spec.byte(c), spec.byte(c + 1))
-                    for i in 0..11 { if b0 == codes[i].byte(0) && b1 == codes[i].byte(1) { mask |= 1u32 << i.to_u32(); break } }
+                    for i in 0..langs.len() { if b0 == langs[i].0.byte(0) && b1 == langs[i].0.byte(1) { mask |= 1u32 << i.to_u32(); break } }
                     c += 3
                 }
                 if l & mask != 0 { out.push(spec[colon + 1..end]) }

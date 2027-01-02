@@ -24,10 +24,12 @@ pub fn street_name(db: capillary.index.Db, names_at: u64, lang: u64, house: u32)
     }; db.string(db.own_street(house))
 }
 
-/// `sure`: also how sure each answer is.
+/// Formatting options for GeoJSON feature replies.
+@derive(Copy) pub struct Shape { pub cut_short: bool = false, pub sure: bool = false, pub debug: bool = false }
+
 pub fn features(
-    db: capillary.index.Db, hits: Vec<capillary.search.Hit>, lang: u64, cut_short: bool, sure: bool,
-    mut fetcher: capillary.paging.Fetcher, mut out: std.bytes.Bytes, debug: bool = false,
+    db: capillary.index.Db, hits: Vec<capillary.search.Hit>, lang: u64, shape: Shape,
+    mut fetcher: capillary.paging.Fetcher, mut out: std.bytes.Bytes,
 ) needs { capillary.paging.Ahead } {
     if !fetcher.disabled {
         let strings = db.l.spans[capillary.index.STRINGS].at
@@ -38,14 +40,18 @@ pub fn features(
             }
         }
         for hit in hits {
-            let doc = db.doc(hit.doc)
-            let num = if hit.house == capillary.search.NONE { doc.number } else { db.house(hit.house).number }
-            for id in [doc.tag, num] { fetcher.fetch(db.d, strings + id.to_u64(), 64) }
+            if hit.middle is .Some(_) || hit.estimate is .Some(_) { continue }
+            if hit.house != capillary.search.NONE {
+                fetcher.fetch(db.d, strings + db.house_no_osm(hit.house).number.to_u64(), 64)
+            } else {
+                let doc = db.doc(hit.doc)
+                for id in [doc.tag, doc.number] { fetcher.fetch(db.d, strings + id.to_u64(), 64) }
+            }
         }
     }
-    out.push_str(if cut_short { "{\"type\":\"FeatureCollection\",\"incomplete\":true,\"features\":[" }
+    out.push_str(if shape.cut_short { "{\"type\":\"FeatureCollection\",\"incomplete\":true,\"features\":[" }
         else { "{\"type\":\"FeatureCollection\",\"features\":[" })
-    for i in 0..hits.len() { if i > 0 { out.push_byte(',') }; feature(db, hits[i], lang, sure, debug, mut out) }
+    for i in 0..hits.len() { if i > 0 { out.push_byte(',') }; feature(db, hits[i], lang, shape, mut out) }
     out.push_str("]}")
 }
 
@@ -85,44 +91,46 @@ priv fn around(db: capillary.index.Db, area: u64, lang: u64, mut out: std.bytes.
     field(mut out, "postcode", db.text(db.area_postcode(area))); country_code(db.area_country(area), mut out)
 }
 
-priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, sure: bool, debug: bool, mut out: std.bytes.Bytes) {
-    let doc = db.doc(hit.doc)
+priv fn feature(db: capillary.index.Db, hit: capillary.search.Hit, lang: u64, shape: Shape, mut out: std.bytes.Bytes) {
+    let e = db.entry(hit.doc)
     let (has_house, is_mid) = (hit.house != capillary.search.NONE, hit.middle is .Some(_))
-    let (osm, lat, lon) = (doc.osm, doc.lat, doc.lon)
-    let kind = if is_mid { capillary.dump.KIND_OTHER } else if has_house || hit.estimate is .Some(_) { 0 } else { doc.kind }
+    let (osm, lat, lon) = (0u64, e.lat, e.lon)
+    let (has_extent, ext) = (false, [0i32; 4])
+    let kind = if is_mid { capillary.dump.KIND_OTHER } else if has_house || hit.estimate is .Some(_) { 0 } else { e.kind }
     let kinds: [view str; 9] = ["house", "street", "locality", "district", "city", "county", "state", "country", "other"]
     out.push_str("{\"type\":\"Feature\",\"properties\":{\"type\":\"")
     out.push_str(kinds[std.num.min(kind.to_u64(), 8)]); out.push_byte('"')
     if hit.middle is .Some(p) {
-        osm = 0; lat = p.lat; lon = p.lon
-        field(mut out, "name", db.text(db.area_postcode(doc.area))); out.push_str(",\"osm_key\":\"place\",\"osm_value\":\"postcode\"")
+        lat = p.lat; lon = p.lon
+        field(mut out, "name", db.text(db.area_postcode(e.area))); out.push_str(",\"osm_key\":\"place\",\"osm_value\":\"postcode\"")
     } else if has_house {
         let h = db.house(hit.house); osm = h.osm; lat = h.lat; lon = h.lon
-        field(mut out, "housenumber", db.string(h.number)); field(mut out, "street", street_name(db, doc.names, lang, hit.house))
-    } else if hit.estimate is .Some(e) {
-        osm = 0; lat = e.at.lat; lon = e.at.lon
-        out.push_str(",\"housenumber\":\""); out.push_u64(e.number.to_u64()); out.push_str("\",\"estimated\":true")
-        field(mut out, "street", capillary.index.display_name(db, doc.names, lang))
+        field(mut out, "housenumber", db.string(h.number)); field(mut out, "street", street_name(db, e.names, lang, hit.house))
+    } else if hit.estimate is .Some(est) {
+        lat = est.at.lat; lon = est.at.lon
+        out.push_str(",\"housenumber\":\""); out.push_u64(est.number.to_u64()); out.push_str("\",\"estimated\":true")
+        field(mut out, "street", capillary.index.display_name(db, e.names, lang))
     } else {
-        field(mut out, "name", capillary.index.display_name(db, doc.names, lang))
-        if hit.closest != capillary.search.NONE { let h = db.house(hit.closest); lat = h.lat; lon = h.lon
+        let m = db.details(hit.doc, e.lat, e.lon); osm = m.osm
+        if m.west != m.east || m.north != m.south { has_extent = true; ext = [m.west, m.north, m.east, m.south] }
+        field(mut out, "name", capillary.index.display_name(db, e.names, lang))
+        if hit.closest != capillary.search.NONE { let h = db.house_no_osm(hit.closest); lat = h.lat; lon = h.lon
             field(mut out, "closest_housenumber", db.string(h.number)) }
-        if doc.kind != capillary.dump.KIND_STREET {
-            field(mut out, "housenumber", db.string(doc.number))
-            if doc.beside != 0 { field(mut out, "street", db.letters(db.name(doc.beside))) }
+        if e.kind != capillary.dump.KIND_STREET {
+            field(mut out, "housenumber", db.string(e.number))
+            if e.beside != 0 { field(mut out, "street", db.letters(db.name(e.beside))) }
         }
-        let tag = db.string(doc.tag); let cut = tag.find_byte(0, tag.len(), 0)
+        let tag = db.string(m.tag); let cut = tag.find_byte(0, tag.len(), 0)
         if cut < tag.len() { field(mut out, "osm_key", tag[0..cut]); field(mut out, "osm_value", tag[cut + 1..tag.len()]) }
     }
     if osm != 0 {
         out.push_str(",\"osm_type\":\""); out.push_str(if osm >> 62 == 1 { "N" } else if osm >> 62 == 2 { "W" } else { "R" })
         out.push_str("\",\"osm_id\":"); out.push_u64(osm & 0x3fff_ffff_ffff_ffff)
     }
-    around(db, doc.area, lang, mut out)
-    if sure { let n = capillary.trust.percent(hit); out.push_str(",\"confidence\":0.")
+    around(db, e.area, lang, mut out)
+    if shape.sure { let n = capillary.trust.percent(hit); out.push_str(",\"confidence\":0.")
         out.push_byte('0' + (n / 10).to_u8()); out.push_byte('0' + (n % 10).to_u8()) }
-    if debug && !is_mid { out.push_str(",\"debug\":{\"score\":"); out.push_i64(hit.score); out.push_byte('}') }
-    if !is_mid && !has_house && hit.estimate is .None && (doc.west != doc.east || doc.north != doc.south) {
-        extent([doc.west, doc.north, doc.east, doc.south], mut out) }
+    if shape.debug && !is_mid { out.push_str(",\"debug\":{\"score\":"); out.push_i64(hit.score); out.push_byte('}') }
+    if has_extent { extent(ext, mut out) }
     point(lat, lon, mut out)
 }

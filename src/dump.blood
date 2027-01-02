@@ -61,10 +61,21 @@ priv struct Scratch {
     area: Vec<u32> = [], area_bytes: std.bytes.Bytes = std.bytes.Bytes.new(), points: Vec<i32> = [],
 }
 
+priv fn next_pow2_clamped(n: u64, lo: u64, hi: u64) -> u64 {
+    let s = lo; while s < hi && s < n { s = s << 1 }; s
+}
 pub fn Rows.new(slots: u64) -> Rows {
     Rows {
         strings: capillary.intern.Interner.new(slots), areas: capillary.intern.Interner.new(slots),
         names: capillary.intern.Interner.new(slots),
+    }
+}
+/// Sizes the three interners proportionally to an input byte span to avoid allocating multi-MiB tables per chunk.
+pub fn Rows.for_bytes(bytes: u64) -> Rows {
+    Rows {
+        strings: capillary.intern.Interner.new(next_pow2_clamped(bytes / 512, 256, 16_384)),
+        areas: capillary.intern.Interner.new(next_pow2_clamped(bytes / 4_096, 128, 4_096)),
+        names: capillary.intern.Interner.new(next_pow2_clamped(bytes / 1_024, 256, 8_192)),
     }
 }
 @inline pub fn Rows.osm(rows: Rows, house: u64) -> u64 { if house < rows.house_osm.len() { rows.house_osm[house] } else { 0 } }
@@ -125,11 +136,11 @@ pub fn halves(name: [u8]) -> Option<(u64, u64)> {
 
 /// Reads every line of `text` into `rows`, country after country as they come.
 pub fn read_lines(text: [u8], wanted: Vec<bool>) -> Vec<Rows> fails { std.json.Bad } {
-    let (scratch, done, rows, at) = (Scratch {}, Vec.new<Rows>(), Rows.new(1 << 16), 0u64)
+    let (scratch, done, rows, at) = (Scratch {}, Vec.new<Rows>(), Rows.for_bytes(text.len()), 0u64)
     while at < text.len() {
         let start = at; let end = std.bytes.next_line(text, mut at)
         if end == start || read_line(text[start..end], wanted, mut rows, mut scratch)? { continue }
-        done.push(std.mem.replace(mut rows, Rows.new(1 << 16)))
+        done.push(std.mem.replace(mut rows, Rows.for_bytes(text.len() - start)))
         let _ = read_line(text[start..end], wanted, mut rows, mut scratch)?
     }
     done.push(move rows); done

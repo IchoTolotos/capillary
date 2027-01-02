@@ -34,8 +34,7 @@ pub fn build_bytes(dump: str, path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.
     fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.registers.BadRegister }
 { let _ = capillary.build.build_from_text(std.bytes.of_str(dump), path)?; std.sys.Fs.read(path)? }
 
-pub fn db_of(d: [u8]) -> capillary.index.Db fails { capillary.index.BadIndex }
-{ capillary.index.Db { d, l: capillary.index.read_layout(d)? } }
+
 
 pub fn header() -> str {
     let h = "{\"type\":\"NominatimDumpFile\",\"content\":{\"version\":\"0.1.0\",\"data_timestamp\":\"2026-12-19T23:59:17Z\"}}\n"

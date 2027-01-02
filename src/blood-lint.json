@@ -1,4 +1,4 @@
 {
   "lexicon": true,
-  "allow": ["large_copy_struct", "bool_param_flag"]
+  "allow": ["large_copy_struct"]
 }

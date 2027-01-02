@@ -3,7 +3,6 @@ namespace capillary.server
 test "verify fits_in_memory respects small machines, headroom, and monotonicity" {
     let mib: u64 = 1024 * 1024
     let gib: u64 = 1024 * mib
-    // Tiny machines stay in disk mode for medium/large indexes; unreadable budget (0) stays in disk mode
     assert !fits_in_memory(117 * mib, 0)
     assert !fits_in_memory(117 * mib, 204 * mib)  // 256 MiB host (80% = 204 MiB)
     assert fits_in_memory(117 * mib, 409 * mib)   // 512 MiB host (80% = 409 MiB)
@@ -14,10 +13,35 @@ test "verify fits_in_memory respects small machines, headroom, and monotonicity"
         let file_len = t.uint_span(0, 32 * gib)
         let budget = t.uint_span(0, 64 * gib)
         let ok = fits_in_memory(file_len, budget)
-        // Monotonic in budget and anti-monotonic in file_len; never true if headroom or half-budget violated
         let sound = !ok || (file_len > 0 && budget > INLINE_HEADROOM && file_len <= budget - INLINE_HEADROOM && file_len <= budget / 2)
         let mono_budget = !ok || fits_in_memory(file_len, budget.saturating_add(64 * mib))
         let mono_file = ok || !fits_in_memory(file_len.saturating_add(64 * mib), budget)
         sound && mono_budget && mono_file
     }
+}
+
+test "pure server policy: budget parsing, warm rules, and route table" {
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * mib
+    // Budget chooses 80% of min(cgroup, MemAvailable || MemTotal)
+    let mi = b"MemTotal:       16777216 kB\nMemFree:         2000000 kB\nMemAvailable:    8388608 kB\n"
+    assert compute_budget(b"max\n", mi) == (8 * gib / 5) * 4
+    assert compute_budget(b"4294967296\n", mi) == (4 * gib / 5) * 4
+    assert compute_budget(b"", b"MemTotal:  1048576 kB\n") == (1 * gib / 5) * 4
+    assert compute_budget(b"", b"") == 0
+
+    // Primary names and warm policy
+    assert is_primary_server("a") && is_primary_server("1") && is_primary_server("main") && !is_primary_server("b")
+    assert should_warm(.Inline, 120 * mib, 512 * mib, false, "a")
+    assert !should_warm(.Inline, 120 * mib, 512 * mib, true, "a")
+    assert !should_warm(.Inline, 120 * mib, 512 * mib, false, "b")
+    assert !should_warm(.Disk, 12 * gib, 4 * gib, false, "a")
+    assert should_warm(.Disk, 12 * gib, 8 * gib, false, "a")
+
+    // Route table single source of truth
+    for r in routes() {
+        assert route_by_id(r.id) is .Some(k) && k == r.kind
+        assert route_by_path(std.bytes.of_str(r.path)) is .Some(k) && k == r.kind
+    }
+    assert route_by_id(0) is .None && route_by_path(b"/nope") is .None
 }

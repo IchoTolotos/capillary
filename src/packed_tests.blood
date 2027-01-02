@@ -30,17 +30,18 @@ test "verify packed houses round-trip and match coord decoders" {
             rows.push(HouseRow { lat: (side * y.to_i64()).to_i32(), lon: (side * x.to_i64()).to_i32(), value, number: num, osm })
         }
         let out = std.bytes.Bytes.new(); out.push_byte(1); pack_houses(rows, mut out); out.push_u64_le(0)
-        let (lats, lons): ([i32; 64], [i32; 64]) = ([0i32; 64], [0i32; 64]); house_coords_block(out, 1, mut lats, mut lons)
+        let (lats, lons): ([i32; 64], [i32; 64]) = ([0i32; 64], [0i32; 64]); let cp = house_coords_block(out, 1, mut lats, mut lons)
         for k in 0..n {
             let (r, h, no_osm) = (rows[k], house_in(out, 1, k), decode_house(out, 1, k, false))
-            let (clat, clon) = house_coord_at(out, 1, k)
+            let ((clat, clon), (mnum, mosm)) = (house_coord_at(out, 1, k), house_meta_at(out, 1, cp, k))
             let want_num = if r.number == PLAIN { plain_string(r.value) } else { r.number & ~(OWN_STREET | SECOND_NUMBER) }
             let want_own = r.number != PLAIN && r.number & OWN_STREET != 0
             if (h.lat.to_i64() - r.lat.to_i64()).abs() > 50 || (h.lon.to_i64() - r.lon.to_i64()).abs() > 50
                 || h.value != r.value || h.osm != r.osm || h.number != want_num || h.own_street != want_own
                 || no_osm.lat != h.lat || no_osm.lon != h.lon || no_osm.value != h.value
                 || no_osm.number != h.number || no_osm.own_street != h.own_street || no_osm.osm != 0
-                || clat != h.lat || clon != h.lon || lats[k] != h.lat || lons[k] != h.lon { return false }
+                || clat != h.lat || clon != h.lon || lats[k] != h.lat || lons[k] != h.lon
+                || mnum != h.number || mosm != h.osm { return false }
         }
         true
     }
@@ -121,5 +122,57 @@ test "verify bits_for algebraic laws" {
         let ok_a = a == 0 || ((1u64 << ba) >= a && (a == 1 || (1u64 << (ba - 1)) < a))
         let ok_b = b == 0 || ((1u64 << bb) >= b && (b == 1 || (1u64 << (bb - 1)) < b))
         ok_a && ok_b
+    }
+}
+
+test "verify GridCursor matches brute-force cell unpacking across monotone spans" {
+    verify.property(seed: 31, trials: 40) { mut t =>
+        let fine = t.bool()
+        let grid = if fine { Grid.Houses } else { Grid.Streets }
+        let (pairs, coarse, count): (Vec<(u64, u32)>, Vec<u64>, u64) = ([], [], t.pick(700))
+        let max_c = if fine { 600u64 } else { 400u64 }
+        for _ in 0..count {
+            let (c, id) = (t.pick(max_c) * 3, t.pick(200_000).to_u32())
+            if fine { pairs.push((c, id)) } else { coarse.push((c << CELL_NUMBER_BITS) | (id.to_u64() & CELL_NUMBERS)) }
+        }
+        let (data, guide): (std.bytes.Bytes, Vec<u64>) = (std.bytes.Bytes.new(), [])
+        if fine {
+            pairs.sort_unstable_by { (a, b) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+            let ded: Vec<(u64, u32)> = []
+            for p in pairs { if ded.is_empty() || ded[ded.len() - 1].0 != p.0 || ded[ded.len() - 1].1 != p.1 { ded.push(p) } }
+            pairs = move ded; pack_fine_cells(pairs, 0, mut data, mut guide)
+        } else {
+            coarse.sort_u64(); coarse.dedup(); pack_cells(coarse, 0, mut data, mut guide)
+        }
+        data.push_u64_le(0)
+        let file = std.bytes.Bytes.new()
+        let g_at = 0u64; for w in guide { file.push_u64_le(w) }
+        let d_at = file.len(); file.push_bytes(data)
+        let spans = [Span.r#default(); 34]
+        spans[grid.guide()] = Span { at: g_at, len: d_at }
+        spans[grid.data()] = Span { at: d_at, len: data.len() }
+        let layout = Layout { spans, docs: 0, terms: 0, houses: 0, term_bits: 0, beginnings: 0 }
+        let db = Db { d: file.view_of(), l: layout }
+        let (cur_id, cur_p, cur_s) = (GridCursor.new(db, grid), GridCursor.new(db, grid), GridCursor.new(db, grid))
+        let pos: u64 = 0
+        for _step in 0..25 {
+            let lo = pos + t.pick(45); let hi = lo + 1 + t.pick(35); pos = hi
+            let (got_ids, got_pairs): (Vec<u32>, Vec<(u64, u32)>) = ([], [])
+            cur_id.visit_ids(db.d, lo, hi, mut got_ids)
+            cur_p.visit_pairs(db.d, lo, hi, mut got_pairs)
+            let (sb_at, sb_len) = cur_s.span_bytes(db.d, lo, hi)
+            if sb_len > 0 && sb_at + sb_len > d_at + data.len() { return false }
+            let want_pairs: Vec<(u64, u32)> = []
+            if fine {
+                for p in pairs { if p.0 >= lo && p.0 < hi { want_pairs.push(p) } }
+            } else {
+                for x in coarse { let c = x >> CELL_NUMBER_BITS; if c >= lo && c < hi { want_pairs.push((c, (x & CELL_NUMBERS).to_u32())) } }
+            }
+            if got_pairs.len() != want_pairs.len() || got_ids.len() != want_pairs.len() { return false }
+            for i in 0..want_pairs.len() {
+                if got_pairs[i].0 != want_pairs[i].0 || got_pairs[i].1 != want_pairs[i].1 || got_ids[i] != want_pairs[i].1 { return false }
+            }
+        }
+        true
     }
 }

@@ -43,12 +43,8 @@ priv fn invert_order(o: [u32]) -> Vec<u32> {
 priv fn add_pair(mut t: capillary.intern.Interner, mut k: std.bytes.Bytes, a: u32, b: u32) -> u32 {
     k.clear(); k.push_u32_le(a); k.push_u32_le(b); t.add(k)
 }
-priv fn street_cell(lat: i32, lon: i32) -> u64 {
-    capillary.index.cell_key(capillary.index.cell_row(lat), capillary.index.cell_column(lon))
-}
-priv fn fine_cell(lat: i32, lon: i32) -> u64 {
-    capillary.index.cell_key(capillary.index.cell_row(lat, true), capillary.index.cell_column(lon, true), true)
-}
+priv fn street_cell(lat: i32, lon: i32) -> u64 { capillary.index.Grid.Streets.cell(lat, lon) }
+priv fn fine_cell(lat: i32, lon: i32) -> u64 { capillary.index.Grid.Houses.cell(lat, lon) }
 priv fn short_text(all: capillary.intern.Interner, id: u32) -> [u8] from { all } {
     let t = all.at(id); t[0..std.num.min(t.len(), 65_535)]
 }
@@ -62,7 +58,7 @@ priv fn sort_interner(interner: capillary.intern.Interner) -> (Vec<u32>, Vec<u32
     let ranks = invert_order(order); (move order, move ranks)
 }
 
-@derive(Copy) priv struct Draft {
+priv struct Draft {
     names: u32 = 0, area: u32 = 0, lat: i32 = 0, lon: i32 = 0,
     bounds: capillary.dump.Bounds = capillary.dump.Bounds { west: 0, north: 0, east: 0, south: 0 },
     osm: u64 = 0, tag: u32 = 0, street: u32 = 0, number: u32 = 0, importance: u16 = 0, kind: u8 = 0,
@@ -443,7 +439,7 @@ priv fn street_parts(mut rows: capillary.dump.Rows, joined: capillary.streets.Jo
     attach_part_houses(mut rows, joined, parts.len(), start, house_from, houses, own_piece, mut key, mut drafts)
     let by_part = capillary.streets.in_groups(rows.pieces.len(), parts.len()) { i => part_of_piece[i].to_u64() }
     let (cells_at, cells, tmp) = (Vec.filled(drafts.len() + 1, 0u32), Vec.new<u64>(), Vec.new<u64>())
-    let (geom_at, geom, simp) = (Vec.filled(drafts.len() + 1, 0u32), std.bytes.Bytes.new(), Vec.new<i32>())
+    let (geom_at, geom, gsc) = (Vec.filled(drafts.len() + 1, 0u32), std.bytes.Bytes.new(), GeomScratch {})
     for part in 1..parts.len() {
         let d = start + part - 1; cells_at[d] = cells.len().to_u32(); geom_at[d] = geom.len().to_u32()
         let (lo, hi) = (by_part.from[part].to_u64(), by_part.from[part + 1].to_u64())
@@ -461,7 +457,7 @@ priv fn street_parts(mut rows: capillary.dump.Rows, joined: capillary.streets.Jo
                 drafts[d].bounds = b; sample_piece_cells(rows.points, pc, mut tmp)
             }
             tmp.sort_u64(); tmp.dedup(); cells.append_copy(tmp)
-            encode_street_geom(rows.points, rows.pieces, by_part.items, lo, hi, drafts[d].lat, drafts[d].lon, mut simp, mut geom)
+            encode_street_geom(rows.points, rows.pieces, by_part.items, lo, hi, drafts[d].lat, drafts[d].lon, mut gsc, mut geom)
         }
         cells_at[d + 1] = cells.len().to_u32(); geom_at[d + 1] = geom.len().to_u32()
     }
@@ -495,10 +491,10 @@ priv fn simplify_piece(
 ) -> u64 {
     let raw_n = pc.count.to_u64(); if raw_n == 0 { return 0 }
     qpts.clear()
-    let (prev_lat, prev_lon) = (points[pc.first] / 100, points[pc.first + 1] / 100)
+    let (prev_lat, prev_lon) = (capillary.index.quantize_coord(points[pc.first]).to_i32(), capillary.index.quantize_coord(points[pc.first + 1]).to_i32())
     qpts.push(prev_lat); qpts.push(prev_lon)
     for i in 1..raw_n {
-        let (qlat, qlon) = (points[pc.first + i * 2] / 100, points[pc.first + i * 2 + 1] / 100)
+        let (qlat, qlon) = (capillary.index.quantize_coord(points[pc.first + i * 2]).to_i32(), capillary.index.quantize_coord(points[pc.first + i * 2 + 1]).to_i32())
         if qlat != prev_lat || qlon != prev_lon { qpts.push(qlat); qpts.push(qlon); prev_lat = qlat; prev_lon = qlon }
     }
     let n = qpts.len() / 2
@@ -523,23 +519,27 @@ priv fn simplify_piece(
     for i in 0..n { if keep[i] { simp.push(qpts[i * 2]); simp.push(qpts[i * 2 + 1]); emitted += 1 } }
     emitted
 }
+priv struct GeomScratch {
+    simp: Vec<i32> = [], valid_pieces: Vec<(u64, u64)> = [], qpts: Vec<i32> = [],
+    keep: Vec<bool> = [], stack: Vec<(u64, u64)> = [],
+}
 priv fn encode_street_geom(
     points: Vec<i32>, pieces: Vec<capillary.dump.Piece>, piece_ids: Vec<u32>,
-    lo: u64, hi: u64, base_lat_raw: i32, base_lon_raw: i32, mut simp: Vec<i32>, mut out: std.bytes.Bytes,
+    lo: u64, hi: u64, base_lat_raw: i32, base_lon_raw: i32, mut g: GeomScratch, mut out: std.bytes.Bytes,
 ) {
-    let (valid_pieces, qpts, keep, stack): (Vec<(u64, u64)>, Vec<i32>, Vec<bool>, Vec<(u64, u64)>) = ([], [], [], [])
-    simp.clear()
+    g.valid_pieces.clear(); g.simp.clear()
     for k in lo..hi {
-        let start = simp.len(); let emitted = simplify_piece(points, pieces[piece_ids[k].to_u64()], mut simp, mut qpts, mut keep, mut stack)
-        if emitted > 0 { valid_pieces.push((start, emitted)) }
+        let start = g.simp.len()
+        let emitted = simplify_piece(points, pieces[piece_ids[k].to_u64()], mut g.simp, mut g.qpts, mut g.keep, mut g.stack)
+        if emitted > 0 { g.valid_pieces.push((start, emitted)) }
     }
-    if valid_pieces.is_empty() { return }
-    let (plat, plon) = ((base_lat_raw / 100).to_i64(), (base_lon_raw / 100).to_i64())
-    capillary.index.put_varint(mut out, valid_pieces.len())
-    for (off, cnt) in valid_pieces {
+    if g.valid_pieces.is_empty() { return }
+    let (plat, plon) = (capillary.index.quantize_coord(base_lat_raw), capillary.index.quantize_coord(base_lon_raw))
+    capillary.index.put_varint(mut out, g.valid_pieces.len())
+    for (off, cnt) in g.valid_pieces {
         capillary.index.put_varint(mut out, cnt)
         for i in 0..cnt {
-            let (lat, lon) = (simp[off + i * 2].to_i64(), simp[off + i * 2 + 1].to_i64())
+            let (lat, lon) = (g.simp[off + i * 2].to_i64(), g.simp[off + i * 2 + 1].to_i64())
             capillary.index.put_varint(mut out, capillary.index.zigzag_encode(lat - plat))
             capillary.index.put_varint(mut out, capillary.index.zigzag_encode(lon - plon)); plat = lat; plon = lon
         }
@@ -677,9 +677,10 @@ priv fn attach_categories(mut rows: capillary.dump.Rows, mut drafts: Vec<Draft>)
     }
 }
 priv fn push_name(
-    strings: capillary.intern.Interner, id: u32, tag: u32, town: bool, is_cat: bool,
+    strings: capillary.intern.Interner, id: u32, tag: u32, town: bool,
     mut terms: capillary.intern.Interner, mut tokens: capillary.text.Tokens, mut words: Vec<u32>,
 ) -> bool {
+    let is_cat = tag == CATEGORY_TAG
     tokens.clear(); capillary.text.tokenize(strings.at(id), mut tokens)
     let (start, added, minor) = (words.len(), 0u64, false)
     words.push(if is_cat { 0 } else { id }); words.push(if is_cat { ALT } else { tag })
@@ -708,7 +709,7 @@ priv fn name_words(rows: capillary.dump.Rows, kinds: Vec<u8>, mut terms: capilla
         let (list, start) = (rows.names.at(i.to_u32()), out.words.len()); out.words.push(0)
         for k in 0..list.len() / 8 {
             let (tag, id, at) = (u32_at(list, k * 2), u32_at(list, k * 2 + 1), out.words.len())
-            if !push_name(rows.strings, id, tag, is_town(kinds[i]), tag == CATEGORY_TAG, mut terms, mut tokens, mut out.words) {
+            if !push_name(rows.strings, id, tag, is_town(kinds[i]), mut terms, mut tokens, mut out.words) {
                 continue
             }
             if tag == capillary.dump.FOREIGN && has_words(out.words, start + 1, at) { out.words.truncate(at) }
@@ -728,7 +729,7 @@ priv fn has_words(words: Vec<u32>, from: u64, to: u64) -> bool {
 }
 priv fn single_name(strings: capillary.intern.Interner, id: u32, mut terms: capillary.intern.Interner, mut names: NameWords) -> u32 {
     let (at, tokens) = (names.words.len().to_u32(), capillary.text.Tokens.new()); names.words.push(1)
-    let _ = push_name(strings, id, 0, false, false, mut terms, mut tokens, mut names.words); at
+    let _ = push_name(strings, id, 0, false, mut terms, mut tokens, mut names.words); at
 }
 priv fn renumber(mut names: NameWords, rank: Vec<u32>) {
     let at: u64 = 1

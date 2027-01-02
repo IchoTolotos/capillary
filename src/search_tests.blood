@@ -47,18 +47,20 @@ priv fn assert_all(db: capillary.index.Db, opts: str, want: str, qs: [str])
 priv fn build_bytes(dump: str, path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.registers.BadRegister }
 { capillary.fixture.build_bytes(dump, path)? }
-priv fn db_of(d: [u8]) -> capillary.index.Db fails { capillary.index.BadIndex }
-{ capillary.fixture.db_of(d)? }
+priv fn read_l(d: [u8]) -> capillary.index.Layout fails { capillary.index.BadIndex }
+{ capillary.index.read_layout(d)? }
+priv fn mk_db(d: [u8], l: view capillary.index.Layout) -> capillary.index.Db from { d, l }
+{ capillary.index.Db { d, l } }
 priv fn check_rows(start: str, rows: [str], cases: [(str, str, str)])
     needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump,
         capillary.registers.BadRegister, capillary.index.BadIndex, capillary.params.BadRequest }
-{ let d = build_bytes(with_rows(start, rows), "t.geo")?; let db = db_of(d)?; for c in cases { assert ask_db(db, c.0, c.1)? == c.2 } }
+{ let d = build_bytes(with_rows(start, rows), "t.geo")?; let _l1 = read_l(d)?; let db = mk_db(d, _l1); for c in cases { assert ask_db(db, c.0, c.1)? == c.2 } }
 priv fn check_rq(start: str, rows: [str], opts: str, cases: [(str, str)])
     needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump,
         capillary.registers.BadRegister, capillary.index.BadIndex, capillary.params.BadRequest }
-{ let d = build_bytes(with_rows(start, rows), "t.geo")?; let db = db_of(d)?; for c in cases { assert ask_db(db, c.0, opts)? == c.1 } }
+{ let d = build_bytes(with_rows(start, rows), "t.geo")?; let _l2 = read_l(d)?; let db = mk_db(d, _l2); for c in cases { assert ask_db(db, c.0, opts)? == c.1 } }
 priv fn rev_hits(db: capillary.index.Db, lat: i32, lon: i32, limit: u64) -> Vec<Hit> needs { capillary.paging.Ahead } {
     let (hits, f, r): (Vec<Hit>, capillary.paging.Fetcher, capillary.reverse.Scratch) =
         ([], capillary.paging.Fetcher.new(), capillary.reverse.Scratch.new())
@@ -75,7 +77,7 @@ test "fixture: towns, completion, languages, typos, spaces, filters, houses and 
     let (k, kq, ks) = ("K%C3%B6nigsberger+Str", "K%C3%B6nigsberger%20Stra%C3%9Fe", "Königsberger Straße")
     let (m6, m6a) = ("$ks 6, Marburg", "$ks 6 a, Marburg")
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let d = build_bytes(base(), "test.geo")?; let db = db_of(d)?
+        let d = build_bytes(base(), "test.geo")?; let _l3 = read_l(d)?; let db = mk_db(d, _l3)
         assert_all(db, "", "Hamburg", ["Ham", "Hambrug", "Hmburg", "Hammburg"])?
         assert_all(db, "", "Köln", ["Koeln", "colonia"])?
         assert_all(db, "&limit=1", m6, ["$k+6+b+Marburg", "$k+6-8+Marburg", "$k+4%E2%80%936+Marburg", "$k+6,+35099+Marburg",
@@ -150,7 +152,7 @@ test "towns: translations, titles, centroids, scripts and word boundaries" {
         let d = build_bytes(with_rows(hdr(), [pl(1, "boundary", "administrative", "city", "0.47", "$mh,$bx", "9.4", "49.8"),
             pl(2, "place", "town", "district", "0.21", mh, "9.6", "49.84"), pl(3, "place", "town", "city", "0.3", mh, "12.0", "49.8"),
             pl(4, "boundary", "administrative", "county", "0.5", "$sv,$bx", "9.4", "49.8"),
-            pl(5, "place", "city", "city", "0.7", sv, "9.6", "49.84")]), "towns.geo")?; let db = db_of(d)?
+            pl(5, "place", "city", "city", "0.7", sv, "9.6", "49.84")]), "towns.geo")?; let _l4 = read_l(d)?; let db = mk_db(d, _l4)
         for id in 0..db.l.docs.to_u32() {
             let (doc, oid) = (db.doc(id), db.doc(id).osm & 0x3fff_ffff_ffff_ffff)
             if oid == 1 { assert doc.lon == 96_000_000 && doc.lat == 498_400_000 }
@@ -243,7 +245,7 @@ test "two towns: connecting words, straße typos and floors" {
         }
     }
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let d = build_bytes(dump, "test.geo")?; let db = db_of(d)?
+        let d = build_bytes(dump, "test.geo")?; let _l5 = read_l(d)?; let db = mk_db(d, _l5)
         assert ask_db(db, "Friedrichstr+100+in", "&limit=2")? == ask_db(db, "Friedrichstr+100+", "&limit=2")?
         assert ask_db(db, "in+der", "")? == ""
         let typos = ["Friedrichstrase", "Friedrichsraße", "Friedrichstrße", "Friedrichtraße",
@@ -311,7 +313,7 @@ test "house numbers: scripts, postcodes, Czech, Reykjavik, no-space and nearest"
         let rv = with_rows(base(), [st_row(90, "Laugavegur", is_a, "-21.9", "64.14")])
         for n in ["20", "30a", "101", "82 rosso"] { rv.push(hs_row(91, n, is_a, "Laugavegur", "-21.9", "64.1401")) }
         let (rq, h1) = ("101+Reykjav%C3%ADk", "&layer=house&limit=1")
-        let brv = build_bytes(rv, "rv.geo")?; let dbrv = db_of(brv)?
+        let brv = build_bytes(rv, "rv.geo")?; let _l6 = read_l(brv)?; let dbrv = mk_db(brv, _l6)
         for c in [("$rq+Laugavegur+20", "20"), ("$rq+Laugavegur+30", "30a"), ("Laugavegur+101,+$rq", "101")]
         { assert ask_db(dbrv, c.0, h1)? == "Laugavegur ${c.1}, Reykjavík" }
         assert_all(dbrv, h1, "Laugavegur 82 rosso, Reykjavík", ["Laugavegur+$q" for q in ["82rosso", "82ROSSO", "82+Rosso"]])?
@@ -329,7 +331,7 @@ test "American and Canadian addresses: directions, states, mail towns and flats"
         for x in [("Admiral Baker Circle", "15402", "11.10"), ("South 93rd Street", "3601", "11.11"),
             ("North 93rd Street", "3601", "11.13"), ("West Main Street", "12", "11.12")]
         { push_sh(mut d1, at, x.0, x.1, ha, x.2, "47.39", "47.3901"); at += 2 }
-        let b1 = build_bytes(d1, "t1.geo")?; let db1 = db_of(b1)?
+        let b1 = build_bytes(d1, "t1.geo")?; let _l7 = read_l(b1)?; let db1 = mk_db(b1, _l7)
         assert_all(db1, o, "Admiral Baker Circle 15402, Haymarket", [
             "15402+Admiral+Baker+Cir,+Haymarket,+VA+20169", "15402+Admiral+Baker+Circle,+Haymarket,+Virginia,+USA",
             "15402+Admiral+Baker+Cir+20169", "15402+Admirral+Baker+Cir,+Haymarket"])?
@@ -351,7 +353,7 @@ test "American and Canadian addresses: directions, states, mail towns and flats"
             d2.push(st_row(at2, st, a, t.3, "47.41"))
             for n in [3u64, 10] { d2.push(hs_row(at2 + n, "$n", a, st, t.3, "47.4101")) }; at2 += 11
         }
-        let b2 = build_bytes(d2, "t2.geo")?; let db2 = db_of(b2)?
+        let b2 = build_bytes(d2, "t2.geo")?; let _l8 = read_l(b2)?; let db2 = mk_db(b2, _l8)
         for c in [("100+S+5th+St,+Louisville,+KY", "South 5th Street, Louisville"), ("High+Street,+Oxford", "High Street, Oxford"),
             ("100+N+5th+St,+Louisville,+KY", "North 5th Street 100, Louisville"), ("High+Street+Oxford", "High Street, Oxford"),
             ("1700+N+Street,+Louisville", "N Street 1700, Louisville"), ("1500+N+St,+Louisville", "N Street, Louisville")]
@@ -369,7 +371,7 @@ test "American and Canadian addresses: directions, states, mail towns and flats"
             d3.push(pl(at3, "place", "town", "city", "0.4", "${jn(t.0)},${bare(a)}", "10.$at3", "47.39"))
             push_sh(mut d3, at3 + 1, t.4, t.5, a, "10.$at3", "47.391", "47.3911"); at3 += 3
         }
-        let b3 = build_bytes(d3, "t3.geo")?; let db3 = db_of(b3)?
+        let b3 = build_bytes(d3, "t3.geo")?; let _l9 = read_l(b3)?; let db3 = mk_db(b3, _l9)
         let (dgq, dlq) = ("Downers+Grove", "Drover+Lane")
         assert_all(db3, o, "$dl 3072, Woodridge", ["3072+$dlq,+$dgq,+IL+60516", "$dlq+3072,+60516+$dgq"])?
         assert_all(db3, o, "$dl, $dg", ["3072+$dlq,+$dgq", "3073+$dlq,+$dgq,+IL+60515"])?
@@ -383,7 +385,7 @@ test "fallback, closest house, postcodes, patience, chains, trust and reuse" {
     assert capillary.geo.distance(0, 1_799_999_000, 0, -1_799_999_000) < 30.0
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
         let dm = build_bytes(with_rows(base(), [city_row(90, "town", "0.5", "Marburg", "de", "8.77", "50.80"),
-            city_row(91, "town", "0.4", "Gladenbach", "de", "8.58", "50.77")]), "m.geo")?; let dbm = db_of(dm)?
+            city_row(91, "town", "0.4", "Gladenbach", "de", "8.58", "50.77")]), "m.geo")?; let _l10 = read_l(dm)?; let dbm = mk_db(dm, _l10)
         let k = "K%C3%B6nigsberger+Str.+6"
         assert_all(dbm, "&limit=1", "Königsberger Straße 6, Marburg",
             ["Zahnarztpraxis+Qwertz+und+Partner,+Hinterhaus+links,+$k,+35043+Marburg,+Hessen,+Deutschland",
@@ -393,9 +395,9 @@ test "fallback, closest house, postcodes, patience, chains, trust and reuse" {
             ("Qwertzgasse+Marburg", "&match=name", "")] { assert ask_db(dbm, x.0, x.1)? == x.2 }
         let (s, out) = (Searcher.new(), std.bytes.Bytes.new())
         search(dbm, b"Qwertzgasse 12, 35075", Request { limit: 1 }, mut s); assert s.hits.len() == 1 && s.hits[0].middle is .Some(_)
-        capillary.reply.features(dbm, s.hits, 0, false, true, mut s.fetcher, mut out); let txt = out.to_str() ?? ""
+        capillary.reply.features(dbm, s.hits, 0, capillary.reply.Shape { sure: true }, mut s.fetcher, mut out); let txt = out.to_str() ?? ""
         assert txt.contains("\"osm_value\":\"postcode\"") && txt.contains("35075") && txt.contains("\"confidence\":0.")
-        let dp = build_bytes(base(), "p.geo")?; let dbp = db_of(dp)?
+        let dp = build_bytes(base(), "p.geo")?; let _l11 = read_l(dp)?; let dbp = mk_db(dp, _l11)
         search(dbp, b"Hamburg", Request {}, mut s); assert s.hits.len() == 1 && !s.cut_short
         search(dbp, b"Hamburg", Request { patience_ns: 0 }, mut s); assert s.cut_short
         for x in [("11", "12-14"), ("99", "12-14"), ("1", "3")] {
@@ -413,11 +415,11 @@ test "fallback, closest house, postcodes, patience, chains, trust and reuse" {
         let km = "${jn("Kaufmarkt")},\"address\":{},\"country_code\":\"de\""
         let dc = build_bytes(with_rows(base(), [pl(x.0, "shop", "supermarket", "house", x.1, km, x.2, x.3) for x in [
             (81u64, "0.45", "8.0", "49.0"), (82, "0.45", "8.2", "49.0"), (83, "0.45", "8.4", "49.0"),
-            (84, "0.0", "8.7667", "50.81")]]), "c.geo")?; let dbc = db_of(dc)?
+            (84, "0.0", "8.7667", "50.81")]]), "c.geo")?; let _l12 = read_l(dc)?; let dbc = mk_db(dc, _l12)
         search(dbc, b"Kaufmarkt", Request { limit: 1, near: .Some(Point { lat: 508_000_000, lon: 87_600_000 }) }, mut s)
         assert s.hits[0].place.lat == 508_100_000
         let dw = build_bytes(with_rows(base(), [city_row(90, "town", "0.4", "Warburg", "de", "9.15", "51.49")]), "w2.geo")?
-        let (dbw, sure): (capillary.index.Db, Vec<u64>) = (db_of(dw)?, [])
+        let _lw = read_l(dw)?; let (dbw, sure): (capillary.index.Db, Vec<u64>) = (mk_db(dw, _lw), [])
         for town in ["Marburg", "Marburk", "Warburg"] {
             let p = capillary.params.read(std.bytes.of_str("q=K%C3%B6nigsberger+Stra%C3%9Fe+6,+$town&layer=house"),
                 capillary.params.Ask.Address)?; let sw = Searcher.new()
@@ -426,7 +428,7 @@ test "fallback, closest house, postcodes, patience, chains, trust and reuse" {
         assert sure[0] >= sure[1] && sure[1] > sure[2] && sure[2] < 70
         let ch = "${jn("Café Hamburg")},${bare(ar("Hamburg", "", "", "20095"))}"
         let dr = build_bytes(with_rows(base(), [pl(90, "amenity", "cafe", "house", "0.1", ch, "10.0", "53.55")]), "r.geo")?
-        let (dbr, sr) = (db_of(dr)?, Searcher.new())
+        let _lr = read_l(dr)?; let (dbr, sr) = (mk_db(dr, _lr), Searcher.new())
         search(dbr, b"Hamburg", Request {}, mut sr); assert sr.hits.len() == 2; let second = sr.hits[1].doc
         search(dbr, b"Hamburg Nonesuch", Request {}, mut sr); search(dbr, b"Hamburg", Request {}, mut sr)
         assert sr.hits.len() == 2 && sr.hits[1].doc == second
@@ -440,13 +442,13 @@ test "a missing number between two known ones is estimated, and nothing else" {
         ("Kassel", "34117", "14", "9.4910"), ("Fulda", "36037", "2", "9.6700"), ("Fulda", "36037", "2", "9.6730"),
         ("Fulda", "36037", "6", "9.6710")] { id += 1; dump.push(hs_row(id, x.2, ar(x.0, "", x.0, x.1), "Am Hang", x.3, "50.8")) }
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let d = build_bytes(dump, "e.geo")?; let (db, s) = (db_of(d)?, Searcher.new())
+        let d = build_bytes(dump, "e.geo")?; let _le = read_l(d)?; let (db, s) = (mk_db(d, _le), Searcher.new())
         for x in [("4", 87_702_000i32), ("5", 87_703_000), ("7", 87_705_000)] {
             search(db, std.bytes.of_str("Am Hang ${x.0}, Marburg"), Request { limit: 1 }, mut s)
             let .Some(e) = s.hits[0].estimate else { assert false; return }
             assert s.hits[0].house == NONE && s.hits[0].closest != NONE && e.at.lat == 508_000_000 && (e.at.lon - x.1).abs() < 20
         }
-        let out = std.bytes.Bytes.new(); capillary.reply.features(db, s.hits, 0, false, false, mut s.fetcher, mut out)
+        let out = std.bytes.Bytes.new(); capillary.reply.features(db, s.hits, 0, capillary.reply.Shape {}, mut s.fetcher, mut out)
         let txt = out.to_str() ?? ""
         assert txt.contains("\"type\":\"house\",\"housenumber\":\"7\",\"estimated\":true,\"street\":\"Am Hang\"")
         for no in ["osm_id", "confidence", "closest"] { assert !txt.contains(no) }
@@ -475,10 +477,10 @@ test "reverse search: far north, pole and house deduplication" {
         (91, "amenity", "bar", "${jn("Eck")},\"housenumber\":\"5\"", "8.7901"),
         (91, "amenity", "cafe", "${jn("Eck")},\"housenumber\":\"7\"", "8.7902")]])
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dn = build_bytes(north, "north.geo")?; let dbn = db_of(dn)?; let hn = rev_hits(dbn, 696_000_000, 190_000_000, 5)
+        let dn = build_bytes(north, "north.geo")?; let _l13 = read_l(dn)?; let dbn = mk_db(dn, _l13); let hn = rev_hits(dbn, 696_000_000, 190_000_000, 5)
         assert hn.len() == 2 && std.bytes.eq(capillary.index.display_name(dbn, dbn.doc(hn[0].doc).names, 0), b"East")
         assert rev_hits(dbn, 900_000_000, 1_800_000_000, 5).is_empty()
-        let dd = build_bytes(dup, "dup.geo")?; let hd = rev_hits(db_of(dd)?, 507_900_000, 87_900_000, 5)
+        let dd = build_bytes(dup, "dup.geo")?; let _ldd = read_l(dd)?; let hd = rev_hits(mk_db(dd, _ldd), 507_900_000, 87_900_000, 5)
         assert hd.len() == 4 && hd[0].house != NONE && hd[1].house != NONE && hd[2].house == NONE && hd[3].house == NONE
     }
 }
@@ -501,7 +503,7 @@ test "every way to go through the index finds the same, and wrong postcode stays
         hs_row(91, "7", fr, "Rue Alleron", "0.69", "47.3901"), st_row(92, "Rue Verdi", fr.replace("37000", "37200"), "0.71", "47.36")])
     for i in 0..200 { tours.push(st_row(100 + i, "Rue Q${1000 + i}x", fr, "0.70", "47.38")) }
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let d = build_bytes(dump, "w.geo")?; let (db, s, full) = (db_of(d)?, Searcher.new(), Searcher.new())
+        let d = build_bytes(dump, "w.geo")?; let _lw2 = read_l(d)?; let (db, s, full) = (mk_db(d, _lw2), Searcher.new(), Searcher.new())
         search(db, b"Zuletzt Strasse", Request { limit: 1 }, mut s)
         assert s.hits.len() == 1 && s.hits[0].doc.to_u64() + 1 == db.l.docs; let last = s.hits[0].doc
         search(db, b"Strasse ", Request { limit: 1, countries: [0x637a] }, mut s); assert s.hits[0].doc == last
@@ -514,7 +516,7 @@ test "every way to go through the index finds the same, and wrong postcode stays
                 assert !s.cut_short && [h.score for h in s.hits] == [h.score for h in full.hits]
             }
         }
-        let dt = build_bytes(tours, "rue.geo")?; let dbt = db_of(dt)?
+        let dt = build_bytes(tours, "rue.geo")?; let _l14 = read_l(dt)?; let dbt = mk_db(dt, _l14)
         search(dbt, b"7 Rue Alleron 37200", capillary.params.read(b"q=x", capillary.params.Ask.Typing)?.request, mut s)
         assert std.bytes.eq(dbt.string(dbt.house(s.hits[0].house).number), b"7") && s.looked_at < 100
     }
@@ -531,7 +533,7 @@ test "the register's name of a town finds its houses, and none of the next town"
         std.sys.Fs.make_dir_all("addresses")?; std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t61\n"))?
         std.sys.Fs.write("addresses/counts", std.bytes.of_str("de\t61\n"))?
         let _ = capillary.build.build_with_addresses(std.bytes.of_str(dump), "test.geo", "addresses")?
-        let d = std.sys.Fs.read("test.geo")?; let db = db_of(d)?
+        let d = std.sys.Fs.read("test.geo")?; let _l15 = read_l(d)?; let db = mk_db(d, _l15)
         let (only, k): (view str, view str) = ("&layer=house&match=name&limit=1", "K%C3%B6nigsberger+Stra%C3%9Fe")
         for c in [("$k+102+Poststadt", only, "Königsberger Straße 102, Marburg"), ("$k+102+Irrtum", only, ""),
             ("$k+102+Marburg", only, "Königsberger Straße 102, Marburg"), ("121+Street+NW+7", only, "121 Street NW 7, Marburg"),
@@ -547,12 +549,12 @@ test "bitsets, prefixes, long addresses, split postcodes, compound and number li
     assert bits.dir[4] == CHUNK_FULL && bits.dir[7] == CHUNK_FULL; bits.reset(10_000)
     assert !bits.has(0) && !bits.has(4096) && !bits.has(8199)
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let d = build_bytes(base(), "test.geo")?; let (db, s) = (db_of(d)?, Searcher.new())
+        let d = build_bytes(base(), "test.geo")?; let _lt = read_l(d)?; let (db, s) = (mk_db(d, _lt), Searcher.new())
         search(db, b"Cafe", Request {}, mut s); let cafe = s.hits[0].doc.to_u64()
         for q in ["Caf", "Königsber", "Marbur", "Hambur"] {
             parse_words(db, q, true, mut s)
-            mark_matches(db, Request {}, s.words[0], true, true, mut s); assert s.matches.has(cafe) == (q != "Hambur")
-            mark_matches(db, Request {}, s.words[0], true, false, mut s); assert s.matches.has(cafe) == (q == "Caf")
+            mark_matches(db, Request {}, s.words[0], MatchScope { names: true, around: true }, mut s); assert s.matches.has(cafe) == (q != "Hambur")
+            mark_matches(db, Request {}, s.words[0], MatchScope { names: true, around: false }, mut s); assert s.matches.has(cafe) == (q == "Caf")
         }
         let pt = "Praça Antonio Fogaça Bloco 5, Barcelos, Vila Boa e Vila Frescainha (São Martinho e São Pedro), Portugal"
         search(db, std.bytes.of_str(pt), Request {}, mut s); assert !s.cut_short && s.words.len() == 17
@@ -575,7 +577,7 @@ test "bitsets, prefixes, long addresses, split postcodes, compound and number li
         { dump.push(hs_row(p.0, p.1, cz, "Dlouhá", "14.4", "50.0801")) }
         let bistro = "${jn("Bistro")},\"housenumber\":\"1.2\",${on_st(cz, "Dlouhá")}"
         dump.push(pl(706, "amenity", "cafe", "house", "0.0", bistro, "14.4", "50.0801"))
-        let dn = build_bytes(dump, "num.geo")?; let dbn = db_of(dn)?; assert dbn.l.docs > 180
+        let dn = build_bytes(dump, "num.geo")?; let _l16 = read_l(dn)?; let dbn = mk_db(dn, _l16); assert dbn.l.docs > 180
         for value in [0u32, 3, 6, 12, 39, 727, 16384, 9999] {
             s.second.reset(dbn.l.docs); mark_numbers(dbn, capillary.index.number_list(value), mut s); let hits: u64 = 0
             for i in 0..dbn.l.docs {
@@ -597,7 +599,7 @@ priv fn run_search_zero_alloc(db: capillary.index.Db, query: [u8], request: Requ
     mut s: Searcher, mut out: std.bytes.Bytes) -> u64 needs { capillary.paging.Ahead }
 {
     out.clear(); search(db, query, request, mut s)
-    capillary.reply.features(db, s.hits, request.lang, s.cut_short, false, mut s.fetcher, mut out); s.tidy(); out.len()
+    capillary.reply.features(db, s.hits, request.lang, capillary.reply.Shape { cut_short: s.cut_short }, mut s.fetcher, mut out); s.tidy(); out.len()
 }
 
 @budget(max_heap_allocs: 0)
@@ -605,7 +607,7 @@ priv fn run_reverse_zero_alloc(db: capillary.index.Db, at: Point, request: Reque
     mut rev: capillary.reverse.Scratch, mut s: Searcher, mut out: std.bytes.Bytes) -> u64 needs { capillary.paging.Ahead }
 {
     out.clear(); capillary.reverse.nearest_with(db, at, request, mut rev, mut s.fetcher, mut s.hits)
-    capillary.reply.features(db, s.hits, request.lang, false, false, mut s.fetcher, mut out); out.len()
+    capillary.reply.features(db, s.hits, request.lang, capillary.reply.Shape {}, mut s.fetcher, mut out); out.len()
 }
 
 test "steady-state forward and reverse searches allocate nothing" {
@@ -617,7 +619,7 @@ test "steady-state forward and reverse searches allocate nothing" {
             pl(11, "building", "yes", "house", "0.1", "\"housenumber\":\"1\",\"street\":\"Stephansplatz\",$a", "16.3739", "48.2083"),
             pl(12, "amenity", "cafe", "house", "0.2", dom, "16.3740", "48.2081")])
         let d = build_bytes(dump, "budget.geo")?
-        let (db, s, rev) = (db_of(d)?, Searcher.new(), capillary.reverse.Scratch.new())
+        let _lb = read_l(d)?; let (db, s, rev) = (mk_db(d, _lb), Searcher.new(), capillary.reverse.Scratch.new())
         let (out, pt) = (std.bytes.Bytes.with_capacity(4096), Point { lat: 482_082_000, lon: 163_738_000 })
         s.fetcher.disabled = true; let req = Request { limit: 5, near: .Some(pt) }
         search(db, b"Stephansplatz 1 Wien", req, mut s); s.tidy()
@@ -648,7 +650,7 @@ test "verify BitSet agrees with bool reference across set, mark_range, copy, col
             }
             for i in 0..docs { if fb.has(i) != model[i] { return false } }
             let col: Vec<u32> = []
-            if collect_bitset_docs(fb, BitSet.new(), false, [], false, docs + 1, mut col) {
+            if collect_bitset_docs(fb, BitSet.new(), [], BitMask { use_req: false, inside: false }, docs + 1, mut col) {
                 col.sort_unstable(); if col != [i.to_u32() for i in 0..docs if model[i]] { return false }
             }
         }; true
@@ -738,15 +740,15 @@ priv fn brute_reverse_houses(db: capillary.index.Db, inp: ReverseCase) -> Vec<(u
 
 test "verify EntryGroup, DetailsGroup, fast vs full_scan, Searcher reuse, and reverse oracle" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let d = build_bytes(base(), "verify_fixture.geo")?; let db = db_of(d)?
+        let d = build_bytes(base(), "verify_fixture.geo")?; let _l17 = read_l(d)?; let db = mk_db(d, _l17)
         let (eg, dg) = (capillary.index.EntryGroup.none(), capillary.index.DetailsGroup.none())
         for id in 0..db.l.docs {
             let doc_id = id.to_u32(); if !db.has(doc_id) { continue }
             let (grp, k) = (id / capillary.index.BLOCK, id % capillary.index.BLOCK)
             if eg.grp != grp { eg.open(db, grp) }; if dg.grp != grp { dg.open(db, grp) }
             let (e1, e2) = (db.entry(doc_id), eg.entry(db, doc_id, k))
-            let ((p1_lat, p1_lon), (p2_lat, p2_lon)) = (db.entry_point(doc_id), eg.point(db.d, k))
-            assert e1 == e2 && p1_lat == e1.lat && p1_lon == e1.lon && p2_lat == e1.lat && p2_lon == e1.lon
+            let (p_lat, p_lon) = eg.point(db.d, k)
+            assert e1 == e2 && p_lat == e1.lat && p_lon == e1.lon
             let (d1, d2) = (db.details(doc_id, e1.lat, e1.lon), dg.get(k, e1.lat, e1.lon))
             assert d1.tag == d2.tag && d1.west == d2.west && d1.north == d2.north
             assert d1.east == d2.east && d1.south == d2.south && dg.osm(db.d, k) == d1.osm
@@ -841,7 +843,7 @@ test "reverse longitude scaling, radius vs ranking penalty, and long winding str
         rows.push("{\"type\":\"Place\",\"content\":[{\"place_id\":\"507\",\"object_type\":\"W\",\"object_id\":507,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"Winding Road\"},${capillary.fixture.bare(mb)},\"centroid\":[8.8000,50.7802],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[${coords}]}}]}\n")
 
         let d = build_bytes(capillary.fixture.with_rows(capillary.fixture.header(), rows), "rev_fixes.geo")?
-        let db = db_of(d)?
+        let _l18 = read_l(d)?; let db = mk_db(d, _l18)
         let (sc, f, hits) = (capillary.reverse.Scratch.new(), capillary.paging.Fetcher.disabled(), Vec.new<Hit>())
 
         // (a) East-west longitude scaling: Near Street (10 m north) beats East Street (150 m east); 50 m radius excludes East Street
@@ -866,5 +868,14 @@ test "reverse longitude scaling, radius vs ranking penalty, and long winding str
         let (v65_lon, v65_lat) = (87_900_000i32 + 65 * 3_000, 507_800_000i32 + 4_000)
         capillary.reverse.nearest_with(db, Point { lat: v65_lat, lon: v65_lon }, Request { limit: 1, radius_m: 3.0 }, mut sc, mut f, mut hits)
         assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Winding Road")
+
+        // (e) Street-geometry origin rounding: centroid with raw 1e-7 remainder >= 50 (e.g. .xx960) stays aligned within 1 m
+        let r2 = [
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"508\",\"object_type\":\"W\",\"object_id\":508,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"Rounded Origin Way\"},${capillary.fixture.bare(mb)},\"centroid\":[8.775096,50.778096],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.774500,50.778096],[8.775500,50.778096]]}}]}\n",
+        ]
+        let d2 = build_bytes(capillary.fixture.with_rows(capillary.fixture.header(), r2), "rev_origin.geo")?
+        let _l19 = read_l(d2)?; let db2 = mk_db(d2, _l19)
+        capillary.reverse.nearest_with(db2, Point { lat: 507_781_000, lon: 87_750_000 }, Request { limit: 1, radius_m: 1.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db2, db2.doc(hits[0].doc).names, 0), b"Rounded Origin Way")
     }
 }

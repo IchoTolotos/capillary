@@ -19,9 +19,7 @@ pub const HEAVY: u64 = 262_144
 @inline priv fn word_of(d: [u8], span: capillary.index.Span, i: u64) -> u32 { std.bytes.load_u32_le(d, span.at + i * 4) }
 @inline priv fn long_of(d: [u8], span: capillary.index.Span, i: u64) -> u64 { std.bytes.load_u64_le(d, span.at + i * 8) }
 @inline priv fn sum_of(d: [u8], p: Part, term: u64, which: u64) -> u32 { word_of(d, p.spans[P_TERM_SUMS], term * SUM_WORDS + which) }
-priv fn first_where(n: u64, high: u64 -> bool) -> u64 {
-    let (lo, hi): (u64, u64) = (0, n); while lo < hi { let mid = (lo + hi) >> 1; if high(mid) { hi = mid } else { lo = mid + 1 } }; lo
-}
+
 priv fn each(work: Vec<Work>, f: |Work| -> Option<std.sys.IoError> from {}) needs { std.tasks.Tasks } fails { std.sys.IoError } {
     for bad in move std.tasks.par_map_dynamic(work, 1, f) { if move bad is .Some(e) { fail move e } }
 }
@@ -56,9 +54,9 @@ pub fn write_rest(mut w: Writer, mut parts: Vec<Part>, move ledger: Ledger, date
     w.section_u32(capillary.index.HOUSES_AT, houses_at)?; w.section_bytes(capillary.index.STRINGS, texts)?
     w.begin(capillary.index.OWN_STREETS)?; for p in parts { for x in p.own { w.u32(x.0)?; w.u32(x.1)? } }
     w.end(capillary.index.OWN_STREETS)?; put_standings(mut w, parts, maps, docs)?; join_numbers(mut w, parts, maps)?
-    let once = put_cells(mut w, parts, maps, P_HOUSE_CELLS, capillary.index.CELL_GUIDE, capillary.index.CELLS, true)?
-    let _ = put_cells(mut w, parts, maps, P_DOC_CELLS, capillary.index.DOC_CELL_GUIDE, capillary.index.DOC_CELLS, true)?
-    let _ = put_cells(mut w, parts, maps, P_STREET_CELLS, capillary.index.STREET_CELL_GUIDE, capillary.index.STREET_CELLS, false)?
+    let once = put_cells(mut w, parts, maps, P_HOUSE_CELLS, .Houses)?
+    let _ = put_cells(mut w, parts, maps, P_DOC_CELLS, .Places)?
+    let _ = put_cells(mut w, parts, maps, P_STREET_CELLS, .Streets)?
     put_street_geom(mut w, parts, maps)?; say("sorted the grids (${seconds(clock)} s)")
 
     let terms = join_terms(mut parts, maps, move all); say("${terms.len()} terms (${seconds(clock)} s)")
@@ -185,8 +183,9 @@ priv fn cell_cuts(mut sample: Vec<u64>, end: u64) -> Vec<u64> {
     cuts.push(end); cuts
 }
 priv fn put_cells(
-    mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>, p_section: u64, guide_section: u64, section: u64, fine: bool,
+    mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>, p_section: u64, grid: capillary.index.Grid,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (guide_section, section, fine) = (grid.guide(), grid.data(), grid.is_fine())
     let (runs, sample): (Vec<Source>, Vec<u64>) = ([], [])
     for p in 0..parts.len() {
         let (cr, base) = (cell_runs(parts[p], p_section), if p_section == P_HOUSE_CELLS { parts[p].house } else { parts[p].doc })
@@ -206,8 +205,8 @@ priv fn put_cells(
                 let all: Vec<(u64, u32)> = []
                 for r in runs {
                     let (words, nb) = (cell_runs(parts[r.part], p_section).guide.view_of(), (r.last - r.first) / 2)
-                    let first = first_where(nb) { k => words[r.first + k * 2] > cuts[s] }
-                    let last = first_where(nb) { k => words[r.first + k * 2] >= cuts[s + 1] }
+                    let first = capillary.index.lower_bound(0, nb) { k => words[r.first + k * 2] <= cuts[s] }
+                    let last = capillary.index.lower_bound(0, nb) { k => words[r.first + k * 2] < cuts[s + 1] }
                     for k in std.num.max(first, 1) - 1..last {
                         capillary.index.unpack_fine_cells_pairs(maps[r.part].view_of(), r.at, words[r.first + k * 2],
                             words[r.first + k * 2 + 1], cuts[s], cuts[s + 1], r.base.to_u32(), mut all)
@@ -311,7 +310,7 @@ priv fn beginnings(terms: Terms) -> Vec<Beginning> {
             let t = r.0
             while t < r.1 {
                 let text = terms.at(t); if text.len() < len { t += 1; continue }
-                let end = t + first_where(r.1 - t) { i => !std.bytes.starts_with(terms.at(t + i), text[0..len]) }
+                let end = t + capillary.index.lower_bound(0, r.1 - t) { i => std.bytes.starts_with(terms.at(t + i), text[0..len]) }
                 if (tp[end] - tp[t]).to_u64() > HEAVY {
                     out.push(Beginning { hash: capillary.text.hash(text[0..len]), from: t, to: end }); next.push((t, end))
                 }

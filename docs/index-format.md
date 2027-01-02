@@ -102,7 +102,7 @@ The rest stays on the disk (or mapped in RAM, with `FAMOUS_BLOOM` and `TERM_BLOO
 | `CELLS`, `DOC_CELLS` | bundles of 32 cells | Houses (`CELLS`) and non-street POIs (`DOC_CELLS`) by fine grid cell (~55 × 37 m) |
 | `NUMBER_AT` | u32 | Byte offsets into `NUMBER_DOCS` for 16,384 lists, followed by the end offset |
 | `NUMBER_DOCS` | variable | Increasing entry IDs per number, stored as unsigned base-128 gaps from zero, low seven bits first |
-| `STREET_DOCS`, `STREET_GEOM_AT`, `STREET_GEOM` | u32, u64, varint | Sorted doc IDs of streets with polyline geometry, byte offsets, and `1e-5` deg delta-varint polylines for accurate reverse geocoding |
+| `STREET_DOCS`, `STREET_GEOM_AT`, `STREET_GEOM` | u32, u64, varint | Sorted doc IDs of streets with polyline geometry, byte offsets, and `1e-5` deg delta-varint polylines relative to each street's rounded quantized entry coordinate |
 | `STANDING_RAW` | u64 | Flat 64-bit standing and 30-bit double-Bloom word marks per entry (1-cycle load, zero bit-unpacking) |
 | `FAMOUS_BLOOM`, `FAMOUS_TYPOS` | Bloom, u64 | Cache-line-blocked `sketch.Bloom` and sorted `(hash32 << 32) \| term` table for famous-term typo fast-path |
 | `TERM_BLOOM` | Bloom | Cache-line-blocked `sketch.Bloom` of all exact terms in `TERMS` to skip disk lookups for unknown words |

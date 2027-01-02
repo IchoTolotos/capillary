@@ -28,7 +28,7 @@ priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std
         let .Ok(p) = try capillary.params.read(opts, capillary.params.Ask.Typing) else {
             std.sys.Stdio.eprintln("query: wrong parameters: $query"); continue }
         let start = std.perf.now_ns(); capillary.search.search(db, bytes[0..cut], p.request, mut s)
-        ans.clear(); capillary.reply.features(db, s.hits, p.request.lang, s.cut_short, true, mut s.fetcher, mut ans)
+        ans.clear(); capillary.reply.features(db, s.hits, p.request.lang, capillary.reply.Shape { cut_short: s.cut_short, sure: true }, mut s.fetcher, mut ans)
         let us = (std.perf.now_ns() - start) / 1000; let tail = if s.cut_short { ", cut short" } else { "" }
         out.clear(); out.push_str("== $query  ($us us, ${s.looked_at} looked at, ${s.fetcher.asked} asked$tail)\n")
         for h in s.hits {

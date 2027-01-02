@@ -24,7 +24,8 @@ priv fn packed(docs: Vec<u32>) -> Vec<u32> {
     spans[capillary.index.POSTINGS] = capillary.index.Span { at: blocks.bytes.len(), len: blocks.data.len() }
     let file = std.bytes.Bytes.new(); file.push_bytes(blocks.bytes); file.push_bytes(blocks.data)
     let d = file.view_of()
-    let db = capillary.index.Db { d, l: capillary.index.Layout { spans, docs: 0, terms: 0, houses: 0, term_bits: 0, beginnings: 0 } }
+    let layout = capillary.index.Layout { spans, docs: 0, terms: 0, houses: 0, term_bits: 0, beginnings: 0 }
+    let db = capillary.index.Db { d, l: layout }
     let (out, block): (Vec<u32>, [u32; 64]) = ([], [0u32; 64])
     for i in 0..docs.len() {
         if i % 64 == 0 { db.unpack(i / 64, mut block); assert db.block_first(i / 64) == docs[i] }
@@ -60,7 +61,7 @@ test "every entry finds its area and its houses" {
             dump.push(capillary.fixture.abroad(hp, "dk"))
         }
         let report = build_from_text(std.bytes.of_str(dump), "test.geo")?; let d = std.sys.Fs.read("test.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let l = capillary.index.read_layout(d)?; let db = capillary.index.Db { d, l }
         let (places, entries, houses): (u64, u64, u64) = (0, 0, 0)
         for id in 0..db.l.docs {
             if !db.has(id.to_u32()) { continue }
@@ -109,7 +110,7 @@ priv fn perm_sig(dump: str) -> Vec<str> needs { std.tasks.Tasks } {
     let out: Vec<str> = []
     provide { std.sys.MemFs, std.sys.Stdio.Null, capillary.paging.Ahead.Off } {
         let d_opt: Option<Vec<u8>> = try capillary.fixture.build_bytes(dump, "perm.geo"); let .Some(d) = d_opt else { return out }
-        let .Ok(db) = try capillary.fixture.db_of(d) else { return out }
+        let .Ok(l) = try capillary.index.read_layout(d) else { return out }; let db = capillary.index.Db { d, l }
         let s = capillary.search.Searcher.new()
         for q in qs {
             capillary.search.search(db, std.bytes.of_str(q), capillary.search.Request { limit: 3 }, mut s)

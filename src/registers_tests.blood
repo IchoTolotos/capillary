@@ -45,7 +45,7 @@ test "a register adds what the map lacks, corrects postcodes and repeats nothing
         let dump = std.bytes.of_str(map)
         let before = capillary.build.build_from_text(dump, "before.geo")?
         assert capillary.build.build_with_addresses(dump, "test.geo", "addresses")?.houses == before.houses + 3
-        let d = std.sys.Fs.read("test.geo")?; let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        let d = std.sys.Fs.read("test.geo")?; let l = capillary.index.read_layout(d)?; let db = capillary.index.Db { d, l }
         let seen = [fmt_house(db, h) for h in 0..db.l.houses.to_u32()]
         for x in [
             "$k 6, 35043 Marburg, Cappel", "$k 6 a, 35043 Marburg, Cappel", "$k 8, 35043 Marburg, Cappel",
@@ -105,7 +105,7 @@ priv fn perm_houses(dump: [u8], rows: [str], order: [u64]) -> Vec<str> needs { s
         let _ = try std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t${rows.len()}\n"))
         let ok_opt: Option<capillary.build.Report> = try capillary.build.build_with_addresses(dump, "perm.geo", "addresses"); let .Some(_) = ok_opt else { return out }
         let .Ok(d) = try std.sys.Fs.read("perm.geo") else { return out }
-        let .Ok(db) = try capillary.fixture.db_of(d) else { return out }
+        let .Ok(l) = try capillary.index.read_layout(d) else { return out }; let db = capillary.index.Db { d, l }
         for h in 0..db.l.houses.to_u32() { out.push(fmt_house(db, h)) }
         out.sort_unstable()
     }

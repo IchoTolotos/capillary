@@ -299,15 +299,15 @@ priv fn read_parts(
                 read_header(chunk.text, mut countries, mut out.date)?
                 if out.date.is_empty() { fail BadDump { why: "the input does not start with the header of a dump" } }
             }
-            let found: Vec<Option<capillary.dump.Rows>> = []
+            let found: Vec<ParsedItem> = []
             for result in move std.mem.replace(mut chunk.found, []) {
                 let .Some(more) = move result else { fail BadDump { why: "the dump holds a line that is not valid JSON" } }
-                for x in move more { found.push(.Some(move x)) }
+                for x in move more { found.push(.Part { rows: move x }) }
             }
-            if last { found.push(.None) }; bytes += chunk.text.len(); let _ = empty.send(move chunk)
-            for part in move found {
+            if last { found.push(.End) }; bytes += chunk.text.len(); let _ = empty.send(move chunk)
+            for item in move found {
                 let land = no_land
-                if part is .Some(p) {
+                if item is .Part { rows: p } {
                     if p.mixed_lines > 0 { fail BadDump { why: "a line holds places of several countries" } }
                     other_lines += p.other_lines
                     if other_lines > 2 { fail BadDump { why: "a line is neither a place nor the header" } }
@@ -334,14 +334,14 @@ priv fn read_parts(
                 }
                 loop {
                     let over = bench.open > MOST_WRITTEN || bench.places + rows.counts.places > MOST_PLACES
-                    let next: Option<Done> = if bench.open > 0 && (part is .None || over) { try done.recv() }
+                    let next: Option<Done> = if bench.open > 0 && (item is .End || over) { try done.recv() }
                         else { match done.try_recv() { .Ok(x) => .Some(move x), .Err(_) => .None } }
                     let .Some(result) = move next else { break }
                     for country in move bench.take(move result, mut ledger, mut out.parts)? {
                         let _ = jobs.send(.Finish { country: move country }); threads.push_linear(fork { do_next(jobs, done, file) })
                     }
                 }
-                if move part is .Some(p) { capillary.dump.merge(mut rows, p) }
+                if move item is .Part { rows: p } { capillary.dump.merge(mut rows, p) }
             }
             say("read ${bytes >> 20} MiB, ${out.counts.places} places (${seconds(clock)} s)")
         }
@@ -349,10 +349,11 @@ priv fn read_parts(
     if out.parts.is_empty() { fail BadDump { why: "the dump holds no places in the wanted countries" } }
     out.parts.sort_unstable_by { (a, b) -> Ordering => if a.doc == b.doc { a.docs.cmp(b.docs) } else { a.doc.cmp(b.doc) } }; out
 }
+priv enum ParsedItem { Part { rows: capillary.dump.Rows }, End }
 priv fn split(text: [u8]) -> Vec<capillary.index.Span> {
-    let (out, at): (Vec<capillary.index.Span>, u64) = ([], 0)
+    let (out, at, step): (Vec<capillary.index.Span>, u64, u64) = ([], 0, std.num.max(PART, (text.len() + 15) / 16))
     while at < text.len() {
-        let end = std.num.min(at + PART, text.len()); while end < text.len() && text[end - 1] != '\n' { end += 1 }
+        let end = std.num.min(at + step, text.len()); while end < text.len() && text[end - 1] != '\n' { end += 1 }
         out.push(capillary.index.Span { at, len: end - at }); at = end
     }
     out

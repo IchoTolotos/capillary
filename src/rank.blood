@@ -77,12 +77,13 @@ pub const NO_ANSWER: i64 = 450                 // below this, reject answer
     let (all, hit) = (std.num.max(total, 1), std.num.min(typed + growing, std.num.max(total, 1)))
     NAME_POINTS * hit / all - std.num.min(growing, MOST_MISSING_LETTERS) * MISSING_LETTER_PENALTY * hit / all
 }
-/// Tight upper bound of `name_points` over `growing in 0..=missing` (concave peak near `(30 - typed) / 2`).
+priv const NAME_PEAK: u64 = NAME_POINTS / MISSING_LETTER_PENALTY
+/// Tight upper bound of `name_points` over `growing in 0..=missing` (concave peak near `(NAME_PEAK - typed) / 2`).
 @inline @overflow(wrap) pub fn most_name_points(typed: u64, missing: u64, total: u64) -> u64 {
     let (cap, most) = (std.num.min(missing, MOST_MISSING_LETTERS), name_points(typed, missing, total))
     most = std.num.max(most, std.num.max(name_points(typed, 0, total), name_points(typed, cap, total)))
-    if cap > 0 && typed < 30 {
-        let peak = std.num.min((30 - typed) / 2, cap)
+    if cap > 0 && typed < NAME_PEAK {
+        let peak = std.num.min((NAME_PEAK - typed) / 2, cap)
         for g in peak.saturating_sub(1)..std.num.min(peak + 2, cap + 1) { most = std.num.max(most, name_points(typed, g, total)) }
     }
     most
