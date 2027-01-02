@@ -1,50 +1,31 @@
-/// Asks the system to load parts of the index file in the background, many at once.
-///
-/// A disk answers 32 reads almost as fast as one. So a search first says everything it will need next, and
-/// only then reads it: from the mapped file as always, which waits for a part that is still on its way.
+/// Asynchronous read-ahead hints (`madvise(MADV_WILLNEED)`) for mapped index files.
 namespace capillary.paging
 
-pub shareable extern service Paging {
-    fn madvise(@ptr memory: [u8], bytes: u64, advice: i32) -> i32 = "madvise";
-}
-
-/// Starts loading whole pages of a mapped file and returns at once.
+pub shareable extern service Paging { fn madvise(@ptr memory: [u8], bytes: u64, advice: i32) -> i32 = "madvise"; }
 pub shareable service Ahead { fn load(pages: [u8]) }
-
-pub layer Ahead.Live: Ahead needs { Paging } {
-    fn load(pages: [u8]) { let _ = Paging.madvise(pages, pages.len(), WILL_NEED) }
-}
-
-/// For an index that is in memory anyway, like in the tests.
+pub layer Ahead.Live: Ahead needs { Paging } { fn load(pages: [u8]) { let _ = Paging.madvise(pages, pages.len(), 3) } }
 pub layer Ahead.Off: Ahead { fn load(_pages: [u8]) {} }
 
-priv const WILL_NEED: i32 = 3
 priv const PAGE: u64 = 4096
 priv const PIECE: u64 = 32
-/// Pages asked for a moment ago need no second request.
-priv const MOMENT_NS: u64 = 1_000_000_000
+priv const MOMENT_NS: u64 = 60_000_000_000
 
-/// `recent` has a bit for every page of the file. When `warm` is true (index fits in RAM and is already resident),
-/// `madvise` readahead is skipped to avoid unnecessary kernel `mmap_lock` contention.
-pub struct Fetcher { priv recent: Vec<u64>, priv since: u64, pub asked: u64, pub warm: bool }
+pub struct Fetcher { priv recent: Vec<u64> = [], priv since: u64 = 0, pub asked: u64 = 0, pub disabled: bool = false }
 
-pub fn Fetcher.new() -> Fetcher { Fetcher { recent: [], since: 0, asked: 0, warm: false } }
+pub fn Fetcher.new() -> Fetcher { Fetcher {} }
+pub fn Fetcher.disabled() -> Fetcher { Fetcher { disabled: true } }
+pub fn Fetcher.disable(mut f: Fetcher) { f.disabled = true; if !f.recent.is_empty() { f.recent = [] } }
 
-/// Call this once per search.
 pub fn Fetcher.begin(mut f: Fetcher, now: u64) {
     f.asked = 0
-    if f.warm {
-        if !f.recent.is_empty() { f.recent = [] }
-        return
-    }
+    if f.disabled { if !f.recent.is_empty() { f.recent = [] }; return }
     if now - f.since < MOMENT_NS { return }
     f.since = now
     for i in 0..f.recent.len() { f.recent[i] = 0 }
 }
 
-/// Loads `len` bytes of the file from `at`. It is only a hint, so an error does no harm: the read itself then waits.
 pub fn Fetcher.fetch(mut f: Fetcher, d: [u8], at: u64, len: u64) needs { Ahead } {
-    if f.warm || len == 0 || at >= d.len() { return }
+    if f.disabled || len == 0 || at >= d.len() { return }
     let first = at / PAGE
     let end = std.num.min((std.num.min(at + len, d.len()) + PAGE - 1) / PAGE, d.len() / PAGE)
     if first >= end { return }
@@ -52,18 +33,14 @@ pub fn Fetcher.fetch(mut f: Fetcher, d: [u8], at: u64, len: u64) needs { Ahead }
     let known = true
     for p in first..end {
         let bit = 1u64 << (p % 64).to_u32()
-        if f.recent[p / 64] & bit == 0 {
-            known = false
-            f.recent[p / 64] |= bit
-        }
+        if f.recent[p / 64] & bit == 0 { known = false; f.recent[p / 64] |= bit }
     }
     if known { return }
     f.asked += 1
-    // The system loads only the beginning of a long part, so ask for it in pieces.
-    let at = first
-    while at < end {
-        let to = std.num.min(at + PIECE, end)
-        Ahead.load(d[at * PAGE..to * PAGE])
-        at = to
+    let page = first
+    while page < end {
+        let to = std.num.min(page + PIECE, end)
+        Ahead.load(d[page * PAGE..to * PAGE])
+        page = to
     }
 }

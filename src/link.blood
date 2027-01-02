@@ -1,576 +1,363 @@
-/// The last step of a build: writes everything of the index that goes across countries.
-///
-/// The parts of the countries are read from the disk as needed, so this takes little memory, however large the map is.
+/// Cross-country finalization: merges per-country parts into the global sections of the v14 index.
 namespace capillary.build
 
-pub struct Report {
-    pub docs: u64,
-    pub areas: u64,
-    pub terms: u64,
-    pub postings: u64,
-    pub streets: u64,
-    pub houses: u64,
-    pub bytes: u64,
+@derive(Copy) pub struct Report {
+    pub docs: u64 = 0, pub areas: u64 = 0, pub terms: u64 = 0, pub postings: u64 = 0,
+    pub streets: u64 = 0, pub houses: u64 = 0, pub bytes: u64 = 0,
 }
+@derive(Copy) priv struct Work { part: u64, from: u64, to: u64 }
+@derive(Copy, std.SoA) priv struct TermSums { postings: u32, ranges: u32, beside: u32, inside: u32, best: u32 }
+priv struct Terms { all: capillary.intern.Interner, order: Vec<u32>, sums: TermSums.SoA }
+@inline priv fn Terms.at(t: Terms, i: u64) -> [u8] { t.all.at(t.order[i]) }
+priv fn Terms.len(t: Terms) -> u64 { t.order.len() }
 
-/// Part `part` from item `from` to `to`; a piece of work for one thread.
-@derive(Copy)
-priv struct Work { part: u64, from: u64, to: u64 }
+priv const STRETCHES: u64 = 256; priv const BUNDLES_AT_ONCE: u64 = 1024; priv const TOGETHER: u64 = 16 << 20
+priv const TYPO_ROUNDS: u64 = 4; priv const TYPO_STRETCHES: u64 = 16; priv const CELL_BITS: u32 = capillary.index.CELL_NUMBER_BITS
+priv const PAGE: u64 = capillary.index.PAGE; priv const BLOCK_SIZE: u64 = capillary.index.BLOCK_SIZE
+pub const HEAVY: u64 = 262_144
 
-@inline
-priv fn word_of(d: [u8], span: capillary.index.Span, i: u64) -> u32 { std.bytes.load_u32_le(d, span.at + i * 4) }
+@inline priv fn word_of(d: [u8], span: capillary.index.Span, i: u64) -> u32 { std.bytes.load_u32_le(d, span.at + i * 4) }
+@inline priv fn long_of(d: [u8], span: capillary.index.Span, i: u64) -> u64 { std.bytes.load_u64_le(d, span.at + i * 8) }
+@inline priv fn sum_of(d: [u8], p: Part, term: u64, which: u64) -> u32 { word_of(d, p.spans[P_TERM_SUMS], term * SUM_WORDS + which) }
 
-@inline
-priv fn long_of(d: [u8], span: capillary.index.Span, i: u64) -> u64 { std.bytes.load_u64_le(d, span.at + i * 8) }
-
-/// One of the numbers of a term of a part.
-@inline
-priv fn sum_of(d: [u8], part: Part, term: u64, which: u64) -> u32 { word_of(d, part.spans[P_TERM_SUMS], term * SUM_WORDS + which) }
-
-/// First number in `0..n` for which `high` holds.
-priv fn first_where(n: u64, high: u64 -> bool) -> u64 {
-    let lo: u64 = 0
-    let hi = n
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if high(mid) { hi = mid } else { lo = mid + 1 }
-    }
-    lo
-}
-
-/// Runs every piece of work on some thread and fails with the first error.
 priv fn each(work: Vec<Work>, f: |Work| -> Option<std.sys.IoError> from {}) needs { std.tasks.Tasks } fails { std.sys.IoError } {
     for bad in move std.tasks.par_map_dynamic(work, 1, f) { if move bad is .Some(e) { fail move e } }
 }
-
 priv fn pieces(n: u64, size: u64) -> Vec<Work> { [Work { part: 0, from: x.0, to: x.1 } for x in stretches(n, size)] }
-
-priv fn put_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> Option<std.sys.IoError> needs { std.sys.Fs } {
-    match try std.sys.Fs.write_at(fd, at, bytes) {
-        .Ok(_) => .None,
-        .Err(e) => .Some(move e),
-    }
-}
-
-/// All terms of the index. `order` has them by the alphabet, and so do the numbers of each, summed up over the terms before.
-priv struct Terms { all: capillary.intern.Interner, order: Vec<u32>, postings: Vec<u32>, ranges: Vec<u32>, beside: Vec<u32>, inside: Vec<u32>, best: Vec<u32> }
-
-@inline
-priv fn Terms.at(t: Terms, i: u64) -> [u8] { t.all.at(t.order[i]) }
-
-priv fn Terms.len(t: Terms) -> u64 { t.order.len() }
-
-/// Writes all that is missing of an index in which every country has its entries and houses. `parts` in the order of the entries.
-pub fn write_rest(mut w: Writer, mut parts: Vec<Part>, move ledger: Ledger, date: [u8], clock: u64) -> Report
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError }
-{
-    let maps = Vec.new_linear<std.ReadMap>()
-    defer { Vec.drain_with(move maps) { move m => m.close() ?? () } }
-    for p in parts { maps.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(p.path))?) }
-    let Ledger { terms: all, texts, at, docs, areas, houses, groups, first_house, houses_at, .. } = move ledger
-    w.at = at
-
-    w.begin(capillary.index.COUNTRIES)?
-    for p in parts {
-        if p.docs == 0 { continue }
-        w.u32(((('a' + (p.land / 26).to_u8()).to_u32()) << 8) | ('a' + (p.land % 26).to_u8()).to_u32())?
-        for x in [p.doc, p.doc + p.docs, p.house, p.house + p.houses, p.house_blocks] { w.u32(x.to_u32())? }
-        w.u64(p.houses_at)?
-    }
-    w.end(capillary.index.COUNTRIES)?
-    w.begin(capillary.index.ENTRIES_AT)?
-    for x in groups { w.u64(x)? }
-    w.end(capillary.index.ENTRIES_AT)?
-    w.begin(capillary.index.FIRST_HOUSE)?
-    for x in first_house { w.u32(x)? }
-    w.u32(houses.to_u32())?
-    w.end(capillary.index.FIRST_HOUSE)?
-    w.begin(capillary.index.HOUSES_AT)?
-    for x in houses_at { w.u32(x)? }
-    w.end(capillary.index.HOUSES_AT)?
-    w.begin(capillary.index.STRINGS)?
-    w.bytes(texts)?
-    w.end(capillary.index.STRINGS)?
-    w.begin(capillary.index.OWN_STREETS)?
-    for p in parts {
-        for x in p.own {
-            w.u32(x.0)?
-            w.u32(x.1)?
-        }
-    }
-    w.end(capillary.index.OWN_STREETS)?
-    put_standings(mut w, parts, maps, docs)?
-    join_numbers(mut w, parts, maps)?
-    let once = put_cells(mut w, sources(parts, P_HOUSE_CELLS) { p => p.house_cells }, parts, maps, capillary.index.CELL_GUIDE, capillary.index.CELLS)?
-    let _ = put_cells(mut w, sources(parts, P_DOC_CELLS) { p => p.doc_cells }, parts, maps, capillary.index.DOC_CELL_GUIDE, capillary.index.DOC_CELLS)?
-    say("sorted the grids (${seconds(clock)} s)")
-
-    let terms = join_terms(mut parts, maps, move all)
-    say("${terms.len()} terms (${seconds(clock)} s)")
-    // The numbers of terms in the entries are those of the ledger. This leads from there to the alphabet.
-    let rank: Vec<u32> = Vec.filled(terms.len(), 0u32)
-    for i in 0..terms.len() { rank[terms.order[i].to_u64()] = i.to_u32() }
-    w.begin(capillary.index.RANKS)?
-    for x in rank { w.u32(x)? }
-    w.end(capillary.index.RANKS)?
-    let _ = move rank
-    join_ranges(mut w, parts, maps, terms)?
-    let postings = terms.postings[terms.len()].to_u64()
-    let first_beside = join_postings(mut w, parts, maps, terms)?
-    for t in 0..terms.beside.len() { terms.beside[t] += first_beside }
-    say("$postings postings, $first_beside with common beginnings, ${terms.beside[terms.len()]} with those by street (${seconds(clock)} s)")
-    put_terms(mut w, terms)?
-    put_typos(mut w, terms)?
-    say("typos (${seconds(clock)} s)")
-
-    while (w.at + w.pending.len()) % 8 != 0 { w.pending.push_byte(0) }
-    w.u64(capillary.index.MAGIC)?
-    // The header goes last: a file without it is not an index.
-    w.drain(true)?
-    let head = std.bytes.Bytes.zeroed(capillary.index.HEADER)
-    head.put_u64_le(0, capillary.index.MAGIC)
-    head.put_u32_le(8, capillary.index.VERSION)
-    head.put_u64_le(16, w.at)
-    head.put_u64_le(capillary.index.HOUSES_TOTAL_AT, once)
-    for i in 0..capillary.index.SECTIONS {
-        head.put_u64_le(64 + i * 16, w.spans[i].at)
-        head.put_u64_le(72 + i * 16, w.spans[i].len)
-    }
-    let n = std.num.min(date.len(), 64)
-    head.put_u32_le(capillary.index.DATE_AT, n.to_u32())
-    head.copy_from_slice(capillary.index.DATE_AT + 4, date, 0, n)
-    let written = std.sys.Fs.write_at(w.fd, 0, head)?
-    assert written == head.len()
-    std.sys.Fs.sync(w.fd, std.os.SyncMode.Stable)?
-
-    let report = Report { docs: 0, areas, terms: terms.len(), postings, streets: 0, houses: 0, bytes: w.at }
-    for p in parts {
-        report.docs += p.docs
-        report.streets += p.streets
-        report.houses += p.counts.houses
-    }
-    report
-}
-
-/// Splits `n` items of every part into pieces of `size`.
 priv fn pieces_of(parts: Vec<Part>, size: u64, n: Part -> u64) -> Vec<Work> {
     let out: Vec<Work> = []
-    for p in 0..parts.len() { for x in stretches(n(parts[p]), size) { out.push(Work { part: p, from: x.0, to: x.1 }) } }
-    out
+    for p in 0..parts.len() { for x in stretches(n(parts[p]), size) { out.push(Work { part: p, from: x.0, to: x.1 }) } }; out
+}
+priv fn put_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    match try std.sys.Fs.write_at(fd, at, bytes) { .Ok(_) => .None, .Err(e) => .Some(move e) }
 }
 
-/// The alphabet is split into so many stretches, which many threads put in order at once.
-priv const STRETCHES: u64 = 256
+/// Writes all cross-country sections of an index whose per-country entries and houses are already written.
+pub fn write_rest(mut w: Writer, mut parts: Vec<Part>, move ledger: Ledger, date: [u8], name_term_bytes: u64, clock: u64) -> Report
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let maps = Vec.new_linear<std.ReadMap>(); defer { Vec.drain_with(move maps) { move m => m.close() ?? () } }
+    for p in parts { maps.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(p.path))?) }
+    let Ledger { terms: all, texts, at, docs, areas, houses, groups, first_house, houses_at, .. } = move ledger; w.at = at
 
-/// A term with its first eight letters as a number that sorts the same way.
-@derive(Copy)
-priv struct TermKey { head: u64, id: u32 }
+    let country_rows = std.bytes.Bytes.new()
+    for p in parts {
+        if p.docs == 0 { continue }
+        let code = ((('a' + (p.land / 26).to_u8()).to_u32()) << 8) | ('a' + (p.land % 26).to_u8()).to_u32()
+        capillary.index.CountryRow {
+            code, doc_from: p.doc.to_u32(), doc_to: (p.doc + p.docs).to_u32(), house_from: p.house.to_u32(),
+            house_to: (p.house + p.houses).to_u32(), house_blocks: p.house_blocks.to_u32(), houses_at: p.houses_at,
+        }.write_le(mut country_rows)
+    }
+    w.section_bytes(capillary.index.COUNTRIES, country_rows)?; w.section_u64(capillary.index.ENTRIES_AT, groups)?
+    first_house.push(houses.to_u32()); w.section_u32(capillary.index.FIRST_HOUSE, first_house)?
+    w.section_u32(capillary.index.HOUSES_AT, houses_at)?; w.section_bytes(capillary.index.STRINGS, texts)?
+    w.begin(capillary.index.OWN_STREETS)?; for p in parts { for x in p.own { w.u32(x.0)?; w.u32(x.1)? } }
+    w.end(capillary.index.OWN_STREETS)?; put_standings(mut w, parts, maps, docs)?; join_numbers(mut w, parts, maps)?
+    let once = put_cells(mut w, parts, maps, P_HOUSE_CELLS, .Houses)?
+    let _ = put_cells(mut w, parts, maps, P_DOC_CELLS, .Places)?
+    let _ = put_cells(mut w, parts, maps, P_STREET_CELLS, .Streets)?
+    put_street_geom(mut w, parts, maps)?; say("sorted the grids (${seconds(clock)} s)")
 
+    let terms = join_terms(mut parts, maps, move all); say("${terms.len()} terms (${seconds(clock)} s)")
+    let rb = capillary.index.rank_bytes(terms.len())
+    let (len_shift, rank) = (if rb == 3 { 19u32 } else { 27u32 }, Vec.filled(terms.len(), 0u32))
+    for i in 0..terms.len() { rank[terms.order[i].to_u64()] = i.to_u32() | (std.num.min(terms.at(i).len(), 31).to_u32() << len_shift) }
+    w.begin(capillary.index.RANKS)?
+    if rb == 3 { for x in rank { w.u24(x)? }; w.pending.push_byte(0) } else { for x in rank { w.u32(x)? } }
+    w.end(capillary.index.RANKS)?; let _ = move rank; join_ranges(mut w, parts, maps, terms)?
+    let (postings, first_beside) = (terms.sums.view_of().postings[terms.len()].to_u64(), join_postings(mut w, parts, maps, terms)?)
+    let beside_mut = terms.sums.view_of_mut().beside; for t in 0..beside_mut.len() { beside_mut[t] += first_beside }
+    let total_beside = terms.sums.view_of().beside[terms.len()]
+    say("$postings postings, $first_beside with common beginnings, $total_beside with those by street (${seconds(clock)} s)")
+    put_terms(mut w, terms)?; put_typos(mut w, terms)?; say("typos (${seconds(clock)} s)")
+
+    while (w.at + w.pending.len()) % 8 != 0 { w.pending.push_byte(0) }
+    w.u64(capillary.index.MAGIC)?; w.drain(true)?
+    let head = std.bytes.Bytes.zeroed(capillary.index.HEADER)
+    head.put_u64_le(0, capillary.index.MAGIC); head.put_u32_le(8, capillary.index.VERSION); head.put_u64_le(16, w.at)
+    head.put_u64_le(capillary.index.HOUSES_TOTAL_AT, once); head.set(capillary.index.NAME_TERM_BYTES_AT, name_term_bytes.to_u8())
+    for i in 0..capillary.index.SECTIONS { head.put_u64_le(64 + i * 16, w.spans[i].at); head.put_u64_le(72 + i * 16, w.spans[i].len) }
+    let n = std.num.min(date.len(), 64)
+    head.put_u32_le(capillary.index.DATE_AT, n.to_u32()); head.copy_from_slice(capillary.index.DATE_AT + 4, date, 0, n)
+    assert std.sys.Fs.write_at(w.fd, 0, head)? == head.len(); std.sys.Fs.sync(w.fd, std.os.SyncMode.Stable)?
+    let report = Report { areas, terms: terms.len(), postings, bytes: w.at }
+    for p in parts { report.docs += p.docs; report.streets += p.streets; report.houses += p.counts.houses }; report
+}
+priv fn put_street_geom(mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.begin(capillary.index.STREET_DOCS)?
+    for pi in 0..parts.len() {
+        let (sp, base, d) = (parts[pi].spans[P_STREET_DOCS], parts[pi].doc.to_u32(), maps[pi].view_of())
+        for i in 0..sp.len / 4 { w.u32(word_of(d, sp, i) + base)? }
+    }
+    w.end(capillary.index.STREET_DOCS)?; w.begin(capillary.index.STREET_GEOM_AT)?; let running: u64 = 0
+    for pi in 0..parts.len() {
+        let (sp, d) = (parts[pi].spans[P_STREET_GEOM_AT], maps[pi].view_of()); if sp.len < 8 { continue }
+        for i in 0..sp.len / 8 - 1 { w.u64(running + long_of(d, sp, i))? }; running += parts[pi].spans[P_STREET_GEOM].len
+    }
+    w.u64(running)?; w.end(capillary.index.STREET_GEOM_AT)?; w.begin(capillary.index.STREET_GEOM)?
+    for pi in 0..parts.len() {
+        let sp = parts[pi].spans[P_STREET_GEOM]; if sp.len > 0 { w.bytes(maps[pi].view_of()[sp.at..sp.at + sp.len])? }
+    }
+    w.end(capillary.index.STREET_GEOM)?
+}
+
+@derive(Copy) priv struct TermKey { head: u64, id: u32 }
 priv fn key_of(all: capillary.intern.Interner, id: u32) -> TermKey {
-    let text = all.at(id)
-    let head: u64 = 0
-    for i in 0..8 { head = (head << 8) | if i < text.len() { text[i].to_u64() } else { 0 } }
-    TermKey { head, id }
+    let (text, head) = (all.at(id), 0u64)
+    for i in 0..8 { head = (head << 8) | if i < text.len() { text[i].to_u64() } else { 0 } }; TermKey { head, id }
 }
-
-@inline
-priv fn compare_keys(all: capillary.intern.Interner, a: TermKey, b: TermKey) -> Ordering {
+@inline priv fn compare_keys(all: capillary.intern.Interner, a: TermKey, b: TermKey) -> Ordering {
     if a.head != b.head { a.head.cmp(b.head) } else { std.bytes.cmp(all.at(a.id), all.at(b.id)) }
 }
-
-/// Where stretch `s` of the alphabet begins in a sorted share of the terms.
-priv fn begin_in(all: capillary.intern.Interner, sample: Vec<TermKey>, share: Vec<TermKey>, s: u64) -> u64 {
-    if s == 0 { return 0 }
-    if s == STRETCHES { return share.len() }
-    let cut = sample[s * sample.len() / STRETCHES]
-    first_where(share.len()) { i => compare_keys(all, share[i], cut) != Ordering.Less }
+priv fn sort_keys(all: capillary.intern.Interner, mut keys: Vec<TermKey>) {
+    keys.sort_unstable_by { (a, b) -> Ordering => compare_keys(all, a, b) }
 }
-
-/// Puts all terms into one order and sums up their numbers. The parts get the places of their terms in this order.
-priv fn join_terms(mut parts: Vec<Part>, maps: Vec<std.ReadMap>, move all: capillary.intern.Interner) -> Terms needs { std.tasks.Tasks } {
+priv fn begin_in(all: capillary.intern.Interner, sample: Vec<TermKey>, share: Vec<TermKey>, s: u64) -> u64 {
+    if s == 0 { return 0 } else if s == STRETCHES { return share.len() }
+    let cut = sample[s * sample.len() / STRETCHES]; share.view_of().partition_point { k => compare_keys(all, k, cut) == Ordering.Less }
+}
+priv fn join_terms(mut parts: Vec<Part>, maps: Vec<std.ReadMap>, move all: capillary.intern.Interner) -> Terms
+    needs { std.tasks.Tasks }
+{
     let n = all.len()
-    // Every thread sorts a share of the terms. Then every thread puts a stretch of the alphabet of all shares in order.
     let shares = std.tasks.par_map_dynamic(stretches(n, n / STRETCHES + 1), 1) { x =>
-        let keys: Vec<TermKey> = [key_of(all, i.to_u32()) for i in x.0..x.1]
-        keys.sort_unstable_by { (a: TermKey, b: TermKey) -> Ordering => compare_keys(all, a, b) }
-        keys
+        let keys = [key_of(all, i.to_u32()) for i in x.0..x.1]; sort_keys(all, mut keys); keys
     }
-    let sample: Vec<TermKey> = [key_of(all, (i * (n / (STRETCHES * 32) + 1)).to_u32()) for i in 0..n / (n / (STRETCHES * 32) + 1)]
-    sample.sort_unstable_by { (a: TermKey, b: TermKey) -> Ordering => compare_keys(all, a, b) }
-    let numbers: Vec<u64> = [s for s in 0..STRETCHES]
-    let sorted = std.tasks.par_map_dynamic(numbers, 1) { s =>
+    let step = n / (STRETCHES * 32) + 1
+    let sample = [key_of(all, (i * step).to_u32()) for i in 0..n / step]; sort_keys(all, mut sample)
+    let sorted = std.tasks.par_map_dynamic([s for s in 0..STRETCHES], 1) { s =>
         let keys: Vec<TermKey> = []
         for share in shares { for i in begin_in(all, sample, share, s)..begin_in(all, sample, share, s + 1) { keys.push(share[i]) } }
-        keys.sort_unstable_by { (a: TermKey, b: TermKey) -> Ordering => compare_keys(all, a, b) }
-        keys
+        sort_keys(all, mut keys); keys
     }
-    let order: Vec<u32> = Vec.with_capacity(n)
-    for keys in sorted { for k in keys { order.push(k.id) } }
-    assert order.len() == n
-    let rank: Vec<u32> = Vec.filled(n, 0u32)
-    for i in 0..n { rank[order[i].to_u64()] = i.to_u32() }
-
-    let sums: [Vec<u64>; 4] = [Vec.filled(n + 1, 0u64), Vec.filled(n + 1, 0u64), Vec.filled(n + 1, 0u64), Vec.filled(n + 1, 0u64)]
-    let best: Vec<u32> = Vec.filled(n + 1, 0u32)
+    let order: Vec<u32> = Vec.with_capacity(n); for keys in sorted { for k in keys { order.push(k.id) } }; assert order.len() == n
+    let (rank, sums, best) = (invert_order(order), [Vec.filled(n + 1, 0u64) for _k in 0..4], Vec.filled(n + 1, 0u32))
     for p in 0..parts.len() {
         let d = maps[p].view_of()
         for i in 0..parts[p].terms.len() {
-            let t = rank[parts[p].terms[i].to_u64()].to_u64()
-            parts[p].terms[i] = t.to_u32()
+            let t = rank[parts[p].terms[i].to_u64()].to_u64(); parts[p].terms[i] = t.to_u32()
             for k in 0..4 { sums[k][t + 1] += (sum_of(d, parts[p], i + 1, k) - sum_of(d, parts[p], i, k)).to_u64() }
             best[t] = std.num.max(best[t], sum_of(d, parts[p], i, capillary.index.AT_BEST))
         }
     }
-    for k in 0..4 {
-        for t in 0..n { sums[k][t + 1] += sums[k][t] }
-        assert sums[k][n] < 0xffff_ffff
+    for k in 0..4 { for t in 0..n { sums[k][t + 1] += sums[k][t] }; assert sums[k][n] < 0xffff_ffff }
+    let term_sums = TermSums.SoA.with_capacity(n + 1)
+    for t in 0..n + 1 {
+        term_sums.push(TermSums { postings: sums[capillary.index.AT_POSTINGS][t].to_u32(),
+            ranges: sums[capillary.index.AT_RANGES][t].to_u32(), beside: sums[capillary.index.AT_BESIDE][t].to_u32(),
+            inside: sums[capillary.index.AT_INSIDE][t].to_u32(), best: best[t] })
     }
-    Terms {
-        all, order, best,
-        postings: [x.to_u32() for x in sums[capillary.index.AT_POSTINGS]], ranges: [x.to_u32() for x in sums[capillary.index.AT_RANGES]],
-        beside: [x.to_u32() for x in sums[capillary.index.AT_BESIDE]], inside: [x.to_u32() for x in sums[capillary.index.AT_INSIDE]],
-    }
+    Terms { all, order, sums: term_sums }
 }
-
-/// The standings of all entries, group by group.
-priv fn put_standings(mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>, docs: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let at: Vec<u32> = [0]
-    w.begin(capillary.index.STANDINGS)?
-    let work = pieces_of(parts, 1 << 18) { p => p.docs }
-    let done = std.tasks.par_map_dynamic(work, 1) { x =>
-        let d = maps[x.part].view_of()
-        let out = std.bytes.Bytes.new()
-        let lengths: Vec<u32> = []
-        let list: [u64; 64] = [0u64; 64]
-        let (xs, ys): ([u16; 64], [u16; 64]) = ([0u16; 64], [0u16; 64])
-        let from = x.from
-        while from < x.to {
-            let n = std.num.min(x.to - from, capillary.index.BLOCK)
-            for i in 0..n {
-                let g = glance_at(d, parts[x.part], from + i)
-                list[i] = g.standing
-                xs[i] = g.x
-                ys[i] = g.y
-            }
-            let start = out.len()
-            let bits = capillary.index.Bits.new()
-            capillary.index.pack_standings(list, n, mut bits, mut out)
-            capillary.index.pack_places(xs, ys, n, mut bits, mut out)
-            bits.end(mut out)
-            lengths.push((out.len() - start).to_u32())
-            from += n
-        }
-        (move out, move lengths)
-    }
-    for r in done {
-        for n in r.1 { at.push(at[at.len() - 1] + n) }
-        w.bytes(r.0)?
-    }
-    w.u64(0)?
-    w.end(capillary.index.STANDINGS)?
-    // Every country begins with a new group.
-    assert at.len() == (docs + capillary.index.BLOCK - 1) / capillary.index.BLOCK + 1
-    w.begin(capillary.index.STANDINGS_AT)?
-    for x in at { w.u32(x)? }
-    w.end(capillary.index.STANDINGS_AT)?
-}
-
-/// A sorted run of packed grid cells: its part, where it is in its file, its bundles in the guide of the part, and what its numbers lack.
-@derive(Copy)
-priv struct Source { part: u64, at: u64, first: u64, last: u64, base: u64 }
-
-priv fn sources(parts: Vec<Part>, section: u64, runs: |Part| -> view CellRuns) -> Vec<Source> {
-    let out: Vec<Source> = []
-    for p in 0..parts.len() {
-        let list = runs(parts[p])
-        for r in 0..list.runs.len() - 1 {
-            out.push(Source { part: p, at: parts[p].spans[section].at + list.runs[r].1, first: list.runs[r].0, last: list.runs[r + 1].0, base: if section == P_HOUSE_CELLS { parts[p].house } else { parts[p].doc } })
-        }
-    }
-    out
-}
-
-priv fn guide_of(p: Part, houses: bool) -> [u64] from { p } { if houses { p.house_cells.guide.view_of() } else { p.doc_cells.guide.view_of() } }
-
-/// Puts the runs of all countries in one order and returns how many houses or places they have. The cells of neighbouring countries
-/// lie between each other, so the map is split into stretches of cells, which many threads put in order at once.
-priv fn put_cells(mut w: Writer, runs: Vec<Source>, parts: Vec<Part>, maps: Vec<std.ReadMap>, guide_section: u64, section: u64) -> u64
+priv fn put_standings(mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>, docs: u64)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
 {
-    let houses = section == capillary.index.CELLS
-    let sample: Vec<u64> = []
-    for p in parts { for x in guide_of(p, houses) { sample.push(x >> capillary.index.CELL_NUMBER_BITS) } }
-    sample.sort_u64()
-    // The first cell of every stretch. No cell is split.
-    let cuts: Vec<u64> = [0]
-    let i = BUNDLES_AT_ONCE
-    while i < sample.len() {
-        if sample[i] > cuts[cuts.len() - 1] { cuts.push(sample[i]) }
-        i += BUNDLES_AT_ONCE
-    }
-    cuts.push(1u64 << (64 - capillary.index.CELL_NUMBER_BITS))
-    let guide: Vec<u64> = []
-    let total: u64 = 0
-    let written: u64 = 0
-    w.begin(section)?
-    let from: u64 = 0
-    while from + 1 < cuts.len() {
-        let to = std.num.min(from + 64, cuts.len() - 1)
-        let turn: Vec<u64> = [s for s in from..to]
-        let done = std.tasks.par_map_dynamic(turn, 1) { s =>
-            let all: Vec<u64> = []
-            let some: Vec<u64> = []
-            for r in runs {
-                let words = guide_of(parts[r.part], houses)
-                let n = r.last - r.first
-                // The bundle before the first one that begins in the stretch may reach into it.
-                let first = first_where(n) { k => words[r.first + k] >> capillary.index.CELL_NUMBER_BITS > cuts[s] }
-                let last = first_where(n) { k => words[r.first + k] >> capillary.index.CELL_NUMBER_BITS >= cuts[s + 1] }
-                some.clear()
-                for k in std.num.max(first, 1) - 1..last {
-                    capillary.index.unpack_cells(maps[r.part].view_of(), r.at, words[r.first + k], cuts[s], cuts[s + 1], mut some)
-                }
-                for x in some { all.push(x + r.base) }
-            }
-            all.sort_u64()
-            let bytes = std.bytes.Bytes.new()
-            let mine: Vec<u64> = []
-            capillary.index.pack_cells(all, 0, mut bytes, mut mine)
-            (move bytes, move mine, all.len())
+    let done = std.tasks.par_map_dynamic(pieces_of(parts, 1 << 18) { p => p.docs }, 1) { x =>
+        let (d, places, lengths) = (maps[x.part].view_of(), std.bytes.Bytes.new(), Vec.new<u32>())
+        let (raw, xs, ys, from) = (std.bytes.Bytes.with_capacity((x.to - x.from) * 8), [0u16; 64], [0u16; 64], x.from)
+        while from < x.to {
+            let n = std.num.min(x.to - from, BLOCK)
+            for i in 0..n { let g = glance_at(d, parts[x.part], from + i); raw.push_u64_le(g.standing); xs[i] = g.x; ys[i] = g.y }
+            for _pad in n..BLOCK { raw.push_u64_le(0) }
+            let (start, bits) = (places.len(), capillary.index.Bits.new())
+            capillary.index.pack_places(xs, ys, n, mut bits, mut places); bits.end(mut places)
+            lengths.push((places.len() - start).to_u32()); from += n
         }
-        for x in done {
-            for word in x.1 { guide.push(word + written) }
-            written += x.0.len()
-            assert written < 1 << capillary.index.CELL_NUMBER_BITS
-            total += x.2
-            w.bytes(x.0)?
-        }
-        from = to
+        (move places, move raw, move lengths)
     }
-    w.u64(0)?
-    w.end(section)?
-    w.begin(guide_section)?
-    for word in guide { w.u64(word)? }
-    w.end(guide_section)?
-    total
+    let at: Vec<u32> = [0]; w.begin(capillary.index.PLACES)?
+    for r in done { for n in r.2 { at.push(at[at.len() - 1] + n) }; w.bytes(r.0)? }
+    w.u64(0)?; w.end(capillary.index.PLACES)?
+    assert at.len() == (docs + BLOCK - 1) / BLOCK + 1; w.section_u32(capillary.index.PLACES_AT, at)?
+    w.begin(capillary.index.STANDING_RAW)?; for r in done { w.bytes(r.1)? }; w.end(capillary.index.STANDING_RAW)?
 }
 
-/// So many bundles make about a stretch.
-priv const BUNDLES_AT_ONCE: u64 = 1024
-
-/// For every term the entry ranges of its areas.
+@derive(Copy) priv struct Source { part: u64, at: u64, first: u64, last: u64, base: u64 }
+priv fn cell_runs(p: Part, p_section: u64) -> view CellRuns from { p } {
+    if p_section == P_HOUSE_CELLS { p.house_cells } else if p_section == P_DOC_CELLS { p.doc_cells } else { p.street_cells }
+}
+priv fn cell_cuts(mut sample: Vec<u64>, end: u64) -> Vec<u64> {
+    sample.sort_u64(); let (cuts, i): (Vec<u64>, u64) = ([0], BUNDLES_AT_ONCE)
+    while i < sample.len() { if sample[i] > cuts[cuts.len() - 1] { cuts.push(sample[i]) }; i += BUNDLES_AT_ONCE }
+    cuts.push(end); cuts
+}
+priv fn put_cells(
+    mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>, p_section: u64, grid: capillary.index.Grid,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (guide_section, section, fine) = (grid.guide(), grid.data(), grid.is_fine())
+    let (runs, sample): (Vec<Source>, Vec<u64>) = ([], [])
+    for p in 0..parts.len() {
+        let (cr, base) = (cell_runs(parts[p], p_section), if p_section == P_HOUSE_CELLS { parts[p].house } else { parts[p].doc })
+        let base_at = parts[p].spans[p_section].at
+        for r in 0..cr.runs.len() - 1 {
+            runs.push(Source { part: p, at: base_at + cr.runs[r].1, first: cr.runs[r].0, last: cr.runs[r + 1].0, base })
+        }
+        if fine { for k in 0..cr.guide.len() / 2 { sample.push(cr.guide[k * 2]) } }
+        else { for x in cr.guide { sample.push(x >> CELL_BITS) } }
+    }
+    let cuts = cell_cuts(mut sample, if fine { std.u64.MAX } else { 1u64 << (64 - CELL_BITS.to_u64()) })
+    let (guide, total, written): (Vec<u64>, u64, u64) = ([], 0, 0); w.begin(section)?
+    for chunk in stretches(cuts.len() - 1, 64) {
+        let done = std.tasks.par_map_dynamic([s for s in chunk.0..chunk.1], 1) { s =>
+            let (bytes, mine, count) = (std.bytes.Bytes.new(), Vec.new<u64>(), 0u64)
+            if fine {
+                let all: Vec<(u64, u32)> = []
+                for r in runs {
+                    let (words, nb) = (cell_runs(parts[r.part], p_section).guide.view_of(), (r.last - r.first) / 2)
+                    let first = capillary.index.lower_bound(0, nb) { k => words[r.first + k * 2] <= cuts[s] }
+                    let last = capillary.index.lower_bound(0, nb) { k => words[r.first + k * 2] < cuts[s + 1] }
+                    for k in std.num.max(first, 1) - 1..last {
+                        capillary.index.unpack_fine_cells_pairs(maps[r.part].view_of(), r.at, words[r.first + k * 2],
+                            words[r.first + k * 2 + 1], cuts[s], cuts[s + 1], r.base.to_u32(), mut all)
+                    }
+                }
+                sort_pairs(mut all); capillary.index.pack_fine_cells(all, 0, mut bytes, mut mine); count = all.len()
+            } else {
+                let (all, some): (Vec<u64>, Vec<u64>) = ([], [])
+                for r in runs {
+                    let words = cell_runs(parts[r.part], p_section).guide.view_of()[r.first..r.last]
+                    let first = words.partition_point { x => (x >> CELL_BITS) <= cuts[s] }
+                    let last = words.partition_point { x => (x >> CELL_BITS) < cuts[s + 1] }
+                    some.clear()
+                    for k in std.num.max(first, 1) - 1..last {
+                        capillary.index.unpack_cells(maps[r.part].view_of(), r.at, words[k], cuts[s], cuts[s + 1], mut some)
+                    }
+                    for x in some { all.push(x + r.base) }
+                }
+                all.sort_u64(); capillary.index.pack_cells(all, 0, mut bytes, mut mine); count = all.len()
+            }
+            (move bytes, move mine, count)
+        }
+        for x in done {
+            if fine { for k in 0..x.1.len() / 2 { guide.push(x.1[k * 2]); guide.push(x.1[k * 2 + 1] + written) } }
+            else { for word in x.1 { guide.push(word + written) } }
+            written += x.0.len(); if !fine { assert written < 1 << CELL_BITS }; total += x.2; w.bytes(x.0)?
+        }
+    }
+    w.u64(0)?; w.end(section)?; w.section_u64(guide_section, guide)?; total
+}
 priv fn join_ranges(mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>, terms: Terms)
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
-    let next = terms.ranges.clone()
-    let out: Vec<u32> = Vec.filled(terms.ranges[terms.len()].to_u64() * 2, 0u32)
+    let ranges = terms.sums.view_of().ranges
+    let (next, out) = ([r for r in ranges], Vec.filled(ranges[terms.len()].to_u64() * 2, 0u32))
     for p in 0..parts.len() {
-        let d = maps[p].view_of()
+        let (d, base) = (maps[p].view_of(), parts[p].doc.to_u32())
         for i in 0..parts[p].terms.len() {
             let t = parts[p].terms[i].to_u64()
             for k in sum_of(d, parts[p], i, capillary.index.AT_RANGES)..sum_of(d, parts[p], i + 1, capillary.index.AT_RANGES) {
                 let at = next[t].to_u64() * 2
-                out[at] = parts[p].doc.to_u32() + word_of(d, parts[p].spans[P_RANGES], k.to_u64() * 2)
-                out[at + 1] = parts[p].doc.to_u32() + word_of(d, parts[p].spans[P_RANGES], k.to_u64() * 2 + 1)
-                next[t] += 1
+                out[at] = base + word_of(d, parts[p].spans[P_RANGES], k.to_u64() * 2)
+                out[at + 1] = base + word_of(d, parts[p].spans[P_RANGES], k.to_u64() * 2 + 1); next[t] += 1
             }
         }
     }
-    w.begin(capillary.index.AREA_RANGES)?
-    for x in out { w.u32(x)? }
-    w.end(capillary.index.AREA_RANGES)?
+    w.section_u32(capillary.index.AREA_RANGES, out)?
 }
 
-/// Collects postings and sums up every `BLOCK` of them.
-pub struct Blocks { bytes: std.bytes.Bytes, data: std.bytes.Bytes, data_at: u64, docs: [u32; 64], points: [u16; 64], names: [u8; 64], n: u64, standing: u16, letters: u64, kinds: u32, west: u16, south: u16, east: u16, north: u16 }
-
-pub fn Blocks.new() -> Blocks {
-    Blocks {
-        bytes: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), data_at: 0, docs: [0u32; 64], points: [0u16; 64], names: [0u8; 64],
-        n: 0, standing: 0, letters: 255, kinds: 0, west: 0, south: 0, east: 0, north: 0,
-    }
+pub struct Blocks {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(), data: std.bytes.Bytes = std.bytes.Bytes.new(), data_at: u64 = 0,
+    docs: [u32; 64] = [0u32; 64], points: [u16; 64] = [0u16; 64], names: [u8; 64] = [0u8; 64],
+    n: u64 = 0, standing: u16 = 0, letters: u64 = 255, kinds: u32 = 0, west: u16 = 0, south: u16 = 0, east: u16 = 0, north: u16 = 0,
 }
-
+pub fn Blocks.new() -> Blocks { Blocks {} }
 pub fn Blocks.add(mut b: Blocks, doc: u32, g: Glance, letters: u64) {
-    if b.n == 0 {
-        b.standing = 0
-        b.letters = 255
-        b.kinds = 0
-        b.west = 65_535
-        b.south = 65_535
-        b.east = 0
-        b.north = 0
-    }
-    b.standing = std.num.max(b.standing, (g.standing & 0x7ff).to_u16())
-    b.letters = std.num.min(b.letters, letters)
-    b.kinds |= 1u32 << g.kind.to_u32()
-    b.west = std.num.min(b.west, g.west)
-    b.south = std.num.min(b.south, g.south)
-    b.east = std.num.max(b.east, g.east)
-    b.north = std.num.max(b.north, g.north)
-    b.docs[b.n] = doc
-    b.points[b.n] = (g.standing & 0x7ff).to_u16()
-    b.names[b.n] = letters.to_u8()
-    b.n += 1
-    if b.n == capillary.index.BLOCK { b.close() }
+    if b.n == 0 { b.standing = 0; b.letters = 255; b.kinds = 0; b.west = 65_535; b.south = 65_535; b.east = 0; b.north = 0 }
+    let pts = (g.standing & 0x7ff).to_u16()
+    b.standing = std.num.max(b.standing, pts); b.letters = std.num.min(b.letters, letters); b.kinds |= 1u32 << g.kind.to_u32()
+    b.west = std.num.min(b.west, g.west); b.south = std.num.min(b.south, g.south)
+    b.east = std.num.max(b.east, g.east); b.north = std.num.max(b.north, g.north)
+    b.docs[b.n] = doc; b.points[b.n] = pts; b.names[b.n] = letters.to_u8(); b.n += 1; if b.n == BLOCK { b.close() }
 }
-
 pub fn Blocks.close(mut b: Blocks) {
     if b.n == 0 { return }
-    // In ascending order the distances are enough, in as many bits as the largest needs.
-    let ordered = true
-    let most: u32 = 0
-    let farthest: u32 = 0
+    let (ordered, most, farthest) = (true, 0u32, 0u32)
     for i in 1..b.n {
         most = std.num.max(most, b.docs[i])
         if b.docs[i] <= b.docs[i - 1] { ordered = false } else { farthest = std.num.max(farthest, b.docs[i] - b.docs[i - 1] - 1) }
     }
     let bits = capillary.index.bits_for((if ordered { farthest } else { most }).to_u64() + 1)
     let width = bits.to_u8() | if ordered { 0 } else { capillary.index.RAW }
-    b.bytes.push_u32_le(b.standing.to_u32() | (b.letters.to_u32() << 16) | (width.to_u32() << 24))
-    let hints: [(u32, u32); 64] = [(0u32, 0u32); 64]
-    let (points, letters) = (0u32, 0u32)
+    let (hints, points, letters) = ([(0u32, 0u32); 64], 0u32, 0u32)
     for i in 0..b.n {
-        hints[i] = (capillary.index.points_hint((b.standing - b.points[i]).to_u32()), capillary.index.letters_hint(b.names[i].to_u64() - b.letters))
-        points = std.num.max(points, hints[i].0)
-        letters = std.num.max(letters, hints[i].1)
+        let ph = capillary.index.points_hint((b.standing - b.points[i]).to_u32())
+        let lh = capillary.index.letters_hint(b.names[i].to_u64() - b.letters)
+        hints[i] = (ph, lh); points = std.num.max(points, ph); letters = std.num.max(letters, lh)
     }
-    let (points_bits, letters_bits) = (capillary.index.bits_for(points.to_u64() + 1), capillary.index.bits_for(letters.to_u64() + 1))
+    let (pb, lb) = (capillary.index.bits_for(points.to_u64() + 1), capillary.index.bits_for(letters.to_u64() + 1))
     assert b.kinds < 1 << 16
-    b.bytes.push_u32_le(b.kinds | (points_bits << 16) | (letters_bits << 20))
-    b.bytes.push_u16_le(b.west)
-    b.bytes.push_u16_le(b.south)
-    b.bytes.push_u16_le(b.east)
-    b.bytes.push_u16_le(b.north)
-    b.bytes.push_u32_le(b.docs[0])
-    b.bytes.push_u32_le((b.data_at / 8).to_u32())
-    let from = b.data.len()
-    let packed = capillary.index.Bits.new()
-    // Always as many as in a full block, so that the hints have their place in a short one too.
-    for i in 1..capillary.index.BLOCK {
-        packed.put(mut b.data, if i >= b.n { 0 } else if ordered { (b.docs[i] - b.docs[i - 1] - 1).to_u64() } else { b.docs[i].to_u64() }, bits)
+    capillary.index.BlockWire { head: b.standing.to_u32() | (b.letters.to_u32() << 16) | (width.to_u32() << 24),
+        kinds_bits: b.kinds | (pb << 16) | (lb << 20), west: b.west, south: b.south, east: b.east, north: b.north,
+        first: b.docs[0], data_words: (b.data_at / 8).to_u32() }.write_le(mut b.bytes)
+    let (from, packed) = (b.data.len(), capillary.index.Bits.new())
+    for i in 1..BLOCK {
+        let v = if i >= b.n { 0 } else if ordered { (b.docs[i] - b.docs[i - 1] - 1).to_u64() } else { b.docs[i].to_u64() }
+        packed.put(mut b.data, v, bits)
     }
-    for i in 0..b.n {
-        packed.put(mut b.data, hints[i].0.to_u64(), points_bits)
-        packed.put(mut b.data, hints[i].1.to_u64(), letters_bits)
-    }
-    packed.end(mut b.data)
-    while b.data.len() % 8 != 0 { b.data.push_byte(0) }
-    b.data_at += b.data.len() - from
-    b.n = 0
+    for i in 0..b.n { packed.put(mut b.data, hints[i].0.to_u64(), pb); packed.put(mut b.data, hints[i].1.to_u64(), lb) }
+    packed.end(mut b.data); pad_to(mut b.data, 8); b.data_at += b.data.len() - from; b.n = 0
 }
 
-/// Beginnings with more postings than this get an own list, sorted by entry. That makes "S" as
-/// easy to combine with a town, a country or a point on the map as a whole word.
-pub const HEAVY: u64 = 8_000
-
-/// The terms `from..to`, which begin alike.
-@derive(Copy)
-priv struct Beginning { hash: u64, from: u64, to: u64 }
-
-/// All heavy beginnings, the short ones first.
+@derive(Copy) priv struct Beginning { hash: u64, from: u64, to: u64 }
+priv struct Postings { docs: std.bytes.Bytes, letters: std.bytes.Bytes }
 priv fn beginnings(terms: Terms) -> Vec<Beginning> {
-    let out: Vec<Beginning> = []
-    let within: Vec<(u64, u64)> = [(0, terms.len())]
-    let len: u64 = 1
+    let tp = terms.sums.view_of().postings
+    let (out, within, len): (Vec<Beginning>, Vec<(u64, u64)>, u64) = ([], [(0, terms.len())], 1)
     while !within.is_empty() {
-        // Only a heavy beginning can have a longer one that is heavy.
         let next: Vec<(u64, u64)> = []
         for r in within {
             let t = r.0
             while t < r.1 {
-                let text = terms.at(t)
-                if text.len() < len {
-                    t += 1
-                    continue
-                }
-                let end = t + first_where(r.1 - t) { i => !std.bytes.starts_with(terms.at(t + i), text[0..len]) }
-                if (terms.postings[end] - terms.postings[t]).to_u64() > HEAVY {
-                    out.push(Beginning { hash: capillary.text.hash(text[0..len]), from: t, to: end })
-                    next.push((t, end))
+                let text = terms.at(t); if text.len() < len { t += 1; continue }
+                let end = t + capillary.index.lower_bound(0, r.1 - t) { i => std.bytes.starts_with(terms.at(t + i), text[0..len]) }
+                if (tp[end] - tp[t]).to_u64() > HEAVY {
+                    out.push(Beginning { hash: capillary.text.hash(text[0..len]), from: t, to: end }); next.push((t, end))
                 }
                 t = end
             }
         }
-        within = move next
-        len += 1
+        within = move next; len += 1
     }
     out
 }
-
-/// Entries in the order in which they are packed, each with the letters of the name it stands for.
-priv struct Postings { docs: std.bytes.Bytes, letters: std.bytes.Bytes }
-
-/// The entries of every term, then those of every heavy beginning, then the named places by the words of their street,
-/// all in ascending order. Returns where the last kind of list begins.
 priv fn join_postings(mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>, terms: Terms)
     -> u32 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
 {
-    let packed = Packer { blocks: std.bytes.Bytes.new(), docs: std.bytes.Bytes.new(), letters: std.bytes.Bytes.new(), begin: 0, len: 0 }
-    w.begin(capillary.index.POSTINGS)?
-    w.drain(true)?
-    packed.begin = w.at
-    let lists = beginnings(terms)
-    let at: Vec<(u64, u64, u64)> = []
+    let packed = Packer {}; w.begin(capillary.index.POSTINGS)?; w.drain(true)?; packed.begin = w.at
+    let (lists, at) = (beginnings(terms), Vec.new<(u64, u64, u64)>())
     {
-        let names = gather(parts, maps, terms.postings, false)
+        let tv = terms.sums.view_of(); let names = gather(parts, maps, tv.postings, false)
         for x in names { packed.add(x, mut w, parts, maps)? }
-        // Where the pieces of `names` begin.
-        let starts: Vec<u64> = [0]
-        for x in names { starts.push(starts[starts.len() - 1] + x.letters.len()) }
+        let starts: Vec<u64> = [0]; for x in names { starts.push(starts[starts.len() - 1] + x.letters.len()) }
         let from: u64 = 0
         while from < lists.len() {
-            let to = from
-            let sum: u64 = 0
+            let (to, sum) = (from, 0u64)
             while to < lists.len() && (to == from || sum < TOGETHER) {
-                sum += (terms.postings[lists[to].to] - terms.postings[lists[to].from]).to_u64()
-                to += 1
+                sum += (tv.postings[lists[to].to] - tv.postings[lists[to].from]).to_u64(); to += 1
             }
             let done = std.tasks.par_map_dynamic(lists.view_of()[from..to], 1) { b => entries_of(names, starts, terms, b) }
             for k in 0..done.len() {
-                let first = packed.count()
-                packed.add(done[k], mut w, parts, maps)?
+                let first = packed.count(); packed.add(done[k], mut w, parts, maps)?
                 at.push((lists[from + k].hash, first, packed.count()))
             }
             from = to
         }
     }
     let first_beside = packed.count().to_u32()
-    for x in gather(parts, maps, terms.beside, true) { packed.add(x, mut w, parts, maps)? }
-    // The search needs the last bit for itself.
-    assert packed.count() < 1 << 31
-    packed.pack(true, mut w, parts, maps)?
-    // A reader loads eight bytes at a time, even of the last numbers.
-    w.u64(0)?
-    w.end(capillary.index.POSTINGS)?
-    w.begin(capillary.index.BLOCKS)?
-    w.bytes(packed.blocks)?
-    w.end(capillary.index.BLOCKS)?
-
-    at.sort_unstable_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering => a.0.cmp(b.0) }
-    w.begin(capillary.index.BEGINNINGS)?
-    for l in at {
-        w.u64(l.0)?
-        w.u32(l.1.to_u32())?
-        w.u32(l.2.to_u32())?
-    }
-    w.end(capillary.index.BEGINNINGS)?
-    first_beside
+    for x in gather(parts, maps, terms.sums.view_of().beside, true) { packed.add(x, mut w, parts, maps)? }
+    assert packed.count() < 1 << 31; packed.pack(true, mut w, parts, maps)?
+    w.u64(0)?; w.end(capillary.index.POSTINGS)?; w.section_bytes(capillary.index.BLOCKS, packed.blocks)?
+    at.sort_unstable_by { (a, b) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let beg_bytes = std.bytes.Bytes.with_capacity(at.len() * capillary.index.BeginningRow.fixed_size())
+    for l in at { capillary.index.BeginningRow { hash: l.0, from: l.1.to_u32(), to: l.2.to_u32() }.write_le(mut beg_bytes) }
+    w.section_bytes(capillary.index.BEGINNINGS, beg_bytes)?; first_beside
 }
-
-/// So many postings are worked on at once.
-priv const TOGETHER: u64 = 16 << 20
-
-/// The entries of a beginning, each once, with the letters of its shortest name. `names`: the entries of all terms, in
-/// pieces that begin at `starts`.
 priv fn entries_of(names: Vec<Postings>, starts: Vec<u64>, terms: Terms, b: Beginning) -> Postings {
-    let from = terms.postings[b.from].to_u64()
-    let to = terms.postings[b.to].to_u64()
-    let all: Vec<u64> = Vec.with_capacity(to - from)
-    let piece = first_where(names.len()) { k => starts[k + 1] > from }
+    let tp = terms.sums.view_of().postings; let (from, to) = (tp[b.from].to_u64(), tp[b.to].to_u64())
+    let (all, piece) = (Vec.with_capacity<u64>(to - from), starts.view_of()[1..names.len() + 1].partition_point { s => s <= from })
     while piece < names.len() && starts[piece] < to {
-        let docs = names[piece].docs.view_of()
-        let letters = names[piece].letters.view_of()
+        let (docs, letters) = (names[piece].docs.view_of(), names[piece].letters.view_of())
         for i in std.num.max(from, starts[piece]) - starts[piece]..std.num.min(to, starts[piece + 1]) - starts[piece] {
             all.push((std.bytes.load_u32_le(docs, i * 4).to_u64() << 8) | letters[i].to_u64())
         }
@@ -579,44 +366,34 @@ priv fn entries_of(names: Vec<Postings>, starts: Vec<u64>, terms: Terms, b: Begi
     all.sort_u64()
     let out = Postings { docs: std.bytes.Bytes.with_capacity(all.len() * 4), letters: std.bytes.Bytes.with_capacity(all.len()) }
     for i in 0..all.len() {
-        if i > 0 && all[i] >> 8 == all[i - 1] >> 8 { continue }
-        out.docs.push_u32_le((all[i] >> 8).to_u32())
-        out.letters.push_byte((all[i] & 0xff).to_u8())
+        if i == 0 || all[i] >> 8 != all[i - 1] >> 8 {
+            out.docs.push_u32_le((all[i] >> 8).to_u32()); out.letters.push_byte((all[i] & 0xff).to_u8())
+        }
     }
     out
 }
-
-/// One kind of list of all parts, term by term. `starts` says where every term begins.
-priv fn gather(parts: Vec<Part>, maps: Vec<std.ReadMap>, starts: Vec<u32>, beside: bool) -> Vec<Postings> needs { std.tasks.Tasks } {
-    let work: Vec<Work> = []
-    let from: u64 = 0
+priv fn gather(parts: Vec<Part>, maps: Vec<std.ReadMap>, starts: [u32], beside: bool) -> Vec<Postings> needs { std.tasks.Tasks } {
+    let (work, from): (Vec<Work>, u64) = ([], 0)
     while from + 1 < starts.len() {
-        let to = from + 1
-        while to + 1 < starts.len() && starts[to + 1] - starts[from] < 1 << 20 { to += 1 }
-        work.push(Work { part: 0, from, to })
-        from = to
+        let to = from + 1; while to + 1 < starts.len() && starts[to + 1] - starts[from] < 1 << 20 { to += 1 }
+        work.push(Work { part: 0, from, to }); from = to
     }
+    let (which, sec) = if beside { (capillary.index.AT_BESIDE, P_BESIDE) } else { (capillary.index.AT_POSTINGS, P_POSTINGS) }
     std.tasks.par_map_dynamic(work, 1) { x =>
-        let first = starts[x.from]
-        let n = (starts[x.to] - first).to_u64()
+        let (first, n) = (starts[x.from], (starts[x.to] - starts[x.from]).to_u64())
         let out = Postings { docs: std.bytes.Bytes.zeroed(n * 4), letters: std.bytes.Bytes.zeroed(n) }
-        let next: Vec<u32> = [starts[t] - first for t in x.from..x.to]
+        let next = [starts[t] - first for t in x.from..x.to]
         for p in 0..parts.len() {
-            let d = maps[p].view_of()
-            let part = parts[p]
-            let mine = parts[p].terms
-            let i = first_where(mine.len()) { k => mine[k].to_u64() >= x.from }
-            let which = if beside { capillary.index.AT_BESIDE } else { capillary.index.AT_POSTINGS }
-            let list = part.spans[if beside { P_BESIDE } else { P_POSTINGS }]
+            let d = maps[p].view_of(); let part = parts[p]; let mine = parts[p].terms; let list = part.spans[sec]
+            let i = mine.view_of().partition_point { k => k.to_u64() < x.from }
             while i < mine.len() && mine[i].to_u64() < x.to {
                 let t = mine[i].to_u64() - x.from
                 for k in sum_of(d, part, i, which).to_u64()..sum_of(d, part, i + 1, which).to_u64() {
-                    let doc = word_of(d, list, k)
-                    let to = next[t].to_u64()
-                    out.docs.put_u32_le(to * 4, parts[p].doc.to_u32() + doc)
-                    out.letters.set(to, if beside { ((std.bytes.load_u32_le(d, part.spans[P_GLANCES].at + doc.to_u64() * GLANCE_SIZE) >> 15) & 63).to_u8() }
-                        else { d[part.spans[P_LETTERS].at + k] })
-                    next[t] += 1
+                    let (doc, to) = (word_of(d, list, k), next[t].to_u64())
+                    out.docs.put_u32_le(to * 4, part.doc.to_u32() + doc)
+                    let gl = part.spans[P_GLANCES].at + doc.to_u64() * GLANCE_SIZE
+                    let l = if beside { ((std.bytes.load_u32_le(d, gl) >> 15) & 63).to_u8() } else { d[part.spans[P_LETTERS].at + k] }
+                    out.letters.set(to, l); next[t] += 1
                 }
                 i += 1
             }
@@ -625,202 +402,177 @@ priv fn gather(parts: Vec<Part>, maps: Vec<std.ReadMap>, starts: Vec<u32>, besid
     }
 }
 
-/// Packs postings in blocks of 64 as they come.
 priv struct Packer {
-    blocks: std.bytes.Bytes,
-    /// Not yet packed.
-    docs: std.bytes.Bytes,
-    letters: std.bytes.Bytes,
-    /// Where the packed postings begin in the file.
-    begin: u64,
-    /// How many are packed.
-    len: u64,
+    blocks: std.bytes.Bytes = std.bytes.Bytes.new(), docs: std.bytes.Bytes = std.bytes.Bytes.new(),
+    letters: std.bytes.Bytes = std.bytes.Bytes.new(), begin: u64 = 0, len: u64 = 0,
 }
-
 priv fn Packer.count(p: Packer) -> u64 { p.len + p.letters.len() }
-
 priv fn Packer.add(mut p: Packer, more: Postings, mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
 {
-    p.docs.push_bytes(more.docs)
-    p.letters.push_bytes(more.letters)
+    p.docs.push_bytes(more.docs); p.letters.push_bytes(more.letters)
     if p.letters.len() >= TOGETHER { p.pack(false, mut w, parts, maps)? }
 }
-
-/// Packs all full blocks, at the end the last one too.
 priv fn Packer.pack(mut p: Packer, last: bool, mut w: Writer, parts: Vec<Part>, maps: Vec<std.ReadMap>)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
 {
-    let n = if last { p.letters.len() } else { p.letters.len() / capillary.index.BLOCK * capillary.index.BLOCK }
-    let docs = p.docs.view_of()
-    let letters = p.letters.view_of()
-    let done = std.tasks.par_map_dynamic(pieces(n, capillary.index.BLOCK << 12), 1) { x =>
-        let blocks = Blocks.new()
-        let part: u64 = 0
+    let n = if last { p.letters.len() } else { p.letters.len() / BLOCK * BLOCK }
+    let (docs, letters) = (p.docs.view_of(), p.letters.view_of())
+    let done = std.tasks.par_map_dynamic(pieces(n, BLOCK << 12), 1) { x =>
+        let (blocks, part) = (Blocks.new(), 0u64)
         for i in x.from..x.to {
             let doc = std.bytes.load_u32_le(docs, i * 4)
-            // Entries of a list ascend, so the next one is mostly in the same country.
             if doc.to_u64() < parts[part].doc || doc.to_u64() >= parts[part].doc + parts[part].docs {
-                part = first_where(parts.len()) { k => parts[k].doc + parts[k].docs > doc.to_u64() }
+                part = parts.view_of().partition_point { k => k.doc + k.docs <= doc.to_u64() }
             }
             blocks.add(doc, glance_at(maps[part].view_of(), parts[part], doc.to_u64() - parts[part].doc), letters[i].to_u64())
         }
-        blocks.close()
-        blocks
+        blocks.close(); blocks
     }
     let at: Vec<u64> = [w.at]
     for b in done {
-        let offset = (at[at.len() - 1] - p.begin) / 8
-        assert offset + b.data.len() / 8 < 0xffff_ffff
-        let from = p.blocks.len()
-        p.blocks.push_bytes(b.bytes)
-        for i in 0..b.bytes.len() / capillary.index.BLOCK_SIZE {
-            let place = from + i * capillary.index.BLOCK_SIZE + 20
+        let (offset, from) = ((at[at.len() - 1] - p.begin) / 8, p.blocks.len())
+        assert offset + b.data.len() / 8 < 0xffff_ffff; p.blocks.push_bytes(b.bytes)
+        for i in 0..b.bytes.len() / BLOCK_SIZE {
+            let place = from + i * BLOCK_SIZE + 20
             p.blocks.put_u32_le(place, std.bytes.load_u32_le(p.blocks, place) + offset.to_u32())
         }
         at.push(at[at.len() - 1] + b.data.len())
     }
-    let fd = w.fd
-    each([Work { part: k, from: 0, to: 0 } for k in 0..done.len()]) { x => put_at(fd, at[x.part], done[x.part].data) }?
-    w.at = at[at.len() - 1]
-    p.len += n
-    p.docs.consume(n * 4)
-    p.letters.consume(n)
+    let fd = w.fd; each([Work { part: k, from: 0, to: 0 } for k in 0..done.len()]) { x => put_at(fd, at[x.part], done[x.part].data) }?
+    w.at = at[at.len() - 1]; p.len += n; p.docs.consume(n * 4); p.letters.consume(n)
+}
+@inline priv fn glance_at(d: [u8], part: Part, doc: u64) -> Glance {
+    let g = capillary.index.GlanceWire.read_le(d, part.spans[P_GLANCES].at + doc * capillary.index.GlanceWire.fixed_size())
+    Glance { standing: g.standing, kind: ((g.standing >> 11) & 15).to_u8(), west: g.west, south: g.south,
+        east: g.east, north: g.north, x: g.x, y: g.y }
 }
 
-@inline
-priv fn glance_at(d: [u8], part: Part, doc: u64) -> Glance {
-    let at = part.spans[P_GLANCES].at + doc * GLANCE_SIZE
-    let standing = std.bytes.load_u64_le(d, at)
-    let box = std.bytes.load_u64_le(d, at + 8)
-    let point = std.bytes.load_u32_le(d, at + 16)
-    Glance {
-        standing, kind: ((standing >> 11) & 15).to_u8(),
-        west: (box & 0xffff).to_u16(), south: ((box >> 16) & 0xffff).to_u16(), east: ((box >> 32) & 0xffff).to_u16(), north: (box >> 48).to_u16(),
-        x: (point & 0xffff).to_u16(), y: (point >> 16).to_u16(),
+priv struct TermScratch {
+    meta: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAGE), texts: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAGE),
+    trial_meta: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512),
+    trial_texts: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512), mini_offs: Vec<u16> = [],
+}
+priv fn pack_term_mini(terms: Terms, from: u64, to: u64, mut meta: std.bytes.Bytes, mut texts: std.bytes.Bytes) {
+    let (t0, tv) = (terms.at(from), terms.sums.view_of()); assert t0.len() < 256
+    for v in [tv.postings[from], tv.ranges[from], tv.beside[from], tv.inside[from]] { meta.push_u32_le(v) }
+    meta.push_u16_le(texts.len().to_u16()); meta.push_u16_le((tv.best[from] & 0xffff).to_u16())
+    meta.push_byte(t0.len().to_u8()); texts.push_bytes(t0)
+    for k in from + 1..to {
+        let tk = terms.at(k); assert tk.len() < 256
+        let d: [u32; 4] = [tv.postings[k] - tv.postings[k - 1], tv.ranges[k] - tv.ranges[k - 1],
+            tv.beside[k] - tv.beside[k - 1], tv.inside[k] - tv.inside[k - 1]]
+        let flags = (if d[1] != 0 { 1u8 } else { 0 }) | (if d[2] != 0 { 2u8 } else { 0 })
+            | (if d[3] != 0 { 4u8 } else { 0 }) | (std.num.min(tk.len(), 31).to_u8() << 3)
+        meta.push_byte(flags); if tk.len() >= 31 { meta.push_byte(tk.len().to_u8()) }
+        capillary.index.put_varint(mut meta, d[0].to_u64())
+        for v in [d[1], d[2], d[3]] { if v != 0 { capillary.index.put_varint(mut meta, v.to_u64()) } }
+        capillary.index.put_varint(mut meta, (tv.best[k] & 0xffff).to_u64()); texts.push_bytes(tk)
     }
 }
-
-/// All terms in pages: how many, the numbers of each and of the first one after them, then the texts.
+priv fn fill_term_page(terms: Terms, t: u64, mut s: TermScratch) -> u64 {
+    s.meta.clear(); s.texts.clear(); s.mini_offs.clear(); let end = t
+    while end < terms.len() {
+        let (chunk_end, hdr) = (std.num.min(end + capillary.index.TERM_MINI, terms.len()), 24 + (s.mini_offs.len() + 1) * 2)
+        let take = chunk_end
+        while take > end {
+            s.trial_meta.clear(); s.trial_texts.clear(); pack_term_mini(terms, end, take, mut s.trial_meta, mut s.trial_texts)
+            if hdr + s.meta.len() + s.trial_meta.len() + s.texts.len() + s.trial_texts.len() <= PAGE { break }
+            take -= 1
+        }
+        if take == end { break }
+        s.mini_offs.push(s.meta.len().to_u16()); pack_term_mini(terms, end, take, mut s.meta, mut s.texts)
+        end = take; if take < chunk_end { break }
+    }
+    end
+}
 priv fn put_terms(mut w: Writer, terms: Terms) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let first: Vec<u32> = []
-    let guide = std.bytes.Bytes.new()
-    let guide_at: Vec<u32> = []
-    let words = capillary.index.TERM_WORDS * 4
-    while (w.at + w.pending.len()) % capillary.index.PAGE != 0 { w.pending.push_byte(0) }
+    let (first, guide, guide_at, sc) = (Vec.new<u32>(), std.bytes.Bytes.new(), Vec.new<u32>(), TermScratch {})
+    let (tv, t) = (terms.sums.view_of(), 0u64)
+    while (w.at + w.pending.len()) % PAGE != 0 { w.pending.push_byte(0) }
     w.begin(capillary.index.TERMS)?
-    let t: u64 = 0
     while t < terms.len() {
-        let end = t
-        let letters: u64 = 0
-        while end < terms.len() && 4 + (end + 2 - t) * words + letters + terms.at(end).len() <= capillary.index.PAGE {
-            letters += terms.at(end).len()
-            end += 1
-        }
-        // A term is never as long as a page: words in the index have a limited length.
-        assert end > t
-        first.push(t.to_u32())
-        guide.push_bytes(terms.at(t))
-        guide_at.push(guide.len().to_u32())
-        w.u32((end - t).to_u32())?
-        let sum: u64 = 0
-        for k in t..end + 1 {
-            w.u32(terms.postings[k])?
-            w.u32(terms.ranges[k])?
-            w.u32(terms.beside[k])?
-            w.u32(terms.inside[k])?
-            if k < end { sum += terms.at(k).len() }
-            w.u32(if k < end { terms.best[k] | (sum.to_u32() << 16) } else { 0 })?
-        }
-        for k in t..end { w.bytes(terms.at(k))? }
-        for _i in 4 + (end + 1 - t) * words + letters..capillary.index.PAGE { w.pending.push_byte(0) }
-        t = end
+        let end = fill_term_page(terms, t, mut sc); assert end > t
+        first.push(t.to_u32()); guide.push_bytes(terms.at(t)); guide_at.push(guide.len().to_u32())
+        let (minis, meta_base) = (sc.mini_offs.len(), 24 + sc.mini_offs.len() * 2)
+        let texts_off = meta_base + sc.meta.len(); assert texts_off + sc.texts.len() <= PAGE
+        for v in [(end - t).to_u16(), minis.to_u16(), texts_off.to_u16(), 0u16] { w.u16(v)? }
+        for v in [tv.postings[end], tv.ranges[end], tv.beside[end], tv.inside[end]] { w.u32(v)? }
+        for off in sc.mini_offs { w.u16((meta_base + off.to_u64()).to_u16())? }
+        w.bytes(sc.meta)?; w.bytes(sc.texts)?
+        for _i in texts_off + sc.texts.len()..PAGE { w.pending.push_byte(0) }; w.drain(false)?; t = end
     }
-    w.end(capillary.index.TERMS)?
-    first.push(terms.len().to_u32())
-    guide_at.push(guide.len().to_u32())
-    w.begin(capillary.index.TERM_FIRST)?
-    for x in first { w.u32(x)? }
-    w.end(capillary.index.TERM_FIRST)?
-    w.begin(capillary.index.TERM_GUIDE_AT)?
-    for x in guide_at { w.u32(x)? }
-    w.end(capillary.index.TERM_GUIDE_AT)?
-    w.begin(capillary.index.TERM_GUIDE)?
-    w.bytes(guide)?
-    w.end(capillary.index.TERM_GUIDE)?
+    w.end(capillary.index.TERMS)?; first.push(terms.len().to_u32()); guide_at.push(guide.len().to_u32())
+    w.section_u32(capillary.index.TERM_FIRST, first)?; w.section_u32(capillary.index.TERM_GUIDE_AT, guide_at)?
+    w.section_bytes(capillary.index.TERM_GUIDE, guide)?
 }
 
-pub const TYPO_SHORTEST: u64 = 4
-
-/// The typos are made in so many rounds, each for another part of the hashes, so that they need little memory.
-priv const TYPO_ROUNDS: u64 = 4
-/// So many stretches of hashes are sorted at once in every round.
-priv const TYPO_STRETCHES: u64 = 16
-
-/// Every term, and every term with one letter left out, by hash. A query term with one wrong,
-/// missing, extra or swapped letter meets its target through one of these.
+@inline priv fn typo_eligible(text: [u8]) -> bool {
+    let l = capillary.text.letters(text); l >= capillary.index.TYPO_SHORTEST && l <= 30 && !capillary.text.starts_with_digit(text)
+}
+priv fn push_typo_hashes(text: [u8], mut spare: std.bytes.Bytes, mut hashes: Vec<u64>) {
+    hashes.clear(); hashes.push(capillary.text.hash(text)); let skip: u64 = 0
+    while skip < text.len() {
+        let next = capillary.text.next_letter(text, skip)
+        spare.clear(); spare.push_bytes(text[0..skip]); spare.push_bytes(text[next..text.len()])
+        skip = next; hashes.push(capillary.text.hash(spare))
+    }
+}
 priv fn put_typos(mut w: Writer, terms: Terms) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let bits = capillary.index.bits_for(terms.len())
-    let at: Vec<u32> = Vec.with_capacity(capillary.index.TYPO_BUCKETS + 1)
-    let written: u64 = 0
-    let share = (terms.len() / 64 + 1)
-    let work: Vec<Work> = [Work { part: 0, from: std.num.min(k * share, terms.len()), to: std.num.min((k + 1) * share, terms.len()) } for k in 0..64]
-    let stretches: Vec<u64> = [s for s in 0..TYPO_STRETCHES]
+    let (entry_bytes, buckets) = (capillary.index.typo_entry_bytes(bits), capillary.index.typo_buckets_for(terms.len()))
+    let (rest, at, written) = (32 - buckets.trailing_zeros().to_u32(), Vec.with_capacity<u32>(buckets + 1), 0u64)
+    let (work, st) = (pieces(terms.len(), terms.len() / 64 + 1), [s for s in 0..TYPO_STRETCHES])
     w.begin(capillary.index.TYPOS)?
     for round in 0..TYPO_ROUNDS {
         let found = std.tasks.par_map_dynamic(work, 1) { x => typos_of(terms, x, round) }
-        let sorted = std.tasks.par_map_dynamic(stretches, 1) { s =>
-            let all: Vec<u64> = []
-            for lists in found { all.append_copy(lists[s]) }
-            all.sort_u64()
-            all.dedup()
-            all
+        let sorted = std.tasks.par_map_dynamic(st, 1) { s =>
+            let all: Vec<u64> = []; for lists in found { all.append_copy(lists[s]) }; all.sort_u64(); all.dedup(); all
         }
         for list in sorted {
             for x in list {
-                let hash = x >> 32
-                while at.len() <= hash >> capillary.index.TYPO_REST { at.push(written.to_u32()) }
-                w.u32((capillary.index.typo_rest(hash, bits) << bits) | (x & 0xffff_ffff).to_u32())?
-                written += 1
+                let hash = x >> 32; while at.len() <= hash >> rest { at.push(written.to_u32()) }
+                let packed = (capillary.index.typo_rest(hash, bits, rest) << bits) | low(x).to_u32()
+                if entry_bytes == 3 { w.u24(packed)? } else { w.u32(packed)? }; written += 1
             }
         }
     }
-    assert written < 0xffff_ffff
-    while at.len() <= capillary.index.TYPO_BUCKETS { at.push(written.to_u32()) }
-    w.end(capillary.index.TYPOS)?
-    w.begin(capillary.index.TYPOS_AT)?
-    for x in at { w.u32(x)? }
-    w.end(capillary.index.TYPOS_AT)?
+    if entry_bytes == 3 { w.pending.push_byte(0) }
+    assert written < 0xffff_ffff; while at.len() <= buckets { at.push(written.to_u32()) }
+    w.end(capillary.index.TYPOS)?; w.section_u32(capillary.index.TYPOS_AT, at)?
+    put_famous_typos_and_blooms(mut w, terms)?
 }
-
-/// `hash << 32 | term` for the hashes of one round, by stretch.
+priv fn put_famous_typos_and_blooms(mut w: Writer, terms: Terms) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (famous_floor, tv) = (capillary.rank.importance_points(capillary.rank.FAMOUS).to_u32(), terms.sums.view_of())
+    let (famous_pairs, spare, hashes): (Vec<u64>, std.bytes.Bytes, Vec<u64>) = ([], std.bytes.Bytes.new(), [])
+    for t in 0..terms.len() {
+        if tv.best[t] < famous_floor || tv.postings[t] == tv.postings[t + 1] { continue }
+        let text = terms.at(t); if !typo_eligible(text) { continue }
+        push_typo_hashes(text, mut spare, mut hashes); for h in hashes { famous_pairs.push(((h & 0xffff_ffff) << 32) | t) }
+    }
+    famous_pairs.sort_u64(); famous_pairs.dedup(); w.section_u64(capillary.index.FAMOUS_TYPOS, famous_pairs)?
+    w.begin(capillary.index.FAMOUS_BLOOM)?
+    if (try sketch.Bloom.with_fpr(std.num.max(famous_pairs.len(), 64), 0.005, capillary.index.FAMOUS_BLOOM_SEED)) is .Ok(fb) {
+        let last_h = std.u64.MAX
+        for pair in famous_pairs { let h = pair >> 32; if h != last_h { fb.insert_u64(h); last_h = h } }
+        w.bytes(fb.to_bytes())?
+    }
+    w.end(capillary.index.FAMOUS_BLOOM)?; w.begin(capillary.index.TERM_BLOOM)?
+    if (try sketch.Bloom.with_fpr(std.num.max(terms.len(), 64), 0.01, capillary.index.TERM_BLOOM_SEED)) is .Ok(tb) {
+        for t in 0..terms.len() { tb.insert_bytes(terms.at(t)) }; w.bytes(tb.to_bytes())?
+    }
+    w.end(capillary.index.TERM_BLOOM)?
+}
 priv fn typos_of(terms: Terms, x: Work, round: u64) -> Vec<Vec<u64>> {
-    let out: Vec<Vec<u64>> = []
-    for _s in 0..TYPO_STRETCHES { out.push([]) }
-    let spare = std.bytes.Bytes.new()
+    let (out, spare, hashes) = ([Vec.new<u64>() for _s in 0..TYPO_STRETCHES], std.bytes.Bytes.new(), Vec.new<u64>())
+    let tp = terms.sums.view_of().postings
     for t in x.from..x.to {
-        let text = terms.at(t)
-        // Only names, not terms that occur in areas alone.
-        let letters = capillary.text.letters(text)
-        if terms.postings[t] == terms.postings[t + 1] || letters < TYPO_SHORTEST || letters > 30 || (text[0] >= '0' && text[0] <= '9') { continue }
-        put_typo(mut out, capillary.text.hash(text), t, round)
-        let skip: u64 = 0
-        while skip < text.len() {
-            let next = capillary.text.next_letter(text, skip)
-            spare.clear()
-            spare.push_bytes(text[0..skip])
-            spare.push_bytes(text[next..text.len()])
-            skip = next
-            put_typo(mut out, capillary.text.hash(spare), t, round)
+        let text = terms.at(t); if tp[t] == tp[t + 1] || !typo_eligible(text) { continue }
+        push_typo_hashes(text, mut spare, mut hashes)
+        for h in hashes {
+            let short = h & 0xffff_ffff; let place = short * (TYPO_ROUNDS * TYPO_STRETCHES) >> 32
+            if place / TYPO_STRETCHES == round { out[place % TYPO_STRETCHES].push((short << 32) | t) }
         }
     }
     out
-}
-
-@inline
-priv fn put_typo(mut out: Vec<Vec<u64>>, hash: u64, term: u64, round: u64) {
-    let short = hash & 0xffff_ffff
-    // The first bits choose the round, the next ones the stretch.
-    let place = short * (TYPO_ROUNDS * TYPO_STRETCHES) >> 32
-    if place / TYPO_STRETCHES == round { out[place % TYPO_STRETCHES].push((short << 32) | term) }
 }

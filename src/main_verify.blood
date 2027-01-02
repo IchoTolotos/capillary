@@ -1,182 +1,117 @@
-/// Checks an index: the search, which looks at as little as it can, must give the same scores as
-/// looking at every entry. Entries with equal scores may differ.
-/// Usage: capillary-verify INDEX [ROUNDS] [SEED]; another seed gives other searches.
+/// Checks an index: fast search must give the same scores as full_scan.
 namespace capillary.verify
 
 pub fn main() -> u8 {
     provide { std.sys.Host, capillary.paging.Paging, capillary.paging.Ahead.Live } {
         try { run()? } catch {
-            std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("verify: $path: $kind")
-                1
-            },
-            _ => {
-                std.sys.Stdio.eprintln("verify: not an index file of this version")
-                1
-            },
-        }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("verify: $path: $kind"); 1 }, u => cli.report(u) }
     }
 }
-
-/// Small repeatable random numbers.
-@overflow(wrap)
-priv fn next(mut seed: u64) -> u64 {
-    seed = seed * 6364136223846793005 + 1442695040888963407
-    seed >> 33
+@derive(cli.Command)
+@cli.Command(name: "capillary-verify", version: "0.14.0", about: "Compare fast search against full_scan on random queries")
+priv struct VerifyArgs {
+    @cli.Command(positional: true, help: "Path to the .geo index file") index: str,
+    @cli.Command(positional: true, help: "Number of random searches to run", default: "2000") rounds: u64,
+    @cli.Command(positional: true, help: "Seed for deterministic std.Tape generation", default: "1") seed: u64,
 }
 
-/// The number of any entry.
-priv fn some_entry(db: capillary.index.Db, mut seed: u64) -> u32 {
-    let id = (next(mut seed) % db.l.docs).to_u32()
-    while !db.has(id) { id = (next(mut seed) % db.l.docs).to_u32() }
-    id
+priv fn some_entry(db: capillary.index.Db, mut tape: std.Tape) -> u32 {
+    let id = tape.pick(db.l.docs).to_u32(); while !db.has(id) { id = tape.pick(db.l.docs).to_u32() }; id
 }
-
-/// A word or a beginning from the name of any entry, sometimes of one in the middle of a big town.
-priv fn some_word(db: capillary.index.Db, mut seed: u64, mut out: std.bytes.Bytes) {
-    // Any word of the name, so that words like "in" and "straße" come up as often as people type them. A
-    // few names ("★") have no word.
-    let term: Option<u32> = .None
+priv fn push_prefix(text: [u8], keep: u64, mut out: std.bytes.Bytes) {
+    let k = keep; while k < text.len() && text[k] >= 0x80 && text[k] < 0xc0 { k += 1 }; out.push_bytes(text[0..k])
+}
+priv fn some_word(db: capillary.index.Db, mut tape: std.Tape, mut out: std.bytes.Bytes) {
     for _try in 0..100 {
-        let name = db.name(db.entry(some_entry(db, mut seed)).names)
-        if name.count == 0 { continue }
-        term = .Some(db.rank(db.word(name.terms + (next(mut seed) % name.count) * 4)))
-        break
+        let name = db.name(db.entry(some_entry(db, mut tape)).names); if name.count == 0 { continue }
+        let text = db.term(db.rank(db.name_term(name, tape.pick(name.count)).0)); if text.is_empty() { return }
+        let keep = if tape.pick(3) == 0 { text.len() } else { 1 + tape.pick(text.len()) }
+        if tape.bool() && std.bytes.ends_with(text, b"straat") { keep = text.len() - 3 }
+        push_prefix(text, keep, mut out); return
     }
-    let .Some(known) = term else { return }
-    let text = db.term(known)
-    if text.is_empty() { return }
-    let keep = if next(mut seed) % 3 == 0 { text.len() } else { 1 + next(mut seed) % text.len() }
-    // "Kerkstr" for "Kerkstraat".
-    if next(mut seed) % 2 == 0 && std.bytes.ends_with(text, b"straat") { keep = text.len() - 3 }
-    // Never cut a character in half.
-    while keep < text.len() && text[keep] >= 0x80 && text[keep] < 0xc0 { keep += 1 }
-    out.push_bytes(text[0..keep])
 }
-
-priv fn random_request(db: capillary.index.Db, mut seed: u64) -> capillary.search.Request {
-    let limits: [u64; 5] = [1, 5, 10, 15, 50]
-    let r = capillary.search.Request { limit: limits[next(mut seed) % 5] }
-    let around = db.doc(some_entry(db, mut seed))
-    if next(mut seed) % 3 == 0 { r.near = .Some(capillary.search.Point { lat: around.lat, lon: around.lon }) }
-    if next(mut seed) % 3 == 0 {
-        let half = (next(mut seed) % 5_000_000 + 10_000).to_i32()
-        r.box = .Some(capillary.dump.Bounds { west: around.lon - half, east: around.lon + half, south: around.lat - half, north: around.lat + half })
+priv fn random_request(db: capillary.index.Db, mut tape: std.Tape) -> capillary.search.Request {
+    let (limits, a): ([u64; 5], capillary.index.Doc) = ([1, 5, 10, 15, 50], db.doc(some_entry(db, mut tape)))
+    let r = capillary.search.Request {
+        limit: limits[tape.pick(5)], whole_name: tape.pick(12) == 0, houses: tape.pick(12) == 0,
+        first_try: if tape.pick(2) == 0 { tape.pick(40) } else { 2_000 },
+        near: if tape.pick(3) == 0 { .Some(capillary.search.Point { lat: a.lat, lon: a.lon }) } else { .None },
     }
-    if next(mut seed) % 3 == 0 { r.kinds = 1u32 << (next(mut seed) % 9).to_u32() }
-    if next(mut seed) % 6 == 0 { r.kinds = 0b11100 }
-    if next(mut seed) % 6 == 0 { r.countries.push(db.area_country(around.area)) }
-    if next(mut seed) % 12 == 0 { r.whole_name = true }
-    if next(mut seed) % 12 == 0 { r.houses = true }
-    if next(mut seed) % 2 == 0 { r.first_try = next(mut seed) % 40 }
-    r
+    if tape.pick(3) == 0 { let h = (tape.pick(5_000_000) + 10_000).to_i32()
+        r.box = .Some(capillary.dump.Bounds { west: a.lon - h, east: a.lon + h, south: a.lat - h, north: a.lat + h }) }
+    if tape.pick(3) == 0 { r.kinds = 1u32 << tape.pick(9).to_u32() }; if tape.pick(6) == 0 { r.kinds = 0b11100 }
+    if tape.pick(6) == 0 { r.countries.push(db.area_country(a.area)) }; r
 }
-
-priv fn told(db: capillary.index.Db, h: capillary.search.Hit) -> str {
-    let d = db.doc(h.doc)
-    let name = std.text.from_utf8_lossy(capillary.reply.display_name(db, d.names, 0))
-    let town = std.text.from_utf8_lossy(db.text(db.area_part(d.area, capillary.dump.CITY, 0)))
-    "${h.score} entry ${h.doc} \"$name\" $town kind ${d.kind} importance ${d.importance} at ${h.place.lat} ${h.place.lon} house ${h.house != capillary.search.NONE}"
-}
-
-priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, capillary.index.BadIndex } {
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(std.sys.Env.arg(0) ?? ""))?
-    defer { map.close() ?? () }
-    let rounds = std.num.parse_u64(std.sys.Env.arg(1) ?? "") ?? 2000
-    let d = map.view_of()
-    let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-    if db.l.docs == 0 {
-        std.sys.Stdio.eprintln("verify: the index is empty")
-        return 1
-    }
-    let fast = capillary.search.Searcher.new()
-    let full = capillary.search.Searcher.new()
-    let seed = std.num.parse_u64(std.sys.Env.arg(2) ?? "") ?? 1
-    let wrong: u64 = 0
-    let cut: u64 = 0
-    let query = std.bytes.Bytes.new()
-    let slowest: u64 = 0
-    let most: u64 = 0
-    let least_looked: u64 = 0
-    let full_looked: u64 = 0
-    for _i in 0..rounds {
-        query.clear()
-        let words = 1 + next(mut seed) % (if next(mut seed) % 4 == 0 { 7 } else { 4 })
-        // Every third time a name as the map has it, with accents and all, cut anywhere: long names while typing.
-        let whole = next(mut seed) % 3 == 0
-        if whole {
-            let name = db.letters(db.name(db.entry(some_entry(db, mut seed)).names))
-            let keep = std.num.min(name.len(), 3 + next(mut seed) % 60)
-            while keep < name.len() && name[keep] >= 0x80 && name[keep] < 0xc0 { keep += 1 }
-            query.push_bytes(name[0..keep])
-        }
-        // Or a whole address with the postcode of another place in the country, which may be nearly right.
-        let address = !whole && next(mut seed) % 5 == 0
-        // Where a postcode may be wrong.
-        let land: u32 = 0
-        if address {
-            let one = db.entry(some_entry(db, mut seed))
-            if next(mut seed) % 2 == 0 {
-                for _try in 0..200 {
-                    let other = db.entry(some_entry(db, mut seed))
-                    if capillary.search.code_shape(db.area_country(other.area)) == 0 { continue }
-                    one = other
-                    land = db.area_country(one.area)
-                    break
-                }
-            }
-            let area = one.area
-            for _try in 0..40 {
-                let other = db.doc(some_entry(db, mut seed)).area
-                if db.area_country(other) != db.area_country(one.area) { continue }
-                area = other
-                break
-            }
-            query.push_bytes(db.letters(db.name(one.names)))
-            query.push_byte(' ')
-            query.push_u64(1 + next(mut seed) % 30)
-            query.push_str(", ")
-            query.push_bytes(db.text(db.area_postcode(area)))
-            query.push_byte(' ')
-            if next(mut seed) % 2 == 0 { query.push_bytes(db.text(db.area_part(one.area, capillary.dump.CITY, 0))) }
-        }
+priv fn generate_query(db: capillary.index.Db, mut tape: std.Tape, mut query: std.bytes.Bytes) -> u32 {
+    query.clear()
+    let (words, land) = (1 + tape.pick(if tape.pick(4) == 0 { 7 } else { 4 }), 0u32)
+    if tape.pick(3) == 0 {
+        let name = db.letters(db.name(db.entry(some_entry(db, mut tape)).names))
+        push_prefix(name, std.num.min(name.len(), 3 + tape.pick(60)), mut query)
+    } else if tape.pick(5) == 0 {
+        let one = db.entry(some_entry(db, mut tape))
+        if tape.bool() { for _try in 0..200 {
+            let o = db.entry(some_entry(db, mut tape)); let cc = db.area_country(o.area)
+            if capillary.search.code_shape(cc) != 0 { one = o; land = cc; break }
+        } }
+        let area = one.area
+        for _try in 0..40 { let o = db.doc(some_entry(db, mut tape)).area
+            if db.area_country(o) == db.area_country(one.area) { area = o; break } }
+        query.push_bytes(db.letters(db.name(one.names))); query.push_byte(' '); query.push_u64(1 + tape.pick(30))
+        query.push_str(", "); query.push_bytes(db.text(db.area_postcode(area))); query.push_byte(' ')
+        if tape.bool() { query.push_bytes(db.text(db.area_part(one.area, capillary.dump.CITY, 0))) }
+    } else {
         for w in 0..words {
-            if whole || address { break }
             if w > 0 { query.push_byte(' ') }
-            if w > 0 && next(mut seed) % 5 == 0 { query.push_u64(1 + next(mut seed) % 60) }
-            else if w > 0 && next(mut seed) % 6 == 0 { query.push_str(if next(mut seed) % 2 == 0 { "in" } else { "am" }) }
-            else { some_word(db, mut seed, mut query) }
-        }
-        if next(mut seed) % 4 == 0 { query.push_byte(' ') }
-        let request = random_request(db, mut seed)
-        if land != 0 { request.countries = [land] }
-        let start = std.perf.now_ns()
-        capillary.search.search(db, query, request, mut fast)
-        let micros = (std.perf.now_ns() - start) / 1000
-        if micros > slowest { slowest = micros }
-        most = std.num.max(most, fast.looked_at)
-        if fast.cut_short {
-            cut += 1
-            if cut <= 5 { std.sys.Stdio.eprintln("cut short: \"${query.to_str() ?? "?"}\"") }
-            continue
-        }
-        least_looked += fast.looked_at
-        capillary.search.search(db, query, capillary.search.Request { full_scan: true, ..request }, mut full)
-        full_looked += full.looked_at
-        let same = fast.hits.len() == full.hits.len()
-        for k in 0..std.num.min(fast.hits.len(), full.hits.len()) { if fast.hits[k].score != full.hits[k].score { same = false } }
-        if same { continue }
-        wrong += 1
-        if wrong <= 20 {
-            let text = query.to_str() ?? "?"
-            std.sys.Stdio.eprintln("differs: \"$text\" limit ${request.limit} kinds ${request.kinds} near ${request.near is .Some(_)} box ${request.box is .Some(_)}: ${fast.hits.len()} hits, full ${full.hits.len()}")
-            for k in 0..std.num.min(fast.hits.len(), full.hits.len()) {
-                if fast.hits[k].score == full.hits[k].score { continue }
-                std.sys.Stdio.eprintln("  at $k: ${told(db, fast.hits[k])}  full ${told(db, full.hits[k])}")
-                break
-            }
+            if w > 0 && tape.pick(5) == 0 { query.push_u64(1 + tape.pick(60)) }
+            else if w > 0 && tape.pick(6) == 0 { query.push_str(if tape.bool() { "in" } else { "am" }) }
+            else { some_word(db, mut tape, mut query) }
         }
     }
-    std.sys.Stdio.eprintln("$rounds searches, $wrong different, $cut cut short and not compared; looked at $least_looked entries, a full look needs $full_looked; most for one search $most, slowest $slowest us")
-    if wrong == 0 && cut < rounds { 0 } else { 1 }
+    if tape.pick(4) == 0 { query.push_byte(' ') }; land
+}
+
+priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cli.Usage } {
+    let args = cli.parse<VerifyArgs>(std.os.args())?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args.index))?; defer { map.close() ?? () }
+    let d = map.view_of()
+    let .Ok(l) = try capillary.index.read_layout(d) else {
+        std.sys.Stdio.eprintln("verify: not an index file of this version"); return 1 }
+    let db = capillary.index.Db { d, l }; if db.l.docs == 0 { std.sys.Stdio.eprintln("verify: the index is empty"); return 1 }
+    let index = capillary.search.Prepared.new(db)
+    let (fast, full, query) = (capillary.search.Searcher.new(), capillary.search.Searcher.new(), std.bytes.Bytes.new())
+    let tape = std.tape.fresh(if args.seed == 0 { 1 } else { args.seed })
+    let (wrong, cut, slowest, most, least_looked, full_looked) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    for _i in 0..args.rounds {
+        let (land, request) = (generate_query(db, mut tape, mut query), random_request(db, mut tape))
+        if land != 0 { request.countries = [land] }
+        let start = std.perf.now_ns(); index.search(db, query, request, mut fast)
+        slowest = std.num.max(slowest, (std.perf.now_ns() - start) / 1000); most = std.num.max(most, fast.looked_at)
+        if fast.cut_short { cut += 1; if cut <= 5 { std.sys.Stdio.eprintln("cut short: \"${query.to_str() ?? "?"}\"") }; continue }
+        least_looked += fast.looked_at; let full_req = capillary.search.Request { full_scan: true, ..request }
+        index.search(db, query, full_req, mut full); full_looked += full.looked_at
+        let diff_at: Option<u64> = .None
+        for k in 0..std.num.min(fast.hits.len(), full.hits.len()) {
+            if fast.hits[k].score != full.hits[k].score { diff_at = .Some(k); break } }
+        if diff_at is .None && fast.hits.len() == full.hits.len() { continue }
+        wrong += 1; if wrong > 20 { continue }
+        let hdr = "differs: \"${query.to_str() ?? "?"}\" limit ${full_req.limit} kinds ${full_req.kinds}"
+        let near = "near ${full_req.near is .Some(_)} box ${full_req.box is .Some(_)}"
+        std.sys.Stdio.eprintln("$hdr $near: ${fast.hits.len()} hits, full ${full.hits.len()}")
+        if diff_at is .Some(k) {
+            let line = "  at $k:"
+            for i in 0..2 {
+                let h = if i == 0 { fast.hits[k] } else { full.hits[k] }; let doc = db.doc(h.doc)
+                let name = std.text.from_utf8_lossy(capillary.index.display_name(db, doc.names, 0))
+                let town = std.text.from_utf8_lossy(db.text(db.area_part(doc.area, capillary.dump.CITY, 0)))
+                line.push(if i == 0 { " " } else { "  full " })
+                line.push("${h.score} entry ${h.doc} \"$name\" $town kind ${doc.kind} importance ${doc.importance} ")
+                line.push("at ${h.place.lat} ${h.place.lon} house ${h.house != capillary.search.NONE}")
+            }
+            std.sys.Stdio.eprintln(line)
+        }
+    }
+    let s1 = "${args.rounds} searches, $wrong different, $cut cut short and not compared;"
+    let s2 = "looked at $least_looked entries, a full look needs $full_looked; most for one search $most, slowest $slowest us"
+    std.sys.Stdio.eprintln("$s1 $s2"); if wrong == 0 && cut < args.rounds { 0 } else { 1 }
 }

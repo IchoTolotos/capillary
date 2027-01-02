@@ -1,0 +1,81 @@
+/// Multilingual POI category synonyms (Nominatim Special Phrases core taxonomy) so queries like
+/// "pharmacy", "Apotheke", "Supermarkt", "Bekleidungsgeschäft", or "Bäcker" find matching OSM objects
+/// even when their proper name does not contain the category word.
+namespace capillary.categories
+
+priv fn lang_table() -> [(view str, view str); 11] {
+    [
+        ("de", "atdelichlu"), ("fr", "chlufrmcbe"), ("es", "esmxarcoclpe"), ("it", "chitsm"),
+        ("nl", "benl"), ("pl", "pl"), ("pt", "ptbr"), ("ru", "rubykzua"),
+        ("tr", "tr"), ("el", "grcy"), ("ja", "jp"),
+    ]
+}
+
+priv fn langs_for_land(land: u64) -> u32 {
+    if land >= 26 * 26 { return 0 }
+    let (langs, a, b, mask) = (lang_table(), 'a' + (land / 26).to_u8(), 'a' + (land % 26).to_u8(), 0u32)
+    for i in 0..langs.len() {
+        let s = langs[i].1
+        for j in 0..s.len() / 2 { if s.byte(j * 2) == a && s.byte(j * 2 + 1) == b { mask |= 1u32 << i.to_u32(); break } }
+    }
+    mask
+}
+
+/// Appends concise category synonym words for core OSM POI tags ("key\0value") in country `land`.
+pub fn words_for(land: u64, tag: [u8], mut out: Vec<view str>) {
+    let langs = lang_table()
+    let rules: [(view str, view str); 32] = [
+        ("amenity\0pharmacy", "pharmacy|de:apotheke|fr:pharmacie|es,it,pt:farmacia|nl:apotheek|pl:apteka|ru:аптека|tr:eczane|el:φαρμακείο|ja:薬局"),
+        ("amenity\0fuel", "fuel|de:tankstelle|fr:carburant|es:gasolinera|it:benzinaio|nl:tankstation|pl:stacja|pt:posto|ru:азс|tr:benzin|el:βενζινάδικο|ja:ガソリンスタンド"),
+        ("amenity\0bank", "bank|fr:banque|es,it,pt:banco banca|ru:банк|tr:banka|el:τράπεζα|ja:銀行"),
+        ("amenity\0atm", "atm|de:geldautomat bankomat|fr:distributeur|es:cajero|it:bancomat|nl:geldautomaat|pl:bankomat|ru:банкомат|el:ατμ"),
+        ("amenity\0restaurant", "restaurant|es,pt:restaurante|it:ristorante|pl:restauracja|ru:ресторан|tr:restoran|el:εστιατόριο|ja:レストラン"),
+        ("amenity\0cafe", "cafe|de:kaffeehaus|es,pt:cafeteria|it:caffe|pl:kawiarnia|ru:кафе|tr:kafe|el:καφετέρια|ja:カフェ"),
+        ("amenity\0fast_food", "fast food|de:schnellimbiss imbiss|fr:restauration rapide|es:comida rapida|nl:snackbar|el:ταχυφαγείο|ja:ファストフード"),
+        ("amenity\0bar", "bar|ru:бар|el:μπαρ|ja:バー"),
+        ("amenity\0pub", "pub bar|de:kneipe lokal|ru:паб|el:παμπ|ja:パブ"),
+        ("amenity\0school", "school|de:schule|fr:ecole|es:escuela colegio|it:scuola|nl:school|pl:szkola|pt:escola|ru:школа|tr:okul|el:σχολείο|ja:学校"),
+        ("amenity\0kindergarten", "kindergarten|fr:jardin enfants|es:guarderia|it:asilo|pl:przedszkole|ru:детский сад|el:νηπιαγωγείο|ja:幼稚園"),
+        ("amenity\0hospital", "hospital|de:krankenhaus klinik|fr:hopital|it:ospedale|nl:ziekenhuis|pl:szpital|ru:больница|tr:hastane|el:νοσοκομείο|ja:病院"),
+        ("amenity\0doctors", "doctor|de:arzt|fr:docteur medecin|es,pt:medico|it:dottore medico|nl:arts huisarts|pl:lekarz|ru:врач|tr:doktor|el:γιατρός|ja:医院"),
+        ("amenity\0dentist", "dentist|de:zahnarzt|fr:dentiste|es,it,pt:dentista|nl:tandarts|pl:dentysta|ru:стоматолог|el:οδοντίατρος|ja:歯医者"),
+        ("amenity\0post_office", "post office|de:postamt post|fr:bureau poste|es:correos|it:ufficio postale|nl:postkantoor|pl:poczta|pt:correios|ru:почта|el:ταχυδρομείο|ja:郵便局"),
+        ("amenity\0police", "police|de:polizei|es,pt:policia|it:polizia|nl:politie|pl:policja|ru:полиция|tr:polis|el:αστυνομία|ja:警察"),
+        ("amenity\0library", "library|de:bucherei bibliothek|fr:bibliotheque|es,it,pt:biblioteca|nl:bibliotheek|pl:biblioteka|ru:библиотека|tr:kutuphane|el:βιβλιοθήκη|ja:図書館"),
+        ("amenity\0parking", "parking|de:parkplatz|es:aparcamiento|it:parcheggio|nl:parkeren|pt:estacionamento|ru:парковка|tr:otopark|el:πάρκινγκ|ja:駐車場"),
+        ("amenity\0toilets", "toilet|de:wc toilette|fr:toilettes|es:aseos|it:bagno|pl:toaleta|ru:туалет|el:τουαλέτα|ja:トイレ"),
+        ("amenity\0cinema", "cinema|de,pl:kino|es:cine|nl:bioscoop|ru:кинотеатр|tr:sinema|el:κινηματογράφος|ja:映画館"),
+        ("shop\0supermarket", "supermarket|de,nl:supermarkt|fr:supermarche|es,pt:supermercado|it:supermercato|ru:супермаркет|tr:market|el:σουπερμάρκετ|ja:スーパー"),
+        ("shop\0bakery", "bakery|de:backer backerei|fr:boulangerie|es:panaderia|it:panetteria|nl:bakkerij|pl:piekarnia|pt:padaria|ru:пекарня|tr:firin|el:φούρνος|ja:パン屋"),
+        ("shop\0butcher", "butcher|de:fleischerei metzgerei|fr:boucher boucherie|es:carniceria|it:macelleria|nl:slagerij|pl:miesny|pt:acougue|el:κρεοπωλείο|ja:精肉店"),
+        ("shop\0hairdresser", "hairdresser|de:frisor friseur|fr:coiffeur|es:peluqueria|it:parrucchiere|nl:kapper|pl:fryzjer|pt:cabeleireiro|ru:парикмахерская|tr:kuafor|el:κομμωτήριο|ja:美容院"),
+        ("shop\0convenience", "convenience store|de:tante emma laden|fr:epicerie|nl:buurtsuper|ja:コンビニ"),
+        ("shop\0florist", "florist|de:blumenladen|fr:fleuriste|es:floristeria|it:fioraio|nl:bloemist|pl:kwiaciarnia|pt:floricultura|el:ανθοπωλείο|ja:花屋"),
+        ("shop\0clothes", "clothes shop|de:bekleidungsgeschaft|fr:magasin vetements|es:tienda ropa|it:abbigliamento|nl:kledingwinkel|pl:odziez|pt:roupas|el:ρούχα|ja:衣料品店"),
+        ("tourism\0hotel", "hotel|it:albergo|ru:отель гостиница|tr:otel|el:ξενοδοχείο|ja:ホテル"),
+        ("tourism\0museum", "museum|fr:musee|es,it,pt:museo|pl:muzeum|ru:музей|tr:muze|el:μουσείο|ja:美術館 博物館"),
+        ("leisure\0playground", "playground|de:spielplatz|fr:aire jeux|es:parque infantil|it:parco giochi|nl:speeltuin|pl:plac zabaw|el:παιδική χαρά|ja:公園"),
+        ("railway\0station", "station|de:bahnhof|fr:gare|es:estacion|it:stazione|pl:dworzec|ru:вокзал|el:σταθμός|ja:駅"),
+        ("aeroway\0aerodrome", "airport|de:flughafen|fr:aeroport|es,pt:aeropuerto aeroporto|it:aeroporto|nl:luchthaven|pl:lotnisko|ru:аэропорт|tr:havalimani|el:αεροδρόμιο|ja:空港"),
+    ]
+    let l = langs_for_land(land)
+    for (rule_tag, spec) in rules {
+        if !std.bytes.eq(tag, rule_tag) { continue }
+        let at: u64 = 0
+        while at <= spec.len() {
+            let end = std.bytes.find_byte(spec, at, spec.len(), '|')
+            let colon = std.bytes.find_byte(spec, at, end, ':')
+            if colon == end { out.push(spec[at..end]) } else {
+                let (mask, c) = (0u32, at)
+                while c + 2 <= colon {
+                    let (b0, b1) = (spec.byte(c), spec.byte(c + 1))
+                    for i in 0..langs.len() { if b0 == langs[i].0.byte(0) && b1 == langs[i].0.byte(1) { mask |= 1u32 << i.to_u32(); break } }
+                    c += 3
+                }
+                if l & mask != 0 { out.push(spec[colon + 1..end]) }
+            }
+            at = end + 1
+        }
+        return
+    }
+}

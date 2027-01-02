@@ -1,16 +1,33 @@
 namespace capillary.geo
 
 test "distances match known values" {
-    // Cologne cathedral to Berlin Brandenburg Gate: about 477 km.
-    let d = distance(509413000, 69583000, 525163000, 133777000)
-    assert d > 460_000.0 && d < 495_000.0
-    // One thousandth of a degree of latitude is about 111 m.
-    let n = distance(500000000, 80000000, 500010000, 80000000)
-    assert n > 110.0 && n < 113.0
+    let (d, n) = (distance(509413000, 69583000, 525163000, 133777000), distance(500000000, 80000000, 500010000, 80000000))
+    assert d > 460_000.0 && d < 495_000.0 && n > 110.0 && n < 113.0
 }
 
 test "a point beside a line is measured to the line, not to its ends" {
-    let line: Vec<i32> = [500000000, 80000000, 500000000, 80200000]
-    let d = line_distance(500010000, 80100000, lon_scale(500010000), line)
+    let d = line_distance(500010000, 80100000, lon_scale(500010000), [500000000i32, 80000000, 500000000, 80200000])
     assert d > 110.0 && d < 113.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_distance_zero_alloc(lat1: i32, lon1: i32, lat2: i32, lon2: i32, scale: f64) -> u64 {
+    distance_scaled(lat1, lon1, lat2, lon2, scale).to_u64()
+}
+
+test "verify distance_scaled agrees with distance_sq_scaled and allocates nothing" {
+    assert run_distance_zero_alloc(482_082_000, 163_738_000, 482_100_000, 163_800_000, lon_scale(482_082_000)) > 0
+    verify.property(seed: 77, trials: 200) { mut t =>
+        let (lat1, lon1) = (460_000_000i32 + t.uint_span(0, 30_000_000).to_i32(), 100_000_000i32 + t.uint_span(0, 70_000_000).to_i32())
+        let (lat2, lon2) = (460_000_000i32 + t.uint_span(0, 30_000_000).to_i32(), 100_000_000i32 + t.uint_span(0, 70_000_000).to_i32())
+        let sc = lon_scale(lat1)
+        let (d, sq) = (distance_scaled(lat1, lon1, lat2, lon2, sc), distance_sq_scaled(lat1, lon1, lat2, lon2, sc))
+        d >= 0.0 && distance_scaled(lat1, lon1, lat1, lon1, sc) == 0.0 && (d * d - sq).abs() <= sq * 1.0e-9 + 1.0e-6
+    }
+}
+
+pub fn bench_distance_scaled(mut b: std.perf.Bencher) -> u64 {
+    let (scale, acc) = (lon_scale(482_082_000), 0u64)
+    while b.step() { acc = acc.wrapping_add(distance_scaled(482_082_000, 163_738_000, 482_150_000, 163_900_000, scale).to_u64()) }
+    acc
 }

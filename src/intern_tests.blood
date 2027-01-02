@@ -2,11 +2,27 @@ namespace capillary.intern
 
 test "strings keep their number through growth" {
     let it = Interner.new(16)
-    for i in 0..5000 { assert it.add(std.bytes.of_str("name $i")).to_u64() == i + 1 }
-    for i in 0..5000 { assert it.add(std.bytes.of_str("name $i")).to_u64() == i + 1 }
-    assert it.len() == 5001
-    assert std.bytes.eq(it.at(1235), b"name 1234")
-    assert it.find(b"name 4999") is .Some(_)
-    assert it.find(b"name 5000") is .None
-    assert it.add(b"") == 0
+    for _pass in 0..2 { for i in 0..5000 { assert it.add(std.bytes.of_str("name $i")).to_u64() == i + 1 } }
+    assert it.len() == 5001 && std.bytes.eq(it.at(1235), b"name 1234")
+    assert it.find(b"name 4999") is .Some(_) && it.find(b"name 5000") is .None && it.add(b"") == 0
+}
+
+test "verify Interner agrees with reference Map model" {
+    verify.property(seed: 42, trials: 80) { mut t =>
+        let (it, ref_map, ref_list): (Interner, Map<str, u32>, Vec<str>) = (Interner.new(8), Map.new(), [""])
+        for _i in 0..1 + t.pick(48) {
+            let s = if t.pick(8) == 0 { "" }
+                else if ref_list.len() > 1 && t.bool() { ref_list[t.pick(ref_list.len())].clone() } else { t.ascii(16) }
+            let (raw, got) = (std.bytes.of_str(s), it.add(std.bytes.of_str(s)))
+            if s.is_empty() { if got != 0 || !(it.find(raw) is .Some(0)) { return false }; continue }
+            if ref_map.get_cloned(s) is .Some(want) { if got != want { return false } } else {
+                let want = ref_list.len().to_u32()
+                if got != want { return false }
+                ref_map.insert(s.clone(), want); ref_list.push(s.clone())
+            }
+            let .Some(found) = it.find(raw) else { return false }
+            if found != got || !std.bytes.eq(it.at(got), raw) { return false }
+        }
+        it.len() == ref_list.len()
+    }
 }

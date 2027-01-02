@@ -1,13 +1,26 @@
-/// Short forms people write in addresses, and what they stand for: "Av. da Liberdade", "ul. Długa".
-/// Works in both directions, because the map has some short forms as well.
+/// Short forms in addresses and street/region word sets, already simplified like names.
 namespace capillary.shorts
 
-/// Which words can stand for each other, already simplified like names.
 pub struct Shorts {
-    priv pairs: Vec<(str, str)>,
-    priv numbers: Vec<(str, str)>,
-    /// Words that say what kind of street it is or on which side of it, but not which one.
+    priv others_map: Map<Vec<u8>, Vec<str>>,
+    priv others_bloom: Option<sketch.Bloom>,
     priv ways: Vec<str>,
+    priv ways_by_len: Vec<(u64, u64)>,
+    priv ways_max_len: u64,
+    priv ways_set: Set<str>,
+}
+
+priv fn roman() -> [(view str, view str); 16] {
+    [("1", "i"), ("2", "ii"), ("3", "iii"), ("4", "iv"), ("5", "v"), ("6", "vi"), ("7", "vii"), ("8", "viii"),
+     ("9", "ix"), ("10", "x"), ("11", "xi"), ("20", "xx"), ("24", "xxiv"), ("25", "xxv"), ("27", "xxvii"), ("29", "xxix")]
+}
+
+priv fn push_other(mut map: Map<Vec<u8>, Vec<str>>, key: [u8], move val: str) {
+    if map.index_of_slice_opt(key) is .Some(idx) {
+        if !map.values_view()[idx].contains(val) { map.push_at(idx, move val) }
+    } else {
+        map.insert(key.to_vec(), [move val])
+    }
 }
 
 pub fn Shorts.new() -> Shorts {
@@ -40,10 +53,14 @@ pub fn Shorts.new() -> Shorts {
         ("i", "primo"), ("ii", "secondo"), ("iv", "quattro"), ("xx", "venti"), ("xxv", "venticinque"), ("josef", "joseph"), ("territory", "territories"), ("kampung", "kampong"),
     ]
     let tokens = capillary.text.Tokens.new()
-    let pairs: Vec<(str, str)> = []
-    for p in list { pairs.push((simple(p.0, mut tokens), simple(p.1, mut tokens))) }
-    // "Str. Mihai Eminescu" outside Germany. For "Damstr. 5" see `straat` in the search.
-    for long in ["strada", "straat", "street"] { pairs.push(("strasse", simple(long, mut tokens))) }
+    let others_map: Map<Vec<u8>, Vec<str>> = Map.with_capacity(512)
+    for p in list {
+        let (a, b) = (simple(p.0, mut tokens), simple(p.1, mut tokens))
+        push_other(mut others_map, a, b.clone())
+        if a != "strasse" { push_other(mut others_map, b, move a) }
+    }
+    for long in ["strada", "straat", "street"] { push_other(mut others_map, b"strasse", simple(long, mut tokens)) }
+    for p in roman() { if p.1.len() > 1 { push_other(mut others_map, p.1, "${p.0}") } }
     let kinds: [view str; 175] = [
         "street", "st", "road", "rd", "avenue", "ave", "av", "lane", "ln", "drive", "dr", "court", "ct", "crt", "place", "pl", "way", "boulevard", "blvd", "circle", "cir",
         "terrace", "ter", "square", "sq", "highway", "hwy", "route", "rte", "parkway", "pkwy", "expressway", "expy", "expwy", "freeway", "fwy", "estate", "estates", "est", "ests", "trail", "trl", "plaza", "plz", "crescent", "cres", "close", "walk", "row",
@@ -56,131 +73,105 @@ pub fn Shorts.new() -> Shorts {
         "caddesi", "cad", "cadde", "sokak", "sok", "sk", "mahallesi", "mah", "bulvarı", "jalan", "jl", "ถนน",
         "gate", "gata", "vei", "veg", "tänav", "tn", "mnt", "maantee", "puiestee", "pst", "tie", "katu", "cesta", "grove", "gr", "tce", "tc", "cl", "wy", "esp", "esplanade", "parade", "pde", "cct", "circuit",
     ]
-    let ways: Vec<str> = []
-    for k in kinds { ways.push(simple(k, mut tokens)) }
-    Shorts { pairs, numbers: roman(), ways }
-}
-
-/// Whether a word alone says nothing about which street is meant.
-pub fn Shorts.is_way(s: Shorts, word: [u8]) -> bool {
-    for w in s.ways { if std.bytes.eq(std.bytes.of_str(w), word) { return true } }
-    false
-}
-
-priv fn roman() -> Vec<(str, str)> {
-    let list: [(view str, view str); 16] = [
-        ("1", "i"), ("2", "ii"), ("3", "iii"), ("4", "iv"), ("5", "v"), ("6", "vi"), ("7", "vii"), ("8", "viii"), ("9", "ix"), ("10", "x"),
-        ("11", "xi"), ("20", "xx"), ("24", "xxiv"), ("25", "xxv"), ("27", "xxvii"), ("29", "xxix"),
-    ]
-    let out: Vec<(str, str)> = []
-    for p in list { out.push(("${p.0}", "${p.1}")) }
-    out
-}
-
-/// "Via 4 Novembre" is also "Via IV Novembre" and "Via Quattro Novembre". Only before a month. "due" is simplified to "du".
-pub fn Shorts.dates(s: Shorts, word: [u8], next: [u8], mut out: Vec<str>) {
-    let month = false
-    for m in ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"] {
-        if std.bytes.eq(next, m) { month = true }
+    let (ways, ways_max_len, ways_set): (Vec<str>, u64, Set<str>) = ([], 0, Set.with_capacity(350))
+    for k in kinds {
+        let s = simple(k, mut tokens)
+        if s.len() > ways_max_len { ways_max_len = s.len() }
+        let _ = ways_set.insert(s.clone())
+        ways.push(move s)
     }
-    if !month { return }
-    for p in s.numbers {
-        if std.bytes.eq(word, std.bytes.of_str(p.0)) { out.push(p.1.clone()) }
-        // Longer ones are in `others`.
-        if word.len() == 1 && std.bytes.eq(word, std.bytes.of_str(p.1)) { out.push(p.0.clone()) }
+    ways.sort_unstable_by { (a: str, b: str) -> Ordering => a.len().cmp(b.len()) }
+    let ways_by_len = Vec.filled(ways_max_len + 1, (0u64, 0u64))
+    let wi: u64 = 0
+    while wi < ways.len() {
+        let wl = ways[wi].len(); let start = wi
+        while wi < ways.len() && ways[wi].len() == wl { wi += 1 }
+        ways_by_len[wl] = (start, wi)
     }
-    let spoken: [(view str, view str); 5] = [("2", "du"), ("4", "quattro"), ("20", "venti"), ("25", "venticinque"), ("24", "ventiquattro")]
-    for p in spoken {
+    let others_bloom: Option<sketch.Bloom> = if (try sketch.Bloom.with_fpr(512, 0.01, 0x243f_6a88_85a3_08d3u64)) is .Ok(b) {
+        for k in others_map.keys_view() { b.insert_bytes(k.view_of()) }
+        .Some(b)
+    } else { .None }
+    Shorts { others_map, others_bloom, ways, ways_by_len, ways_max_len, ways_set }
+}
+
+@inline pub fn Shorts.is_way(s: Shorts, word: [u8]) -> bool { s.ways_set.contains_bytes(word) }
+
+/// Italian date-street numerals before a month ("Via 4/IV/Quattro Novembre").
+pub fn Shorts.dates(_s: Shorts, word: [u8], next: [u8], mut out: Vec<str>) {
+    if next.len() < 5 || next.len() > 9 || !capillary.text.is_one_of(next, [
+        "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre",
+    ]) { return }
+    for p in roman() {
+        if std.bytes.eq(word, p.0) { out.push("${p.1}") }
+        else if p.1.len() == 1 && std.bytes.eq(word, p.1) { out.push("${p.0}") }
+    }
+    for p in [("2", "du"), ("4", "quattro"), ("20", "venti"), ("25", "venticinque"), ("24", "ventiquattro")] {
         if std.bytes.eq(word, p.0) { out.push("${p.1}") }
         if std.bytes.eq(word, p.1) { out.push("${p.0}") }
     }
 }
 
-/// Whether an unknown word is such a word with one mistake: "Aveue", "Raod".
 pub fn Shorts.is_nearly_way(s: Shorts, word: [u8]) -> bool {
-    if word.len() < 3 { return false }
-    for w in s.ways { if (w.len() > 3 || (w.len() == 3 && word.len() > 3)) && capillary.search.edits(std.bytes.of_str(w), word, 1) <= 1 { return true } }
+    let n = word.len()
+    if n < 3 || n > s.ways_max_len + 2 { return false }
+    let lo = std.num.max(n.saturating_sub(2), if n > 3 { 3u64 } else { 4u64 })
+    let hi = std.num.min(n + 2, s.ways_max_len)
+    for wl in lo..hi + 1 {
+        let (a, b) = s.ways_by_len[wl]
+        for i in a..b { if capillary.text.edits(s.ways[i], word, 1) <= 1 { return true } }
+    }
     false
 }
 
-/// Words that say what kind of town or region it is.
 pub fn is_region(word: [u8]) -> bool {
-    for w in ["city", "county", "state", "province", "district", "region", "republic", "municipality", "town", "township", "borough", "provincia", "departamento", "distrito",
-        "municipio", "republica", "republika", "kreis", "landkreis", "comune", "commune", "gmina", "powiat", "wojewodztwo", "woj", "stadt", "grad", "linn", "kula", "alevik", "alev", "vald", "van", "город", "городской", "округ", "район", "область", "обл",
-        "край", "республика", "область", "район", "місто"] { if std.bytes.eq(word, w) { return true } }
-    false
+    word.len() >= 3 && word.len() <= 20 && capillary.text.is_one_of(word, [
+        "city", "county", "state", "province", "district", "region", "republic", "municipality", "town", "township", "borough", "provincia", "departamento", "distrito",
+        "municipio", "republica", "republika", "kreis", "landkreis", "comune", "commune", "gmina", "powiat", "wojewodztwo", "woj", "stadt", "grad", "linn", "kula", "alevik", "alev", "vald", "van",
+        "город", "городской", "округ", "район", "область", "обл", "край", "республика", "місто",
+    ])
 }
 
-/// "83rd" is also "83", and the other way round before a word for a street, see `Shorts.others`.
 pub fn ordinals(word: [u8], next: [u8], mut out: Vec<str>) {
-    let digits: u64 = 0
-    while digits < word.len() && word[digits] >= '0' && word[digits] <= '9' { digits += 1 }
+    let digits = 0u64
+    while digits < word.len() && capillary.text.is_digit(word[digits]) { digits += 1 }
     if digits == 0 || digits > 3 { return }
-    let number = std.text.from_utf8_lossy(word[0..digits])
     if digits + 2 == word.len() {
-        for end in ["st", "nd", "rd", "th"] { if std.bytes.eq(word[digits..word.len()], end) { out.push(number.clone()) } }
+        if capillary.text.is_one_of(word[digits..word.len()], ["st", "nd", "rd", "th"]) { out.push(std.text.from_utf8_lossy(word[0..digits])) }
         return
     }
-    if digits != word.len() { return }
-    let way = false
-    for w in ["street", "st", "sankt", "avenue", "avenu", "ave", "road", "rd", "drive", "dr", "place", "lane", "ln", "court", "ct", "terrace", "ter"] { if std.bytes.eq(next, w) { way = true } }
-    if !way { return }
-    let last = word[digits - 1]
-    let teen = digits > 1 && word[digits - 2] == '1'
+    if digits != word.len() || !capillary.text.is_one_of(next, [
+        "street", "st", "sankt", "avenue", "avenu", "ave", "road", "rd", "drive", "dr", "place", "lane", "ln", "court", "ct", "terrace", "ter",
+    ]) { return }
+    let (number, last, teen) = (std.text.from_utf8_lossy(word[0..digits]), word[digits - 1], digits > 1 && word[digits - 2] == '1')
     out.push("$number${if teen { "th" } else if last == '1' { "st" } else if last == '2' { "nd" } else if last == '3' { "rd" } else { "th" }}")
 }
 
 priv fn simple(word: view str, mut tokens: capillary.text.Tokens) -> str {
     tokens.clear()
-    capillary.text.tokenize(std.bytes.of_str(word), mut tokens)
+    capillary.text.tokenize(word, mut tokens)
     std.text.from_utf8_lossy(tokens.token(0))
 }
 
-/// Adds the other forms of `word`, which was typed as `typed`.
 pub fn Shorts.others(s: Shorts, word: [u8], typed: [u8], mut out: Vec<str>) {
-    // "Straße" is German. Only "str" can mean something else.
-    let is_street = std.bytes.eq(word, b"strasse")
-    if is_street && typed.len() != 3 { return }
-    for p in s.pairs {
-        if std.bytes.eq(std.bytes.of_str(p.0), word) { out.push(p.1.clone()) }
-        else if std.bytes.eq(std.bytes.of_str(p.1), word) && p.0 != "strasse" { out.push(p.0.clone()) }
+    if std.bytes.eq(word, b"strasse") && typed.len() != 3 { return }
+    if s.others_bloom is .Some(b) && !b.contains_bytes(word) { return }
+    if s.others_map.index_of_slice_opt(word) is .Some(idx) {
+        for f in s.others_map.values_view()[idx] { out.push(f.clone()) }
     }
-    // A number becomes Roman only before a month, see `dates`.
-    if word.len() > 1 { for p in s.numbers { if std.bytes.eq(word, std.bytes.of_str(p.1)) { out.push(p.0.clone()) } } }
 }
 
-test "numbered streets" {
+test "ordinals and short forms" {
     let out: Vec<str> = []
-    ordinals(b"83", b"ave", mut out)
-    ordinals(b"12", b"street", mut out)
-    ordinals(b"30th", b"street", mut out)
-    ordinals(b"5", b"foch", mut out)
+    ordinals(b"83", b"ave", mut out); ordinals(b"12", b"street", mut out); ordinals(b"30th", b"street", mut out); ordinals(b"5", b"foch", mut out)
     assert out.len() == 3 && out[0] == "83rd" && out[1] == "12th" && out[2] == "30"
-}
-
-test "short forms work both ways, in the simplified spelling" {
     let s = Shorts.new()
-    let out: Vec<str> = []
-    s.others(b"av", b"Av", mut out)
-    assert out.contains("avenida")
-    out.clear()
-    s.others(b"ru", b"Rue", mut out)
-    assert out.len() == 1 && out[0] == "r"
-    out.clear()
-    s.others(b"strasse", b"Str", mut out)
-    assert out.contains("strada")
-    out.clear()
-    s.others(b"strasse", b"Strasse", mut out)
-    assert out.is_empty()
-    s.dates(b"2", b"giugno", mut out)
-    assert out.contains("ii") && out.contains("du")
-    out.clear()
-    s.dates(b"20", b"agosto", mut out)
-    assert out.contains("xx")
-    out.clear()
-    s.dates(b"v", b"maggio", mut out)
-    assert out.contains("5")
-    out.clear()
-    s.dates(b"2", b"platz", mut out)
-    assert out.is_empty()
+    out.clear(); s.others(b"av", b"Av", mut out); assert out.contains("avenida")
+    out.clear(); s.others(b"ru", b"Rue", mut out); assert out.len() == 1 && out[0] == "r"
+    out.clear(); s.others(b"strasse", b"Str", mut out); assert out.contains("strada")
+    out.clear(); s.others(b"strasse", b"Strasse", mut out); assert out.is_empty()
+    s.dates(b"2", b"giugno", mut out); assert out.contains("ii") && out.contains("du")
+    out.clear(); s.dates(b"20", b"agosto", mut out); assert out.contains("xx")
+    out.clear(); s.dates(b"v", b"maggio", mut out); assert out.contains("5")
+    out.clear(); s.dates(b"2", b"platz", mut out); assert out.is_empty()
 }

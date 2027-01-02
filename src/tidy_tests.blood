@@ -1,0 +1,46 @@
+namespace capillary.tidy
+
+priv fn cleaned(query: str) -> str {
+    let (tokens, out) = (capillary.text.Tokens.new(), std.bytes.Bytes.new())
+    capillary.text.tokenize(std.bytes.of_str(query), mut tokens)
+    if !clean(std.bytes.of_str(query), tokens, mut out) { "=" } else { out.to_str() ?? "?" }
+}
+
+test "flats, floors and offices are left out, houses are not" {
+    for q in ["Flat 3", "Calle 5 # 23-45, Bogotá", "Hauptstraße 5, Bonn", "Ste Marie"] { assert cleaned(q) == "=" }
+    for x in [
+        ("Flat 3, 10 Church Road", "10 Church Road"), ("5th Floor, 85 King Street", "85 King Street"),
+        ("12000 Main St, Suite 3600, Dallas TX", "12000 Main St, Dallas TX"),
+        ("Suite 3600 San Francisco CA 94105", "San Francisco CA 94105"), ("Hauptstraße 5, 2. Etage, Bonn", "Hauptstraße 5, Bonn"),
+        ("Belgrano 1948, 4to piso, depto A, Buenos Aires", "Belgrano 1948, Buenos Aires"),
+        ("Варшавское 36 этаж 1 Москва", "Варшавское 36 Москва"), ("#1600 Miami FL 33156", "Miami FL 33156"),
+        ("Shop No 4, 120 Gokhale Road", "120 Gokhale Road"), ("Appartement n°8 63 avenue Foch", "63 avenue Foch"),
+        ("3300 Preston Highway <https://www.hotels.com/zip/40213> Louisville", "3300 Preston Highway Louisville"),
+        ("Hauptstraße 5<br/>Bonn, https://bonn.de/a?b=5 Germany", "Hauptstraße 5 Bonn, Germany"),
+        ("2 rue Carnot BP 549 59605 Maubeuge", "2 rue Carnot 59605 Maubeuge"),
+        ("115 Trafalgar Road P.O. Box 255 Georgetown", "115 Trafalgar Road Georgetown"),
+    ] { assert cleaned(x.0) == x.1 }
+}
+
+test "postcodes are written as on the map" {
+    for q in ["Walla Walla", "8371 La Mesa Blvd, La Mesa"] { assert cleaned(q) == "=" }
+    for x in [
+        ("10 Downing Street, SW1A2AA", "10 Downing Street, SW1A 2AA"), ("Dewdney Road V2X3J2, ", "Dewdney Road V2X 3J2 "),
+        ("Hoefkade 35, 2526BN Den Haag", "Hoefkade 35, 2526 BN Den Haag"), ("Lancaster PA 17602-1234", "Lancaster PA 17602 "),
+        ("5 Rue Foch, 75007 Paris, 75007 Paris, France", "5 Rue Foch, 75007 Paris, France"),
+        ("1678,1678 BIS,1678 A Voltead", "1678 Voltead"),
+        ("Avenida Sarmiento 2645,2647,2645 BIS, Montevideo", "Avenida Sarmiento 2645, Montevideo"),
+    ] { assert cleaned(x.0) == x.1 }
+}
+
+test "verify tidy.clean never traps, preserves UTF-8, and is idempotent" {
+    verify.property(seed: 31, trials: 60) { mut t =>
+        let (bytes, tokens, out) = (std.bytes.of_str(t.utf8(64)), capillary.text.Tokens.new(), std.bytes.Bytes.new())
+        capillary.text.tokenize(bytes, mut tokens)
+        if !clean(bytes, tokens, mut out) { return true }
+        let (valid, t2, out2) = ((try std.bytes.validate_utf8(out)).is_ok(), capillary.text.Tokens.new(), std.bytes.Bytes.new())
+        capillary.text.tokenize(out, mut t2)
+        let idem = !clean(out, t2, mut out2) || std.bytes.eq(out2, out)
+        valid && idem && out.len() <= bytes.len() + 16
+    }
+}

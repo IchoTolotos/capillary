@@ -1,141 +1,184 @@
 namespace capillary.build
 
+priv fn utf8(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+pub fn build_from_text(text: [u8], path: str) -> Report needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, BadDump, capillary.registers.BadRegister }
+{ build(.Some(text), Vec.filled(capillary.dump.LANDS, true), path, "")?.1 }
+
+pub fn build_with_addresses(text: [u8], path: str, addresses: str) -> Report needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, BadDump, capillary.registers.BadRegister }
+{ build(.Some(text), Vec.filled(capillary.dump.LANDS, true), path, addresses)?.1 }
+
 priv fn x_of(doc: u32) -> u16 { (doc % 60_000).to_u16() + 5 }
 
-/// Packs the entries like the builder does and reads them back.
 priv fn packed(docs: Vec<u32>) -> Vec<u32> {
     let blocks = Blocks.new()
-    for d in docs { blocks.add(d, Glance { standing: d.to_u64() * 0x101 & 0xff_ffff_ffff, kind: 1, west: x_of(d) - 3, south: 7, east: x_of(d) + 9, north: 30_000, x: x_of(d), y: 7 }, d.to_u64() % 60) }
-    blocks.close()
-    blocks.data.push_u64_le(0)
-    let spans: [capillary.index.Span; 25] = [capillary.index.Span { at: 0, len: 0 }; 25]
+    for d in docs {
+        let (x, st) = (x_of(d), d.to_u64() * 0x101 & 0xff_ffff_ffff)
+        blocks.add(d, Glance { standing: st, kind: 1, west: x - 3, south: 7, east: x + 9, north: 30_000, x, y: 7 }, d.to_u64() % 60)
+    }
+    blocks.close(); blocks.data.push_u64_le(0)
+    let spans: [capillary.index.Span; 34] = [capillary.index.Span { at: 0, len: 0 }; 34]
     spans[capillary.index.BLOCKS] = capillary.index.Span { at: 0, len: blocks.bytes.len() }
     spans[capillary.index.POSTINGS] = capillary.index.Span { at: blocks.bytes.len(), len: blocks.data.len() }
-    let file = std.bytes.Bytes.new()
-    file.push_bytes(blocks.bytes)
-    file.push_bytes(blocks.data)
+    let file = std.bytes.Bytes.new(); file.push_bytes(blocks.bytes); file.push_bytes(blocks.data)
     let d = file.view_of()
-    let db = capillary.index.Db { d, l: capillary.index.Layout { spans, docs: 0, terms: 0, houses: 0, term_bits: 0, beginnings: 0 } }
-    let out: Vec<u32> = []
-    let block: [u32; 64] = [0u32; 64]
+    let layout = capillary.index.Layout { spans, docs: 0, terms: 0, houses: 0, term_bits: 0, beginnings: 0 }
+    let db = capillary.index.Db { d, l: layout }
+    let (out, block): (Vec<u32>, [u32; 64]) = ([], [0u32; 64])
     for i in 0..docs.len() {
-        if i % 64 == 0 {
-            db.unpack(i / 64, mut block)
-            assert db.block_first(i / 64) == docs[i]
-        }
-        let b = db.block(i / 64)
-        // What the hints say is never too bad, and not far off for the best.
-        let (less, more) = db.hints(i / 64).get(d, i % 64)
-        let points = b.standing.to_i64() - less
-        let own = (docs[i].to_u64() * 0x101 & 0x7ff).to_i64()
+        if i % 64 == 0 { db.unpack(i / 64, mut block); assert db.block_first(i / 64) == docs[i] }
+        let (b, (less, more)) = (db.block(i / 64), db.hints(i / 64).get(d, i % 64))
+        let (points, own) = (b.standing.to_i64() - less, (docs[i].to_u64() * 0x101 & 0x7ff).to_i64())
         assert points >= own && (points - own < 8 || less == 120) && b.letters.to_u64() + more <= docs[i].to_u64() % 60
-        assert b.west <= x_of(docs[i]) - 3 && b.east >= x_of(docs[i]) + 9 && b.south == 7
-        out.push(block[i % 64])
+        assert b.west <= x_of(docs[i]) - 3 && b.east >= x_of(docs[i]) + 9 && b.south == 7; out.push(block[i % 64])
     }
     out
 }
 
-test "packed postings read back as they were" {
-    // Neighbours, wide gaps, lists of several terms in one block, and the largest numbers.
-    let lists: [Vec<u32>; 5] = [[], [], [], [], []]
+test "packed postings and bits_for round-trip" {
+    let (lists, at): ([Vec<u32>; 5], u32) = ([[], [], [], [67_108_863], []], 0)
     for i in 0..200 { lists[0].push(i.to_u32() + 5) }
-    let at: u32 = 0
-    for i in 0..300 {
-        at += 1 + (i * i % 977).to_u32() * 1000
-        lists[1].push(at)
-    }
+    for i in 0..300 { at += 1 + (i * i % 977).to_u32() * 1000; lists[1].push(at) }
     for i in 0..130 { lists[2].push(((i * 7919) % 100).to_u32() * 401_113) }
-    lists[3].push(67_108_863)
     for i in 0..64 { lists[4].push(if i < 63 { i.to_u32() } else { 4_294_967_295 }) }
     for l in lists { assert packed(l) == l }
+    for x in [(1u64, 0u64), (2, 1), (3, 2), (1 << 26, 26), ((1 << 26) + 1, 27)] { assert capillary.index.bits_for(x.0) == x.1 }
 }
 
-test "a number of bits holds every number below the limit" {
-    assert capillary.index.bits_for(1) == 0 && capillary.index.bits_for(2) == 1 && capillary.index.bits_for(3) == 2
-    assert capillary.index.bits_for(1 << 26) == 26 && capillary.index.bits_for((1 << 26) + 1) == 27
-}
-
-/// What the index says about areas and houses must be what the dump said, entry by entry, also behind the end of a country.
 test "every entry finds its area and its houses" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
         let dump = capillary.fixture.dump()
-        // More than two groups in each country, with several entries per area.
         for i in 0..300 {
-            let area = capillary.fixture.area("Town ${i / 3}", "", "Kreis", "${10_000 + i / 3}").replace("\"street\":\"@\",", "")
-            let place = capillary.fixture.place(1000 + i, "place", "village", "city", "0.4", "\"name\":{\"name\":\"Place $i\"},$area", "9.${100 + i}", "51.${100 + i}")
-            dump.push(if i < 150 { place } else { capillary.fixture.abroad(place, "dk") })
-            if i < 150 { continue }
-            let home = capillary.fixture.area("Town ${i / 3}", "", "Kreis", "${10_000 + i / 3}").replace("@", "Vej")
-            let house = capillary.fixture.place(500_000 + i, "building", "yes", "house", "0.0", "\"housenumber\":\"${i}\",$home", "9.${100 + i}", "51.${100 + i}")
-            dump.push(capillary.fixture.abroad(house, "dk"))
+            let base = capillary.fixture.area("Town ${i / 3}", "", "Kreis", "${10_000 + i / 3}")
+            let (lon, lat) = ("9.${100 + i}", "51.${100 + i}")
+            let pm = "\"name\":{\"name\":\"Place $i\"},${base.replace("\"street\":\"@\",", "")}"
+            let place = capillary.fixture.place(1000 + i, "place", "village", "city", "0.4", pm, lon, lat)
+            dump.push(if i < 150 { place } else { capillary.fixture.abroad(place, "dk") }); if i < 150 { continue }
+            let hm = "\"housenumber\":\"$i\",${base.replace("@", "Vej")}"
+            let hp = capillary.fixture.place(500_000 + i, "building", "yes", "house", "0.0", hm, lon, lat)
+            dump.push(capillary.fixture.abroad(hp, "dk"))
         }
-        let report = build_from_text(std.bytes.of_str(dump), "test.geo")?
-        let d = std.sys.Fs.read("test.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let places: u64 = 0
-        let entries: u64 = 0
-        let houses: u64 = 0
+        let report = build_from_text(std.bytes.of_str(dump), "test.geo")?; let d = std.sys.Fs.read("test.geo")?
+        let l = capillary.index.read_layout(d)?; let db = capillary.index.Db { d, l }
+        let (places, entries, houses): (u64, u64, u64) = (0, 0, 0)
         for id in 0..db.l.docs {
             if !db.has(id.to_u32()) { continue }
-            entries += 1
-            let doc = db.doc(id.to_u32())
+            entries += 1; let doc = db.doc(id.to_u32())
             for h in doc.first_house..doc.first_house + doc.houses {
-                houses += 1
-                assert db.doc_of_house(h) == id.to_u32()
-                let osm = db.house(h).osm & 0x3fff_ffff
-                if osm > 500_000 { assert std.text.from_utf8_lossy(db.string(db.house(h).number)) == "${osm - 500_000}" }
+                houses += 1; assert db.doc_of_house(h) == id.to_u32(); let osm = db.house(h).osm & 0x3fff_ffff
+                if osm > 500_000 { assert utf8(db.string(db.house(h).number)) == "${osm - 500_000}" }
             }
-            let osm = doc.osm & 0x3fff_ffff
-            if osm < 1000 { continue }
-            places += 1
-            assert std.text.from_utf8_lossy(capillary.reply.display_name(db, doc.names, 0)) == "Place ${osm - 1000}"
-            assert std.text.from_utf8_lossy(db.text(db.area_postcode(doc.area))) == "${10_000 + (osm - 1000) / 3}"
-            let town = std.text.from_utf8_lossy(db.text(db.area_part(doc.area, capillary.dump.CITY, 0)))
-            assert town == "Town ${(osm - 1000) / 3}"
-            let country = std.text.from_utf8_lossy(db.text(db.area_part(doc.area, capillary.index.AREA_PART_COUNTRY, 2)))
-            assert country == if osm < 1150 { "Germany" } else { "Denmark" }
-            assert doc.lat == 510_000_000 + (100 + osm - 1000).to_i32() * 10_000
+            let osm = doc.osm & 0x3fff_ffff; if osm < 1000 { continue }; places += 1
+            assert utf8(capillary.index.display_name(db, doc.names, 0)) == "Place ${osm - 1000}"
+            assert utf8(db.text(db.area_postcode(doc.area))) == "${10_000 + (osm - 1000) / 3}"
+            assert utf8(db.text(db.area_part(doc.area, capillary.dump.CITY, 0))) == "Town ${(osm - 1000) / 3}"
+            let cc = utf8(db.text(db.area_part(doc.area, capillary.index.AREA_PART_COUNTRY, 2)))
+            let want_cc = if osm < 1150 { "Germany" } else { "Denmark" }
+            assert cc == want_cc && doc.lat == 510_000_000 + (100 + osm - 1000).to_i32() * 10_000
         }
         assert places == 300 && entries == report.docs && entries < db.l.docs && houses == report.houses && houses == db.l.houses
-        // Denmark begins with a new group, and nothing is left behind.
         assert db.l.spans[capillary.index.COUNTRIES].len == 2 * capillary.index.COUNTRY_WORDS * 4
         assert db.u32_at(capillary.index.COUNTRIES, 8) == 0x646b && db.u32_at(capillary.index.COUNTRIES, 9) % 64 == 0
-        assert db.u32_at(capillary.index.COUNTRIES, 10).to_u64() == db.l.docs
-        assert !std.sys.Fs.exists("test.geo.parts")?
+        assert db.u32_at(capillary.index.COUNTRIES, 10).to_u64() == db.l.docs && !std.sys.Fs.exists("test.geo.parts")?
     }
 }
 
-test "a dump that is cut off, not sorted by country or without its header is refused" {
+test "bad dumps, stale versions and inconsistent house-number offsets are refused" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
-        let one = capillary.fixture.place(1, "place", "city", "city", "0.6", "\"name\":{\"name\":\"Halle\"},\"country_code\":\"de\"", "11.97", "51.48")
-        let other = capillary.fixture.abroad(one, "dk")
-        let header = capillary.fixture.header()
+        let halle = "\"name\":{\"name\":\"Halle\"},\"country_code\":\"de\""
+        let one = capillary.fixture.place(1, "place", "city", "city", "0.6", halle, "11.97", "51.48")
+        let (other, header) = (capillary.fixture.abroad(one, "dk"), capillary.fixture.header())
         let _ = build_from_text(std.bytes.of_str("$header$one$other"), "test.geo")?
-        for bad in ["$header$one$other$one", "$one$other", "$header$one${other[0..40]}", "$header$one{\"type\":\"Else\"}\n", header.clone()] {
+        for bad in ["$header$one$other$one", "$one$other", "$header$one${other[0..40]}", "$header$one{\"type\":\"Else\"}\n", header] {
             let report: Option<Report> = try build_from_text(std.bytes.of_str(bad), "bad.geo")
             assert report is .None && !std.sys.Fs.exists("bad.geo")? && !std.sys.Fs.exists("bad.geo.parts")?
         }
+        let _ = build_from_text(std.bytes.of_str(capillary.fixture.dump()), "ok.geo")?
+        let d = std.sys.Fs.read("ok.geo")?; let l = capillary.index.read_layout(d)?
+        let (off, docs_len) = (l.spans[capillary.index.NUMBER_AT].at, l.spans[capillary.index.NUMBER_DOCS].len)
+        for edit in [(8u64, 12u32), (off + 4, (docs_len + 1).to_u32()), (off + capillary.index.NUMBER_LISTS * 4, 0u32)] {
+            let bytes = std.bytes.Bytes.new(); bytes.push_bytes(d); bytes.put_u32_le(edit.0, edit.1)
+            let bad: Option<capillary.index.Layout> = try capillary.index.read_layout(bytes); assert bad is .None
+        }
     }
 }
 
-test "the reader rejects a stale format and inconsistent house-number offsets" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
-        let _ = build_from_text(std.bytes.of_str(capillary.fixture.dump()), "test.geo")?
-        let d = std.sys.Fs.read("test.geo")?
-        let layout = capillary.index.read_layout(d)?
-        let offsets = layout.spans[capillary.index.NUMBER_AT].at
-        let bytes = std.bytes.Bytes.new()
-        bytes.push_bytes(d)
-        bytes.put_u32_le(8, 12)
-        let stale: Option<capillary.index.Layout> = try capillary.index.read_layout(bytes)
-        assert stale is .None
-        bytes.put_u32_le(8, capillary.index.VERSION)
-        bytes.put_u64_le(offsets + 8, layout.spans[capillary.index.NUMBER_DOCS].len + 1)
-        let backwards: Option<capillary.index.Layout> = try capillary.index.read_layout(bytes)
-        assert backwards is .None
-        bytes.put_u64_le(offsets + 8, std.bytes.load_u64_le(d, offsets + 8))
-        bytes.put_u64_le(offsets + capillary.index.NUMBER_LISTS * 8, 0)
-        let short: Option<capillary.index.Layout> = try capillary.index.read_layout(bytes)
-        assert short is .None
+priv fn perm_sig(dump: str) -> Vec<str> needs { std.tasks.Tasks } {
+    let qs: [view str; 4] = ["Halle", "Königsberger Straße 6, Marburg", "Hamburg", "Neue Straße"]
+    let out: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Stdio.Null, capillary.paging.Ahead.Off } {
+        let d_opt: Option<Vec<u8>> = try capillary.fixture.build_bytes(dump, "perm.geo"); let .Some(d) = d_opt else { return out }
+        let .Ok(l) = try capillary.index.read_layout(d) else { return out }; let db = capillary.index.Db { d, l }
+        let s = capillary.search.Searcher.new()
+        for q in qs {
+            capillary.search.search(db, std.bytes.of_str(q), capillary.search.Request { limit: 3 }, mut s)
+            let line = "${s.hits.len()}:"
+            for h in s.hits {
+                let doc = db.doc(h.doc)
+                line.push(utf8(capillary.index.display_name(db, doc.names, 0)))
+                if h.house != capillary.search.NONE { line.push(" "); line.push(utf8(db.string(db.house(h.house).number))) }
+                line.push("|")
+            }
+            out.push(line)
+        }
+    }
+    out
+}
+
+test "verify build is invariant to input row permutation" {
+    let mb = capillary.fixture.mar("35043")
+    let rows: Vec<str> = [
+        capillary.fixture.city_row(1, "city", "0.66", "Halle (Saale)", "de", "11.97", "51.48"),
+        capillary.fixture.city_row(2, "village", "0.41", "Halle", "de", "9.56", "51.99"),
+        capillary.fixture.city_row(4, "city", "0.78", "Hamburg", "de", "10.0", "53.55"),
+        capillary.fixture.st_row(10, "Königsberger Straße", mb, "8.775", "50.778"),
+        capillary.fixture.st_row(12, "Neue Straße", mb, "8.776", "50.7781"),
+        capillary.fixture.hs_row(20, "6", mb, "Königsberger Straße", "8.7748", "50.7785"),
+    ]
+    provide { std.tasks.PoolTasks } {
+        let want = perm_sig(capillary.fixture.with_rows(capillary.fixture.header(), rows))
+        assert want.len() == 4
+        verify.property(seed: 41, trials: 25) { mut t =>
+            let idx: Vec<u64> = [i for i in 0..rows.len()]
+            for i in 0..idx.len() {
+                let j = i + t.pick(idx.len() - i)
+                let tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp
+            }
+            let perm = capillary.fixture.header()
+            for i in idx { perm.push(rows[i]) }
+            perm_sig(perm) == want
+        }
+    }
+}
+test "decode_zstd drains multi-megabyte expansion without truncation" {
+    let raw = std.bytes.Bytes.with_capacity(5 << 20)
+    for _ in 0..80_000 { raw.push_bytes(b"{\"type\":\"Place\",\"content\":[]}\n") }
+    let compressed = std.compress.zstd.compress(raw.view_of())
+    let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {
+        max_out: std.u64.MAX, max_window: 128 << 20, reject_large_window: false,
+    })
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    assert decode_zstd(mut dec, compressed.view_of(), mut out)
+    let _ = std.compress.zstd.Decoder.finish_with(move dec) { bytes => out.push_bytes(bytes) }?
+    assert std.bytes.eq(out.view_of(), raw.view_of())
+}
+
+test "street traversal covers corners, long segments and the date line in either direction" {
+    for seg in [
+        (10_000i32, -10_000i32, -10_000i32, 10_000i32, 3u64),
+        (0, -6_000_000, 0, 6_000_000, 601),
+        (-6_000_000, 0, 6_000_000, 0, 601),
+        (0, 1_799_990_000, 0, -1_799_990_000, 2),
+        (0, 1_800_000_000, 0, -1_799_990_000, 1),
+    ] {
+        let fwd: Vec<u64> = [street_cell(seg.0, seg.1)]
+        let rev: Vec<u64> = [street_cell(seg.2, seg.3)]
+        cross_cells(seg.0, seg.1, seg.2, seg.3, mut fwd)
+        cross_cells(seg.2, seg.3, seg.0, seg.1, mut rev)
+        assert fwd.len() == seg.4 && rev.len() == seg.4
+        for i in 0..seg.4 { assert fwd[i] == rev[seg.4 - i - 1] }
+        if seg.4 == 3 { assert fwd[1] == street_cell(0, 0) }
     }
 }

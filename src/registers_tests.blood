@@ -1,0 +1,137 @@
+namespace capillary.registers
+
+priv fn utf8(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+test "house numbers and postcodes in different spellings" {
+    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for x in [
+        ("12 A", "12a", true), ("12/A", "12A", true), ("5 bis", "5bis", true), ("12 / 1", "12/1", true), ("4.", "4", true),
+        ("75號", "75", true), ("12/1", "121", false), ("12-14", "1214", false), ("12", "12a", false),
+    ] { plain_number(std.bytes.of_str(x.0), mut a); plain_number(std.bytes.of_str(x.1), mut b); assert std.bytes.eq(a, b) == x.2 }
+    for x in [("1016 DV", "1016dv", "nl"), ("LT-90445", "90445", "lt"), ("38-400", "38400", "pl")] {
+        plain_code(std.bytes.of_str(x.0), std.bytes.of_str(x.2), mut a)
+        plain_code(std.bytes.of_str(x.1), std.bytes.of_str(x.2), mut b); assert std.bytes.eq(a, b)
+    }
+}
+
+priv fn fmt_house(db: capillary.index.Db, h: u32) -> str {
+    let d = db.doc(db.doc_of_house(h))
+    let (nm, num) = (utf8(capillary.index.display_name(db, d.names, 0)), utf8(db.string(db.house(h).number)))
+    let (pc, ct) = (utf8(db.text(db.area_postcode(d.area))), utf8(db.text(db.area_part(d.area, capillary.dump.CITY, 0))))
+    "$nm $num, $pc $ct, ${utf8(db.text(db.area_part(d.area, capillary.dump.DISTRICT, 0)))}"
+}
+
+priv fn expect_refused(dump: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let r: Option<capillary.build.Report> = try capillary.build.build_with_addresses(dump, "bad.geo", "addresses")
+    assert r is .None && !std.sys.Fs.exists("bad.geo")?
+}
+
+test "a register adds what the map lacks, corrects postcodes and repeats nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let (k, m): (view str, view str) = ("Königsberger Straße", "Marburg an der Lahn")
+        let lines = ""
+        for r in [
+            ("50.7785", "8.7748", "6", k, "35043", m), ("50.7785", "8.7749", "6A", "KÖNIGSBERGER STR", "35043", m),
+            ("50.7785", "8.7752", "8", k, "35043", m), ("50.7786", "8.7752", "8", k, "35043", m),
+            ("50.7701", "8.5801", "6", k, "35076", "Gladenbach"), ("50.7790", "8.7760", "4", "Weg ohne Karte", "35043", m),
+            ("50.7786", "8.7758", "12-14", k, "35041", "Cölbe"), ("50.7785", "8.7760", "12-14", k, "35043", m),
+            ("40.0", "1.0", "1", "Weit weg", "99999", "Nirgends"),
+        ] { lines.push("${r.0}\t${r.1}\t${r.2}\t${r.3}\t${r.4}\t${r.5}\t\n") }
+        std.sys.Fs.make_dir_all("addresses")?; std.sys.Fs.write("addresses/counts", std.bytes.of_str("de\t9\n"))?
+        std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t9\n"))?
+        let next = capillary.fixture.area("Cölbe", "", "Marburg-Biedenkopf", "35041").replace("@", "Lahnweg")
+        let map = capillary.fixture.dump()
+        map.push(capillary.fixture.place(40, "building", "yes", "house", "0.0", "\"housenumber\":\"1\",$next", "8.7790", "50.7810"))
+        let dump = std.bytes.of_str(map)
+        let before = capillary.build.build_from_text(dump, "before.geo")?
+        assert capillary.build.build_with_addresses(dump, "test.geo", "addresses")?.houses == before.houses + 3
+        let d = std.sys.Fs.read("test.geo")?; let l = capillary.index.read_layout(d)?; let db = capillary.index.Db { d, l }
+        let seen = [fmt_house(db, h) for h in 0..db.l.houses.to_u32()]
+        for x in [
+            "$k 6, 35043 Marburg, Cappel", "$k 6 a, 35043 Marburg, Cappel", "$k 8, 35043 Marburg, Cappel",
+            "$k 6, 35076 Gladenbach, ", "$k 12-14, 35043 Marburg, Cappel", "$k 12-14, 35041 Cölbe, ",
+            "Weg ohne Karte 4, 35043 Marburg, Cappel",
+        ] { let n: u64 = 0; for s in seen { if s == x { n += 1 } }; assert n == 1 }
+        for bad in [lines.clone(), "${lines}end\t6\n", "50.1\t8.1\t6\tWeg\nend\t1\n", "${lines}end\t9\n${lines}"]
+        { std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str(bad))?; expect_refused(dump)? }
+        std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t9\n"))?
+        for bad in ["de\n", "de\tmany\n", "Germany\t9\n", "de\t0\n", "de\t9\n"] {
+            std.sys.Fs.write("addresses/counts", std.bytes.of_str(bad))?
+            if bad == "de\t9\n" { std.sys.Fs.remove("addresses/de.tsv")? }; expect_refused(dump)?
+        }
+    }
+}
+
+test "the nearest place on a street, and the nearest one with a postcode" {
+    let keys = Keys { strings: std.Default.r#default(), names: 0, code: [0, 1, 2, 3], written: [0, 0, 0, 0] }
+    let (x, spots): (u64, Vec<Spot>) = (7, [])
+    for _i in 0..400 {
+        x = (x * 48271) % 2147483647
+        spots.push(Spot { lat: 500_000_000 + (x % 40).to_i32() * 40_000, lon: 80_000_000 + (x / 64 % 50).to_i32() * 50_000,
+            area: (x / 4096 % 3).to_u32(), street: 0 })
+    }
+    spots.sort_unstable_by { (a: Spot, b: Spot) -> Ordering =>
+        if a.lat != b.lat { a.lat.cmp(b.lat) } else if a.lon != b.lon { a.lon.cmp(b.lon) } else { a.area.cmp(b.area) }
+    }
+    let (codes, far) = (codes_of(keys, spots), 0u64)
+    assert codes.len() == 3 && holds(codes, 0) && holds(codes, 2) && !holds(codes, 3)
+    for i in 0..300u64 {
+        let (lat, lon) = (499_900_000 + (i * 79_193 % 1_900_000).to_i32(), 79_900_000 + (i * 1_047_293 % 2_700_000).to_i32())
+        for code in 0..4u32 {
+            let (metres, area): (f64, u32) = (1.0e18, NONE)
+            for s in spots {
+                let d = capillary.geo.distance(lat, lon, s.lat, s.lon)
+                let ok = (code == 0 || code == 3 || s.area == code) && (d < metres || (d == metres && s.area < area))
+                if ok { metres = d; area = s.area }
+            }
+            let h = capillary.dump.House { street: 0, area: 0, lat, lon, number: 0 }
+            let exp = if code == 3 { 3u8 } else { 0u8 }
+            assert place_on_street(keys, spots, codes, h, code, false) is .Some(p) && p.0.area == area && p.1 == exp
+            let near = place_on_street(keys, spots, codes, h, code, true)
+            if metres > SAME_PLACE_METRES { far += 1; assert !(near is .Some(p) && p.1 == 0) }
+            else { assert near is .Some(p) && p.0.area == area }
+        }
+    }
+    assert far > 0
+}
+
+priv fn perm_houses(dump: [u8], rows: [str], order: [u64]) -> Vec<str> needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let lines = ""
+        for i in order { lines.push(rows[i]) }
+        let _ = try std.sys.Fs.make_dir_all("addresses")
+        let _ = try std.sys.Fs.write("addresses/counts", std.bytes.of_str("de\t${rows.len()}\n"))
+        let _ = try std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t${rows.len()}\n"))
+        let ok_opt: Option<capillary.build.Report> = try capillary.build.build_with_addresses(dump, "perm.geo", "addresses"); let .Some(_) = ok_opt else { return out }
+        let .Ok(d) = try std.sys.Fs.read("perm.geo") else { return out }
+        let .Ok(l) = try capillary.index.read_layout(d) else { return out }; let db = capillary.index.Db { d, l }
+        for h in 0..db.l.houses.to_u32() { out.push(fmt_house(db, h)) }
+        out.sort_unstable()
+    }
+    out
+}
+
+test "verify register build is invariant to TSV row permutation" {
+    let (k, m): (view str, view str) = ("Königsberger Straße", "Marburg an der Lahn")
+    let rows: Vec<str> = [
+        "50.7785\t8.7748\t6\t$k\t35043\t$m\t\n",
+        "50.7785\t8.7752\t8\t$k\t35043\t$m\t\n",
+        "50.7701\t8.5801\t6\t$k\t35076\tGladenbach\t\n",
+        "50.7790\t8.7760\t4\tWeg ohne Karte\t35043\t$m\t\n",
+        "50.7785\t8.7760\t12-14\t$k\t35043\t$m\t\n",
+    ]
+    let dump = std.bytes.of_str(capillary.fixture.dump())
+    provide { std.tasks.PoolTasks } {
+        let want = perm_houses(dump, rows, [i for i in 0..rows.len()])
+        assert !want.is_empty()
+        verify.property(seed: 43, trials: 25) { mut t =>
+            let idx: Vec<u64> = [i for i in 0..rows.len()]
+            for i in 0..idx.len() {
+                let j = i + t.pick(idx.len() - i)
+                let tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp
+            }
+            perm_houses(dump, rows, idx) == want
+        }
+    }
+}

@@ -1,34 +1,25 @@
-/// Prints the simplified words of every input line, joined by "|". For checking them against Unicode's own test file.
+/// Prints the simplified words of every input line, joined by "|".
 namespace capillary.tokens
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try { run()? } catch {
-            std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("tokens: $path: $kind")
-                1
-            },
-        }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("tokens: $path: $kind"); 1 }, u => cli.report(u) }
     }
 }
+@derive(Copy, cli.Command)
+@cli.Command(name: "capillary-tokens", version: "0.14.0", about: "Print simplified search tokens of each stdin line joined by '|'")
+priv struct TokensArgs {}
 
-priv fn run() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let text = std.bytes.Bytes.new()
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, cli.Usage } {
+    let _ = cli.parse<TokensArgs>(std.os.args())?
+    let (text, tokens, out, at) = (std.bytes.Bytes.new(), capillary.text.Tokens.new(), std.bytes.Bytes.new(), 0u64)
     while std.sys.Stdio.read_in(mut text)? > 0 {}
-    let tokens = capillary.text.Tokens.new()
-    let out = std.bytes.Bytes.new()
-    let at: u64 = 0
     while at < text.len() {
-        let start = at
-        let end = std.bytes.next_line(text, mut at)
-        tokens.clear()
-        capillary.text.tokenize(text.view_range(start, end), mut tokens)
-        for i in 0..tokens.len() {
-            if i > 0 { out.push_byte('|') }
-            out.push_bytes(tokens.token(i))
-        }
+        let start = at; let end = std.bytes.next_line(text, mut at)
+        tokens.clear(); capillary.text.tokenize(text.view_range(start, end), mut tokens)
+        for i in 0..tokens.len() { if i > 0 { out.push_byte('|') }; out.push_bytes(tokens.token(i)) }
         out.push_byte('\n')
     }
-    std.sys.Stdio.write_out(out)?
-    0
+    std.sys.Stdio.write_out(out)?; 0
 }

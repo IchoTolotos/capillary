@@ -1,265 +1,177 @@
 /// Joins street pieces to streets and houses to street pieces.
-///
-/// The dump has no link from a house to its street, and many towns have several streets with the
-/// same name. So pieces are merged only when they lie close together, and a house joins the
-/// nearest piece that carries its street name.
 namespace capillary.streets
 
-/// Pieces of one street are at most this far apart.
 priv const MERGE_METRES: f64 = 200.0
-/// A house further from every piece with its street name is not joined.
 pub const JOIN_METRES: f64 = 1500.0
-/// In many villages the address is the village and a number, "Berg 47". So far from the middle of the
-/// village its houses may lie.
 priv const VILLAGE_METRES: f64 = 5000.0
-/// Search grid: 0.02 degrees, about 2.2 x 1.4 km in Germany.
-priv const GRID: i64 = 200_000
-
+priv const ALIKE_METRES: f64 = 300.0
+priv const SHIFT: i64 = 18
+priv const GRID: i64 = 1 << SHIFT
 pub const NONE: u32 = 0xffff_ffff
-
-/// Marks an entry under an old or alternative name. Such names help to place a house, but they
-/// never merge streets: "Zühlsdorfer Straße" was once called "Puschkinallee" and lies next to today's
-/// Puschkinallee.
 priv const FORMER: u64 = 0x8000_0000
 priv const PIECE: u64 = 0x7fff_ffff
 
 pub struct Joined {
-    /// Street of every piece: the number of one of its pieces.
-    pub piece_street: Vec<u32>,
-    /// Nearest piece of every house, or `NONE`.
-    pub house_piece: Vec<u32>,
-    pub joined: u64,
-    /// Houses without a piece whose "street" is the village they lie in.
-    pub in_village: Vec<bool>,
-    /// Joined houses by distance: up to 50, 100, 200, 500, 1000 m, further.
-    pub reach: [u64; 6],
+    pub piece_street: Vec<u32>, pub house_piece: Vec<u32>, pub joined: u64,
+    pub in_village: Vec<bool>, pub reach: [u64; 6],
 }
-
-/// Number of the simplified name of string `id`, e.g. the same for "Hauptstr." and "Hauptstraße".
+pub struct Groups { pub from: Vec<u32>, pub items: Vec<u32> }
 priv struct Keys {
-    /// 0: the whole name. 1: without words that only say "street". 2 and 3: of a name in two languages only the
-    /// first or the second half, also without them.
-    way: u64,
-    seen: Vec<u32>,
-    interner: capillary.intern.Interner,
-    tokens: capillary.text.Tokens,
-    text: std.bytes.Bytes,
+    way: u64, seen: Vec<u32>, interner: capillary.intern.Interner = capillary.intern.Interner.new(65536),
+    tokens: capillary.text.Tokens = capillary.text.Tokens.new(), text: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
+@derive(Copy, Eq)
+priv enum Pass { Merge, Exact, Alike }
+@derive(Copy)
+priv struct Meeting { from: u64, to: u64, first: u64, last: u64 }
+priv struct Found { same: Vec<(u32, u32)> = [], houses: Vec<(u32, u32)> = [], reach: [u64; 6] = [0; 6] }
 
+@inline priv fn name_str(names: [u8], k: u64) -> u32 { std.bytes.load_u32_le(names, k * 8 + 4) }
+@inline priv fn place_of(refs: [u64], piece: u32) -> u32 { refs.partition_point(|r| (r & 0xffff_ffff).to_u32() < piece).to_u32() }
+@inline priv fn says_street(t: [u8]) -> bool { t.len() > 1 && is_street_word(t) }
+@inline priv fn is_initial(t: [u8]) -> bool { t.len() == 1 && t[0] != 'd' && t[0] != 'l' }
+@inline priv fn grid_cell(lat: i32, lon: i32, down: i64, right: i64) -> u64 { capillary.geo.cell_offset(lat, lon, SHIFT, down, right) }
+priv fn is_small(t: [u8]) -> bool {
+    t.len() <= 3 && !capillary.text.starts_with_digit(t)
+        && !capillary.text.is_one_of(t, ["sul", "sud", "est", "ost", "alt", "neu", "new", "old"])
+}
+priv fn is_street_word(t: [u8]) -> bool {
+    capillary.text.is_one_of(t, [
+        "strasse", "strada", "ulica", "ul", "улица", "ул", "rua", "r", "ru", "calle", "c", "carrer", "via", "utca", "u",
+        "iela", "gatve", "g", "οδος", "вулиця", "вул", "rruga", "tanav",
+    ])
+}
+pub fn side(t: [u8]) -> [u8] {
+    if t.len() > 2 { return t }
+    let table: [([u8], [u8]); 8] = [
+        (b"nw", b"northwest"), (b"ne", b"northeast"), (b"sw", b"southwest"), (b"se", b"southeast"),
+        (b"n", b"north"), (b"s", b"south"), (b"e", b"east"), (b"w", b"west"),
+    ]
+    for (a, b) in table { if std.bytes.eq(t, a) { return b } }
+    t
+}
+priv fn find_root(mut parent: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while parent[at.to_u64()] != at { let up = parent[parent[at.to_u64()].to_u64()]; parent[at.to_u64()] = up; at = up }
+    at
+}
+priv fn unite(a: u32, b: u32, mut parent: Vec<u32>) -> bool {
+    let (ra, rb) = (find_root(mut parent, a), find_root(mut parent, b))
+    if ra == rb { return false }
+    if ra < rb { parent[rb.to_u64()] = ra } else { parent[ra.to_u64()] = rb }
+    true
+}
+priv fn reach_bucket(metres: f64) -> u64 {
+    let limits: [f64; 5] = [50.0, 100.0, 200.0, 500.0, 1000.0]
+    for i in 0..5 { if metres <= limits[i] { return i } }
+    5
+}
 priv fn key_of(mut keys: Keys, strings: capillary.intern.Interner, id: u32) -> u32 {
     let held = keys.seen[id.to_u64()]
     if held != 0 { return held }
-    keys.tokens.clear()
+    keys.tokens.clear(); keys.text.clear()
     let name = strings.at(id)
-    if keys.way > 1 && capillary.dump.halves(name) is .Some(cut) {
-        capillary.text.tokenize(if keys.way == 2 { name[0..cut.0] } else { name[cut.1..name.len()] }, mut keys.tokens)
-    } else {
-        capillary.text.tokenize(name, mut keys.tokens)
-    }
-    keys.text.clear()
+    let slice = if keys.way > 1 && capillary.dump.halves(name) is .Some(cut) {
+        if keys.way == 2 { name[0..cut.0] } else { name[cut.1..name.len()] }
+    } else { name }
+    capillary.text.tokenize(slice, mut keys.tokens)
     let n = keys.tokens.len()
-    // One of them: the "G" of "Calle G" is its name, and so is the "C" of "Avenida C".
     let first = keys.way > 0 && n > 1 && is_street_word(keys.tokens.token(0))
     for i in 0..n {
-        if first && i == 0 { continue }
-        if keys.way > 0 && n > 1 && !first && i + 1 == n && says_street(keys.tokens.token(i)) { continue }
+        if (first && i == 0) || (keys.way > 0 && n > 1 && !first && i + 1 == n && says_street(keys.tokens.token(i))) { continue }
         keys.text.push_bytes(if i > 1 && i + 1 == n { side(keys.tokens.token(i)) } else { keys.tokens.token(i) })
     }
     let key = keys.interner.add(keys.text) + 1
-    keys.seen[id.to_u64()] = key
-    key
+    keys.seen[id.to_u64()] = key; key
 }
-
-/// "121 Street NW" is "121 Street Northwest", and "Main Street E" is "Main Street East". But the "E" of "Avenue E" is its name.
-pub fn side(t: [u8]) -> [u8] {
-    if t.len() > 2 { return t }
-    if std.bytes.eq(t, b"nw") { return b"northwest" }
-    if std.bytes.eq(t, b"ne") { return b"northeast" }
-    if std.bytes.eq(t, b"sw") { return b"southwest" }
-    if std.bytes.eq(t, b"se") { return b"southeast" }
-    if std.bytes.eq(t, b"n") { return b"north" }
-    if std.bytes.eq(t, b"s") { return b"south" }
-    if std.bytes.eq(t, b"e") { return b"east" }
-    if std.bytes.eq(t, b"w") { return b"west" }
-    t
-}
-
-/// In Romania the street is "Strada Primăverii", but its houses often say only "Primăverii". Words for special
-/// streets, such as "Travessa", are not here: they tell two streets apart.
-priv fn is_street_word(t: [u8]) -> bool {
-    let words: [view str; 23] = [
-        "strasse", "strada", "ulica", "ul", "улица", "ул", "rua", "r", "ru", "calle", "c", "carrer", "via", "utca", "u",
-        "iela", "gatve", "g", "οδος", "вулиця", "вул", "rruga", "tanav",
-    ]
-    for w in words { if std.bytes.eq(t, w) { return true } }
-    false
-}
-
-@inline
-priv fn grid_cell(lat: i32, lon: i32, down: i64, right: i64) -> u64 {
-    let row = (lat.to_i64() + 900_000_000) / GRID + down
-    let column = (lon.to_i64() + 1_800_000_000) / GRID + right
-    (std.num.max(row, 0).to_u64() * 20_000) + std.num.max(column, 0).to_u64()
-}
-
-priv fn find_root(mut parent: Vec<u32>, i: u32) -> u32 {
-    let at = i
-    while parent[at.to_u64()] != at {
-        let up = parent[parent[at.to_u64()].to_u64()]
-        parent[at.to_u64()] = up
-        at = up
-    }
-    at
-}
-
-/// First index in the sorted `cells` whose cell is not below `cell`.
-priv fn lower(cells: Vec<u64>, cell: u64) -> u64 {
-    let key = cell << 32
-    let lo: u64 = 0
-    let hi = cells.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if cells[mid] < key { lo = mid + 1 } else { hi = mid }
-    }
-    lo
-}
-
-/// `key << 32 | number` for every name a piece has, sorted.
 priv fn piece_refs(rows: capillary.dump.Rows, mut keys: Keys) -> Vec<u64> {
-    let refs: Vec<u64> = Vec.with_capacity(rows.pieces.len() * 2)
-    let mine: Vec<u32> = []
+    let (refs, mine) = (Vec.with_capacity<u64>(rows.pieces.len() * 2), Vec.new<u32>())
     for i in 0..rows.pieces.len() {
-        let names = rows.names.at(rows.pieces[i].names)
-        mine.clear()
-        // Current names come first in the list, so a name that is both current and old is current.
+        let names = rows.names.at(rows.pieces[i].names); mine.clear()
         for k in 0..names.len() / 8 {
             let former = std.bytes.load_u32_le(names, k * 8) >= capillary.dump.ALT
-            let key = key_of(mut keys, rows.strings, std.bytes.load_u32_le(names, k * 8 + 4))
-            if mine.contains(key) { continue }
-            mine.push(key)
-            refs.push((key.to_u64() << 32) | (if former { FORMER } else { 0 }) | i)
+            let key = key_of(mut keys, rows.strings, name_str(names, k))
+            if !mine.contains(key) { mine.push(key); refs.push((key.to_u64() << 32) | (if former { FORMER } else { 0 }) | i) }
         }
     }
-    refs.sort_u64()
-    refs
+    refs.sort_u64(); refs
 }
 
 pub fn join(rows: capillary.dump.Rows) -> Joined needs { std.tasks.Tasks } {
     let parent: Vec<u32> = [i.to_u32() for i in 0..rows.pieces.len()]
-    let house_piece: Vec<u32> = Vec.filled(rows.houses.len(), NONE)
-    let reach: [u64; 6] = [0, 0, 0, 0, 0, 0]
-    let in_village: Vec<bool> = []
-    // First by the whole name. Whoever has no street then tries again without the word for "street".
+    let (house_piece, reach, in_village) = (Vec.filled(rows.houses.len(), NONE), [0u64; 6], Vec.new<bool>())
     for way in 0..4 {
-        let keys = Keys {
-            way,
-            seen: Vec.filled(rows.strings.len(), 0u32),
-            interner: capillary.intern.Interner.new(1 << 16),
-            tokens: capillary.text.Tokens.new(),
-            text: std.bytes.Bytes.new(),
-        }
+        let keys = Keys { way, seen: Vec.filled(rows.strings.len(), 0u32) }
         let refs = piece_refs(rows, mut keys)
-        // The key of a house is that of its street. 0 for all that do not look for one any more.
         let key_of_street: Vec<u32> = Vec.filled(rows.strings.len(), 0u32)
         for i in 0..rows.houses.len() {
-            let street = rows.houses[i].street
-            if house_piece[i] != NONE || key_of_street[street.to_u64()] != 0 { continue }
-            if way > 1 && capillary.dump.halves(rows.strings.at(street)) is .None { continue }
-            key_of_street[street.to_u64()] = key_of(mut keys, rows.strings, street)
+            let st = rows.houses[i].street
+            if house_piece[i] != NONE || key_of_street[st.to_u64()] != 0 { continue }
+            if way > 1 && capillary.dump.halves(rows.strings.at(st)) is .None { continue }
+            key_of_street[st.to_u64()] = key_of(mut keys, rows.strings, st)
         }
         let houses = in_groups(rows.houses.len(), keys.interner.len() + 1) { i =>
-            // "Berg 7" is a house of the village, not one of the "Bergstraße".
-            if house_piece[i] != NONE || (way > 0 && in_village[i]) { 0 } else { key_of_street[rows.houses[i].street.to_u64()].to_u64() }
+            if house_piece[i] != NONE || (way > 0 && in_village[i]) { 0 }
+            else { key_of_street[rows.houses[i].street.to_u64()].to_u64() }
         }
-        join_by_key(rows, refs, houses, way == 0, mut parent, mut house_piece, mut reach)
-        // By the whole name: the "Bergstraße" of Berg is a street.
+        run_meetings(rows, refs, houses, if way == 0 { Pass.Merge } else { Pass.Exact }, mut parent, mut house_piece, mut reach)
         if way == 0 { in_village = find_villages(rows, mut keys, houses, house_piece) }
     }
-    join_alike(rows, in_village, mut house_piece, mut reach)
-    let joined: u64 = 0
-    for i in 0..house_piece.len() { if house_piece[i] != NONE { joined += 1 } }
-    let piece_street: Vec<u32> = Vec.with_capacity(rows.pieces.len())
-    for i in 0..rows.pieces.len() { piece_street.push(find_root(mut parent, i.to_u32())) }
+    join_alike(rows, in_village, mut parent, mut house_piece, mut reach)
+    let joined: u64 = 0; for p in house_piece { if p != NONE { joined += 1 } }
+    let piece_street: Vec<u32> = [find_root(mut parent, i.to_u32()) for i in 0..rows.pieces.len()]
     Joined { piece_street, house_piece, joined, in_village, reach }
 }
 
-/// Numbers by group: those of group `g` are `items[from[g]..from[g + 1]]`, in ascending order.
-pub struct Groups { pub from: Vec<u32>, pub items: Vec<u32> }
-
-/// Puts the numbers below `n` into groups. `group_of` is asked twice for each. A sort would need four times the memory.
 pub fn in_groups(n: u64, groups: u64, group_of: |u64| -> u64) -> Groups {
     let from: Vec<u32> = Vec.filled(groups + 2, 0u32)
     for i in 0..n { from[group_of(i) + 2] += 1 }
     for g in 2..from.len() { from[g] += from[g - 1] }
     let items: Vec<u32> = Vec.filled(n, 0u32)
-    for i in 0..n {
-        let g = group_of(i) + 1
-        items[from[g].to_u64()] = i.to_u32()
-        from[g] += 1
-    }
+    for i in 0..n { let g = group_of(i) + 1; items[from[g].to_u64()] = i.to_u32(); from[g] += 1 }
     Groups { from, items }
 }
 
-/// Pieces and houses that share a key: `refs[from..to]` and `houses.items[first..last]`.
-@derive(Copy)
-priv struct Meeting { from: u64, to: u64, first: u64, last: u64 }
-
-/// All meetings, in bundles of about equal work. Without `alone`, only those with houses.
 priv fn meetings(refs: Vec<u64>, houses: Groups, alone: bool) -> Vec<Vec<Meeting>> {
-    let out: Vec<Vec<Meeting>> = []
-    let bundle: Vec<Meeting> = []
-    let work: u64 = 0
-    let from: u64 = 0
+    let (out, bundle, work, from) = (Vec.new<Vec<Meeting>>(), Vec.new<Meeting>(), 0u64, 0u64)
     while from < refs.len() {
-        let key = refs[from] >> 32
-        let to = from
+        let (key, to) = (refs[from] >> 32, from)
         while to < refs.len() && refs[to] >> 32 == key { to += 1 }
-        let first = houses.from[key].to_u64()
-        let last = houses.from[key + 1].to_u64()
-        if alone || last > first {
-            bundle.push(Meeting { from, to, first, last })
-            work += to - from + last - first
-        }
-        if work > 20_000 {
-            out.push(std.mem.replace(mut bundle, []))
-            work = 0
-        }
+        let (first, last) = (houses.from[key].to_u64(), houses.from[key + 1].to_u64())
+        if alone || last > first { bundle.push(Meeting { from, to, first, last }); work += to - from + last - first }
+        if work > 20_000 { out.push(std.mem.replace(mut bundle, [])); work = 0 }
         from = to
     }
-    out.push(move bundle)
-    out
+    out.push(move bundle); out
 }
 
-/// What the houses and pieces of one bundle have found: pieces of one street, two and two; house and piece.
-priv struct Found { same: Vec<(u32, u32)>, houses: Vec<(u32, u32)>, reach: [u64; 6] }
-
-/// Goes through pieces and houses with the same key. `refs` hold `key << 32 | number`, sorted.
-priv fn join_by_key(
-    rows: capillary.dump.Rows, refs: Vec<u64>, houses: Groups, merge: bool, mut parent: Vec<u32>, mut house_piece: Vec<u32>,
-    mut reach: [u64; 6],
+priv fn run_meetings(
+    rows: capillary.dump.Rows, refs: Vec<u64>, houses: Groups, pass: Pass,
+    mut parent: Vec<u32>, mut house_piece: Vec<u32>, mut reach: [u64; 6],
 ) needs { std.tasks.Tasks } {
-    let all = meetings(refs, houses, merge)
-    // In turns, so that what the threads return stays small.
-    let begin: u64 = 0
+    let (all, begin) = (meetings(refs, houses, pass == Pass.Merge), 0u64)
     while begin < all.len() {
         let end = std.num.min(begin + 1024, all.len())
         let found = std.tasks.par_map_dynamic(all.view_of()[begin..end], 1) { bundle =>
-            let out = Found { same: [], houses: [], reach: [0, 0, 0, 0, 0, 0] }
-            let cells: Vec<u64> = []
+            let (out, cells, mine, other) = (Found {}, Vec.new<u64>(), capillary.text.Tokens.new(), capillary.text.Tokens.new())
             for m in bundle {
                 cells.clear()
-                for r in m.from..m.to { enter_cells(rows, refs[r] & 0xffff_ffff, mut cells) }
-                cells.sort_u64()
-                cells.dedup()
-                if merge { merge_pieces(rows, refs.view_of()[m.from..m.to], cells, mut out.same) }
+                for r in refs.view_of()[m.from..m.to] { enter_cells(rows, r & 0xffff_ffff, mut cells) }
+                cells.sort_u64(); cells.dedup()
+                if pass == Pass.Merge { merge_pieces(rows, refs.view_of()[m.from..m.to], cells, mut out.same) }
                 for i in m.first..m.last {
-                    let h = houses.items[i].to_u64()
-                    let (piece, metres) = nearest(rows, cells, rows.houses[h].lat, rows.houses[h].lon)
-                    if piece == NONE || metres > JOIN_METRES { continue }
-                    out.houses.push((h.to_u32(), piece))
-                    let step: u64 = if metres <= 50.0 { 0 } else if metres <= 100.0 { 1 } else if metres <= 200.0 { 2 }
-                        else if metres <= 500.0 { 3 } else if metres <= 1000.0 { 4 } else { 5 }
-                    out.reach[step] += 1
+                    let h = houses.items[i].to_u64(); let (lat, lon) = (rows.houses[h].lat, rows.houses[h].lon)
+                    let (piece, metres) = if pass == Pass.Alike {
+                        mine.clear(); capillary.text.tokenize(rows.strings.at(rows.houses[h].street), mut mine)
+                        nearest_piece(rows, cells, lat, lon, ALIKE_METRES, false) { p =>
+                            let names = rows.names.at(rows.pieces[p.to_u64()].names)
+                            for j in 0..names.len() / 8 {
+                                other.clear(); capillary.text.tokenize(rows.strings.at(name_str(names, j)), mut other)
+                                if alike(mine, other) { break true }
+                            } else { false }
+                        }
+                    } else { nearest_piece(rows, cells, lat, lon, JOIN_METRES, true) { _ => true } }
+                    if piece != NONE { out.houses.push((h.to_u32(), piece)); out.reach[reach_bucket(metres)] += 1 }
                 }
             }
             out
@@ -273,80 +185,60 @@ priv fn join_by_key(
     }
 }
 
-/// `houses`: by key.
 priv fn find_villages(rows: capillary.dump.Rows, mut keys: Keys, houses: Groups, house_piece: Vec<u32>) -> Vec<bool> {
     let villages: Vec<u64> = []
     for i in 0..rows.named.len() {
         let kind = rows.named[i].kind
         if kind < capillary.dump.KIND_LOCALITY || kind > capillary.dump.KIND_CITY { continue }
         let names = rows.names.at(rows.named[i].names)
-        for k in 0..names.len() / 8 {
-            villages.push((key_of(mut keys, rows.strings, std.bytes.load_u32_le(names, k * 8 + 4)).to_u64() << 32) | i)
-        }
+        for k in 0..names.len() / 8 { villages.push((key_of(mut keys, rows.strings, name_str(names, k)).to_u64() << 32) | i) }
     }
     villages.sort_u64()
-    let out: Vec<bool> = Vec.filled(rows.houses.len(), false)
-    // The "street" is the town or village of the address itself. Some of them are long.
-    let areas = rows.areas
-    for key in 1..houses.from.len() - 2 { for h in houses.items.view_of()[houses.from[key].to_u64()..houses.from[key + 1].to_u64()] {
-        let i = h.to_u64()
-        if house_piece[i] != NONE { continue }
-        let area = areas.at(rows.houses[i].area)
-        for part in capillary.dump.CITY..capillary.dump.LOCALITY + 1 {
-            let name = std.bytes.load_u32_le(area, (capillary.dump.AREA_NAMES + part * capillary.dump.LANGS) * 4)
-            if name != 0 && key_of(mut keys, rows.strings, name).to_u64() == key { out[i] = true }
-        }
-    } }
-    let from: u64 = 0
-    for key in 1..houses.from.len() - 2 { for h in houses.items.view_of()[houses.from[key].to_u64()..houses.from[key + 1].to_u64()] {
-        let i = h.to_u64()
-        if house_piece[i] != NONE || out[i] { continue }
+    let (out, from) = (Vec.filled(rows.houses.len(), false), 0u64)
+    for key in 1..houses.from.len() - 2 {
         while from < villages.len() && villages[from] >> 32 < key { from += 1 }
-        let at = from
-        while at < villages.len() && villages[at] >> 32 == key && !out[i] {
-            let v = rows.named[villages[at] & 0xffff_ffff]
-            out[i] = capillary.geo.distance(rows.houses[i].lat, rows.houses[i].lon, v.lat, v.lon) <= VILLAGE_METRES
-            at += 1
+        for h in houses.items.view_of()[houses.from[key].to_u64()..houses.from[key + 1].to_u64()] {
+            let i = h.to_u64(); if house_piece[i] != NONE { continue }
+            let area = rows.areas.at(rows.houses[i].area)
+            for part in capillary.dump.CITY..capillary.dump.LOCALITY + 1 {
+                let name = std.bytes.load_u32_le(area, (capillary.dump.AREA_NAMES + part * capillary.dump.LANGS) * 4)
+                if name != 0 && key_of(mut keys, rows.strings, name).to_u64() == key { out[i] = true }
+            }
+            let at = from
+            while at < villages.len() && villages[at] >> 32 == key && !out[i] {
+                let v = rows.named[villages[at] & 0xffff_ffff]
+                out[i] = capillary.geo.distance(rows.houses[i].lat, rows.houses[i].lon, v.lat, v.lon) <= VILLAGE_METRES; at += 1
+            }
         }
-    } }
+    }
     out
 }
 
-/// How near a street must be whose name is only alike.
-priv const ALIKE_METRES: f64 = 300.0
-
-/// Last, houses whose street is written in another way close by: "Via G. Scotti" on "Via Giuseppe Scotti", "Sfânt"
-/// for "Sfînt". Pieces and houses meet at the longest word of the house's street.
-priv fn join_alike(rows: capillary.dump.Rows, in_village: Vec<bool>, mut house_piece: Vec<u32>, mut reach: [u64; 6]) needs { std.tasks.Tasks } {
-    let words = capillary.intern.Interner.new(1 << 16)
-    let mine = capillary.text.Tokens.new()
-    let other = capillary.text.Tokens.new()
+priv fn join_alike(
+    rows: capillary.dump.Rows, in_village: Vec<bool>, mut parent: Vec<u32>, mut house_piece: Vec<u32>, mut reach: [u64; 6],
+) needs { std.tasks.Tasks } {
+    let (words, mine, other) = (capillary.intern.Interner.new(1 << 16), capillary.text.Tokens.new(), capillary.text.Tokens.new())
     let word_of: Vec<u32> = Vec.filled(rows.houses.len(), 0u32)
     for i in 0..rows.houses.len() {
         if house_piece[i] != NONE || in_village[i] { continue }
-        mine.clear()
-        capillary.text.tokenize(rows.strings.at(rows.houses[i].street), mut mine)
+        mine.clear(); capillary.text.tokenize(rows.strings.at(rows.houses[i].street), mut mine)
         let longest = NONE.to_u64()
         for k in 0..mine.len() {
-            if mine.token(k).len() < 4 || is_street_word(mine.token(k)) { continue }
-            if longest == NONE.to_u64() || mine.token(k).len() > mine.token(longest).len() { longest = k }
+            let tok = mine.token(k)
+            if tok.len() >= 4 && !is_street_word(tok) && (longest == NONE.to_u64() || tok.len() > mine.token(longest).len()) {
+                longest = k
+            }
         }
         if longest != NONE.to_u64() { word_of[i] = words.add(mine.token(longest)) }
     }
     let houses = in_groups(rows.houses.len(), words.len()) { i => word_of[i].to_u64() }
-    // Which words a list of names has is worked out once per list.
-    let lists: Vec<Vec<u32>> = []
-    for n in 0..rows.names.len() { lists.push([]) }
-    let done: Vec<bool> = Vec.filled(rows.names.len(), false)
-    let refs: Vec<u64> = []
+    let (lists, done, refs) = ([Vec.new<u32>() for _n in 0..rows.names.len()], Vec.filled(rows.names.len(), false), Vec.new<u64>())
     for i in 0..rows.pieces.len() {
         let n = rows.pieces[i].names.to_u64()
         if !done[n] {
-            done[n] = true
-            let names = rows.names.at(n.to_u32())
+            done[n] = true; let names = rows.names.at(n.to_u32())
             for k in 0..names.len() / 8 {
-                other.clear()
-                capillary.text.tokenize(rows.strings.at(std.bytes.load_u32_le(names, k * 8 + 4)), mut other)
+                other.clear(); capillary.text.tokenize(rows.strings.at(name_str(names, k)), mut other)
                 for t in 0..other.len() {
                     if words.find(other.token(t)) is .Some(w) { if w != 0 && !lists[n].contains(w) { lists[n].push(w) } }
                 }
@@ -354,91 +246,24 @@ priv fn join_alike(rows: capillary.dump.Rows, in_village: Vec<bool>, mut house_p
         }
         for w in lists[n] { refs.push((w.to_u64() << 32) | i) }
     }
-    refs.sort_u64()
-
-    let found = std.tasks.par_map_dynamic(meetings(refs, houses, false), 1) { bundle =>
-        let out = Found { same: [], houses: [], reach: [0, 0, 0, 0, 0, 0] }
-        let cells: Vec<u64> = []
-        let mine = capillary.text.Tokens.new()
-        let other = capillary.text.Tokens.new()
-        for m in bundle {
-            cells.clear()
-            for r in m.from..m.to { enter_cells(rows, refs[r] & 0xffff_ffff, mut cells) }
-            cells.sort_u64()
-            cells.dedup()
-            for k in m.first..m.last {
-                let i = houses.items[k].to_u64()
-                mine.clear()
-                capillary.text.tokenize(rows.strings.at(rows.houses[i].street), mut mine)
-                let (piece, metres) = nearest_alike(rows, cells, rows.houses[i].lat, rows.houses[i].lon, mine, mut other)
-                if piece == NONE { continue }
-                out.houses.push((i.to_u32(), piece))
-                out.reach[if metres <= 50.0 { 0 } else if metres <= 100.0 { 1 } else if metres <= 200.0 { 2 } else { 3 }] += 1
-            }
-        }
-        out
-    }
-    for f in found {
-        for x in f.houses { house_piece[x.0.to_u64()] = x.1 }
-        for i in 0..6 { reach[i] += f.reach[i] }
-    }
+    refs.sort_u64(); run_meetings(rows, refs, houses, Pass.Alike, mut parent, mut house_piece, mut reach)
 }
 
-priv fn nearest_alike(
-    rows: capillary.dump.Rows, cells: Vec<u64>, lat: i32, lon: i32, mine: capillary.text.Tokens, mut other: capillary.text.Tokens,
-) -> (u32, f64) {
-    let best = NONE
-    let best_metres = ALIKE_METRES
-    let scale = capillary.geo.lon_scale(lat)
-    let here = capillary.dump.Bounds { west: lon, north: lat, east: lon, south: lat }
-    for down in -1i64..2 {
-        for right in -2i64..3 {
-            let cell = grid_cell(lat, lon, down, right)
-            let j = lower(cells, cell)
-            while j < cells.len() && cells[j] >> 32 == cell {
-                let p = (cells[j] & PIECE).to_u32()
-                j += 1
-                let piece = rows.pieces[p.to_u64()]
-                if p == best || capillary.geo.box_gap(here, piece.bounds, scale) > best_metres { continue }
-                let d = capillary.geo.line_distance(lat, lon, scale, rows.points.view_of()[piece.first..piece.first + piece.count.to_u64() * 2])
-                if d > best_metres || (d == best_metres && p > best) { continue }
-                let names = rows.names.at(piece.names)
-                for k in 0..names.len() / 8 {
-                    other.clear()
-                    capillary.text.tokenize(rows.strings.at(std.bytes.load_u32_le(names, k * 8 + 4)), mut other)
-                    if !alike(mine, other) { continue }
-                    best = p
-                    best_metres = d
-                    break
-                }
-            }
-        }
-    }
-    (best, best_metres)
-}
-
-/// Whether two street names are the same but for short forms, one wrong letter or little words. Every longer word
-/// of each must have its partner in the other, in any order.
 pub fn alike(a: capillary.text.Tokens, b: capillary.text.Tokens) -> bool {
     if a.len() > 16 || b.len() > 16 { return false }
-    let taken: u64 = 0
-    // "Via A. Rossi" is not "Via B. Rossi".
-    let initial = false
-    let matched: u64 = 0
-    // Equal words first, for all: the "G" of "Via G. Garibaldi" is Giuseppe, not Garibaldi.
+    let (taken, matched, initial) = (0u64, 0u64, false)
     for pass in 0..2 {
         for i in 0..a.len() {
-            let x = a.token(i)
-            if says_street(x) || matched & (1u64 << i.to_u32()) != 0 { continue }
+            let (x, bi) = (a.token(i), 1u64 << i.to_u32())
+            if says_street(x) || matched & bi != 0 { continue }
             for k in 0..b.len() {
-                if taken & (1u64 << k.to_u32()) != 0 || says_street(b.token(k)) { continue }
+                let bk = 1u64 << k.to_u32()
+                if taken & bk != 0 || says_street(b.token(k)) { continue }
                 if if pass == 0 { std.bytes.eq(x, b.token(k)) } else { stands_for(x, b.token(k)) } {
-                    taken |= 1u64 << k.to_u32()
-                    matched |= 1u64 << i.to_u32()
-                    break
+                    taken |= bk; matched |= bi; break
                 }
             }
-            if pass == 0 || matched & (1u64 << i.to_u32()) != 0 { continue }
+            if pass == 0 || matched & bi != 0 { continue }
             if !is_small(x) { return false }
             if is_initial(x) { initial = true }
         }
@@ -450,173 +275,94 @@ pub fn alike(a: capillary.text.Tokens, b: capillary.text.Tokens) -> bool {
     true
 }
 
-/// One letter may be "Rua" or an initial; as a small word it may stay without a partner anyway.
-priv fn says_street(t: [u8]) -> bool { t.len() > 1 && is_street_word(t) }
-
-/// One letter, but not the "d" and "l" of French.
-priv fn is_initial(t: [u8]) -> bool { t.len() == 1 && t[0] != 'd' && t[0] != 'l' }
-
-/// "de", "la" and initials. A number is never small: "Straße 7" is not "Straße 8".
-/// Nor is what tells two streets apart: "Rua Nova Sul" is not "Rua Nova".
-priv fn is_small(t: [u8]) -> bool {
-    if t.len() > 3 || (t[0] >= '0' && t[0] <= '9') { return false }
-    for w in ["sul", "sud", "est", "ost", "alt", "neu", "new", "old"] { if std.bytes.eq(t, w) { return false } }
-    true
-}
-
-/// "g" for "giuseppe", "cmdt" for "comandante", or one wrong letter in a long word.
 priv fn stands_for(first: [u8], second: [u8]) -> bool {
-    // "St" was already read as "Sankt", but may be "Sint" or "Saint".
-    let a = if std.bytes.eq(first, b"sankt") { std.bytes.of_str("st").view_of() } else { first }
-    let b = if std.bytes.eq(second, b"sankt") { std.bytes.of_str("st").view_of() } else { second }
-    if a[0] != b[0] || (a[0] >= '0' && a[0] <= '9') { return false }
-    if a.len() >= 5 && b.len() >= 5 { return capillary.search.edits(a, b, 1) <= 1 }
-    let short = if a.len() < b.len() { a } else { b }
-    let long = if a.len() < b.len() { b } else { a }
+    let a: [u8] = if std.bytes.eq(first, b"sankt") { b"st" } else { first }
+    let b: [u8] = if std.bytes.eq(second, b"sankt") { b"st" } else { second }
+    if a[0] != b[0] || capillary.text.is_digit(a[0]) { return false }
+    if a.len() >= 5 && b.len() >= 5 { return capillary.text.edits(a, b, 1) <= 1 }
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) }
     if short.len() > 4 { return false }
-    let at: u64 = 0
-    for x in long { if at < short.len() && x == short[at] { at += 1 } }
+    let at: u64 = 0; for x in long { if at < short.len() && x == short[at] { at += 1 } }
     at == short.len()
 }
 
 test "street names that are alike" {
-    let same: [(view str, view str); 7] = [
-        ("Via G. Garibaldi", "Via Garibaldi Giuseppe"),        ("Via G. Scotti", "Via Giuseppe Scotti"), ("Corso Farini L.C.", "Corso Luigi Carlo Farini"),
-        ("Estrada Cmdt Camacho Freitas", "Estrada Comandante Camacho de Freitas"), ("St Gerarduslaan", "Sint Gerarduslaan"),
-        ("Strada Ștefan cel Mare și Sfânt", "Strada Ștefan cel Mare și Sfînt"), ("Ul. Magiczna", "Magiczna"),
+    let cases: [(view str, view str, bool); 14] = [
+        ("Via G. Garibaldi", "Via Garibaldi Giuseppe", true), ("Via G. Scotti", "Via Giuseppe Scotti", true),
+        ("Corso Farini L.C.", "Corso Luigi Carlo Farini", true), ("St Gerarduslaan", "Sint Gerarduslaan", true),
+        ("Estrada Cmdt Camacho Freitas", "Estrada Comandante Camacho de Freitas", true),
+        ("Strada Ștefan cel Mare și Sfânt", "Strada Ștefan cel Mare și Sfînt", true), ("Ul. Magiczna", "Magiczna", true),
+        ("Rua Nova", "Rua Nova Sul", false), ("Via A. Rossi", "Via B. Rossi", false), ("Kirchstraße", "Alte Kirchstraße", false),
+        ("Rua Nova", "Rua Nova de Cima", false), ("Straße 7", "Straße 8", false), ("Gartenweg", "Gartenstraße", false),
+        ("Impasse Denfert Rochereau", "Avenue Denfert Rochereau", false),
     ]
-    let different: [(view str, view str); 7] = [
-        ("Rua Nova", "Rua Nova Sul"),        ("Via A. Rossi", "Via B. Rossi"),
-        ("Kirchstraße", "Alte Kirchstraße"), ("Rua Nova", "Rua Nova de Cima"), ("Straße 7", "Straße 8"),
-        ("Impasse Denfert Rochereau", "Avenue Denfert Rochereau"), ("Gartenweg", "Gartenstraße"),
-    ]
-    let a = capillary.text.Tokens.new()
-    let b = capillary.text.Tokens.new()
-    for i in 0..14 {
-        let pair = if i < 7 { same[i] } else { different[i - 7] }
-        a.clear()
-        b.clear()
-        capillary.text.tokenize(std.bytes.of_str(pair.0), mut a)
-        capillary.text.tokenize(std.bytes.of_str(pair.1), mut b)
-        assert alike(a, b) == (i < 7)
-        assert alike(b, a) == (i < 7)
+    let (a, b) = (capillary.text.Tokens.new(), capillary.text.Tokens.new())
+    for c in cases {
+        a.clear(); b.clear()
+        capillary.text.tokenize(std.bytes.of_str(c.0), mut a); capillary.text.tokenize(std.bytes.of_str(c.1), mut b)
+        assert alike(a, b) == c.2 && alike(b, a) == c.2
     }
 }
 
-/// Enters a piece into every grid cell its line passes.
 priv fn enter_cells(rows: capillary.dump.Rows, piece: u64, mut cells: Vec<u64>) {
-    let p = rows.pieces[piece & PIECE]
-    let last: u64 = 0
+    let (p, last) = (rows.pieces[piece & PIECE], 0u64)
     for i in 0..p.count.to_u64() {
-        let at = p.first + i * 2
-        let from = if i == 0 { at } else { at - 2 }
-        let south = std.num.min(rows.points[from], rows.points[at])
-        let north = std.num.max(rows.points[from], rows.points[at])
-        let west = std.num.min(rows.points[from + 1], rows.points[at + 1])
-        let east = std.num.max(rows.points[from + 1], rows.points[at + 1])
-        let down = (north.to_i64() + 900_000_000) / GRID - (south.to_i64() + 900_000_000) / GRID
-        let right = (east.to_i64() + 1_800_000_000) / GRID - (west.to_i64() + 1_800_000_000) / GRID
-        for y in 0..down + 1 {
-            for x in 0..right + 1 {
-                let entry = (grid_cell(south, west, y, x) << 32) | piece
-                if entry != last { cells.push(entry) }
-                last = entry
+        let at = p.first + i * 2; let from = if i == 0 { at } else { at - 2 }
+        let (ay, by, ax, bx) = (rows.points[from], rows.points[at], rows.points[from + 1], rows.points[at + 1])
+        let c0 = capillary.geo.grid_cell(std.num.min(ay, by), std.num.min(ax, bx), SHIFT)
+        let c1 = capillary.geo.grid_cell(std.num.max(ay, by), std.num.max(ax, bx), SHIFT)
+        for row in (c0 >> 32)..(c1 >> 32) + 1 {
+            for col in (c0 & 0xffff_ffff)..(c1 & 0xffff_ffff) + 1 {
+                let entry = (((row << 16) | col) << 32) | piece
+                if entry != last { cells.push(entry); last = entry }
             }
         }
     }
 }
 
-/// Adds pairs of pieces that belong to one street: enough of them to connect all that do. `refs` are the pieces in `cells`.
-priv fn merge_pieces(rows: capillary.dump.Rows, refs: [u64], cells: Vec<u64>, mut same: Vec<(u32, u32)>) {
+priv fn merge_pieces(rows: capillary.dump.Rows, refs: [u64], cells: [u64], mut same: Vec<(u32, u32)>) {
     if cells.len() < 2 { return }
-    // Pieces that are connected already need no second look. Their place in `refs` stands for them.
     let parent: Vec<u32> = [i.to_u32() for i in 0..refs.len()]
     for i in 0..cells.len() {
         if cells[i] & FORMER != 0 { continue }
-        let a = (cells[i] & PIECE).to_u32()
-        let cell = cells[i] >> 32
-        let place = place_of(refs, a)
-        let box = rows.pieces[a.to_u64()].bounds
+        let (a, cell) = ((cells[i] & PIECE).to_u32(), cells[i] >> 32)
+        let (place, box) = (place_of(refs, a), rows.pieces[a.to_u64()].bounds)
         let scale = capillary.geo.lon_scale(box.south)
-        // This cell from here on, then the right neighbour and the three cells above. The other
-        // half of the neighbourhood is covered when it is the neighbour's turn.
-        let k = i + 1
-        while k < cells.len() && cells[k] >> 32 == cell {
-            meet(rows, refs, box, scale, a, place, cells[k] & 0xffff_ffff, mut parent, mut same)
-            k += 1
-        }
-        let around: [u64; 4] = [cell + 1, cell + 19_999, cell + 20_000, cell + 20_001]
-        for n in 0..4 {
+        let around: [u64; 5] = [cell, cell + 1, cell + 0xffff, cell + 0x10000, cell + 0x10001]
+        for n in 0..5 {
             let next = around[n]
-            let j = lower(cells, next)
+            let j = if n == 0 { i + 1 } else { cells.partition_point(|x| x >> 32 < next) }
             while j < cells.len() && cells[j] >> 32 == next {
-                meet(rows, refs, box, scale, a, place, cells[j] & 0xffff_ffff, mut parent, mut same)
-                j += 1
+                let other = cells[j] & 0xffff_ffff; j += 1
+                let b = (other & PIECE).to_u32()
+                if a == b || other & FORMER != 0 { continue }
+                if capillary.geo.box_gap(box, rows.pieces[b.to_u64()].bounds, scale) <= MERGE_METRES
+                    && unite(place, place_of(refs, b), mut parent) { same.push((a, b)) }
             }
         }
     }
 }
 
-/// Place of a piece in `refs`, which are sorted.
-priv fn place_of(refs: [u64], piece: u32) -> u32 {
-    let lo: u64 = 0
-    let hi = refs.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if (refs[mid] & 0xffff_ffff).to_u32() < piece { lo = mid + 1 } else { hi = mid }
-    }
-    lo.to_u32()
-}
-
-priv fn meet(
-    rows: capillary.dump.Rows, refs: [u64], box: capillary.dump.Bounds, scale: f64, a: u32, place: u32, other: u64, mut parent: Vec<u32>,
-    mut same: Vec<(u32, u32)>,
-) {
-    let b = (other & PIECE).to_u32()
-    if a == b || other & FORMER != 0 { return }
-    if capillary.geo.box_gap(box, rows.pieces[b.to_u64()].bounds, scale) > MERGE_METRES { return }
-    if unite(place, place_of(refs, b), mut parent) { same.push((a, b)) }
-}
-
-/// Returns false if both were connected already.
-priv fn unite(a: u32, b: u32, mut parent: Vec<u32>) -> bool {
-    let ra = find_root(mut parent, a)
-    let rb = find_root(mut parent, b)
-    if ra == rb { return false }
-    // The smaller number wins, so the result does not depend on the order of work.
-    if ra < rb { parent[rb.to_u64()] = ra } else { parent[ra.to_u64()] = rb }
-    true
-}
-
-priv fn nearest(rows: capillary.dump.Rows, cells: Vec<u64>, lat: i32, lon: i32) -> (u32, f64) {
-    let best = NONE
-    let best_metres: f64 = 1.0e18
-    let best_former = true
-    let scale = capillary.geo.lon_scale(lat)
-    let here = capillary.dump.Bounds { west: lon, north: lat, east: lon, south: lat }
-    // Cells are always higher than the limit, but the further north, the narrower.
-    let reach = std.num.min(std.f64.ceil(JOIN_METRES / (GRID.to_f64() * scale)).to_i64(), 20)
+priv fn nearest_piece(
+    rows: capillary.dump.Rows, cells: [u64], lat: i32, lon: i32, limit: f64, prefer_current: bool, accept: |u32| -> bool,
+) -> (u32, f64) {
+    let (best, best_metres, best_former) = (NONE, limit, true)
+    let (scale, here) = (capillary.geo.lon_scale(lat), capillary.dump.Bounds { west: lon, north: lat, east: lon, south: lat })
+    let reach = std.num.min(std.f64.ceil(limit / (GRID.to_f64() * scale)).to_i64(), 20)
     for down in -1i64..2 {
         for right in -reach..reach + 1 {
             let cell = grid_cell(lat, lon, down, right)
-            let j = lower(cells, cell)
+            let j = cells.partition_point(|x| x >> 32 < cell)
             while j < cells.len() && cells[j] >> 32 == cell {
-                let p = (cells[j] & PIECE).to_u32()
-                let former = cells[j] & FORMER != 0
-                j += 1
-                if former && !best_former { continue }
-                let piece = rows.pieces[p.to_u64()]
-                let better = best_former && !former
+                let (p, former) = ((cells[j] & PIECE).to_u32(), prefer_current && cells[j] & FORMER != 0); j += 1
+                if p == best || (former && !best_former) { continue }
+                let (piece, better) = (rows.pieces[p.to_u64()], prefer_current && best_former && !former)
                 let gap = capillary.geo.box_gap(here, piece.bounds, scale)
-                if gap > JOIN_METRES || (!better && gap > best_metres) { continue }
-                let first = piece.first
-                let last = first + piece.count.to_u64() * 2
-                let d = capillary.geo.line_distance(lat, lon, scale, rows.points.view_of()[first..last])
-                if d <= JOIN_METRES && (better || d < best_metres || (d == best_metres && p < best)) {
-                    best_former = former
-                    best = p
-                    best_metres = d
-                }
+                if gap > limit || (!better && gap > best_metres) { continue }
+                let pts = rows.points.view_of()[piece.first..piece.first + piece.count.to_u64() * 2]
+                let d = capillary.geo.line_distance(lat, lon, scale, pts)
+                if d > limit || (!better && (d > best_metres || (d == best_metres && p >= best))) || !accept(p) { continue }
+                best_former = former; best = p; best_metres = d
             }
         }
     }

@@ -1,0 +1,66 @@
+/// A tiny dump for tests: a few towns, streets with the same name, houses and a named place.
+namespace capillary.fixture
+
+pub fn area(town: str, district: str, county: str, postcode: str) -> str {
+    let d = if district == "" { "" } else { "\"suburb\":\"$district\"," }
+    let a = "\"address\":{\"street\":\"@\",$d\"city\":\"$town\",\"county\":\"$county\","
+    "${a}\"state\":\"Hessen\",\"state:en\":\"Hesse\"},\"postcode\":\"$postcode\",\"country_code\":\"de\""
+}
+
+pub fn place(id: u64, key: str, value: str, kind: str, importance: str, more: str, lon: str, lat: str) -> str {
+    let p = "{\"type\":\"Place\",\"content\":[{\"place_id\":\"$id\",\"object_type\":\"W\",\"object_id\":$id,"
+    let q = "\"osm_key\":\"$key\",\"osm_value\":\"$value\",\"address_type\":\"$kind\",\"importance\":$importance"
+    "${p}${q},$more,\"centroid\":[$lon,$lat]}]}\n"
+}
+
+pub fn abroad(place: str, code: str) -> str { place.replace("\"country_code\":\"de\"", "\"country_code\":\"$code\"") }
+
+pub fn bare(a: str) -> str { a.replace("\"street\":\"@\",", "") }
+pub fn on_st(a: str, s: str) -> str { a.replace("@", s) }
+pub fn mar(pc: str) -> str { area("Marburg", "Cappel", "Marburg-Biedenkopf", pc) }
+pub fn jn(s: str) -> str { "\"name\":{\"name\":\"$s\"}" }
+pub fn st_row(id: u64, nm: str, a: str, lo: str, la: str) -> str {
+    place(id, "highway", "residential", "street", "0.05", "${jn(nm)},${bare(a)}", lo, la)
+}
+pub fn hs_row(id: u64, num: str, a: str, st: str, lo: str, la: str) -> str {
+    place(id, "building", "yes", "house", "0.0", "\"housenumber\":\"$num\",${on_st(a, st)}", lo, la)
+}
+pub fn city_row(id: u64, v: str, imp: str, nm: str, cc: str, lo: str, la: str) -> str {
+    place(id, "place", v, "city", imp, "${jn(nm)},\"country_code\":\"$cc\"", lo, la)
+}
+pub fn with_rows(start: str, rows: [str]) -> str { let s = start.clone(); for r in rows { s.push(r) }; s }
+
+pub fn build_bytes(dump: str, path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.registers.BadRegister }
+{ let _ = capillary.build.build_from_text(std.bytes.of_str(dump), path)?; std.sys.Fs.read(path)? }
+
+
+
+pub fn header() -> str {
+    let h = "{\"type\":\"NominatimDumpFile\",\"content\":{\"version\":\"0.1.0\",\"data_timestamp\":\"2026-12-19T23:59:17Z\"}}\n"
+    h.push("{\"type\":\"CountryInfo\",\"content\":[{\"country_code\":\"de\",\"name\":{\"name\":\"Deutschland\",")
+    h.push("\"name:en\":\"Germany\",\"name:fr\":\"Allemagne\"}},{\"country_code\":\"dk\",\"name\":{\"name\":\"Danmark\",")
+    h.push("\"name:en\":\"Denmark\"}}]}\n"); h
+}
+
+pub fn dump() -> str {
+    let (mb, gb) = (mar("35043"), area("Gladenbach", "", "Marburg-Biedenkopf", "35075"))
+    let (marburg, other, s) = (bare(mb), bare(gb), header())
+    for c in [
+        (1u64, "city", "0.66", "\"name\":\"Halle (Saale)\"", "11.97", "51.48"),
+        (2, "village", "0.41", "\"name\":\"Halle\"", "9.56", "51.99"),
+        (3, "city", "0.75", "\"name\":\"Köln\",\"name:en\":\"Cologne\",\"alt_name\":\"Kölle;Colonia\"", "6.96", "50.94"),
+        (4, "city", "0.78", "\"name\":\"Hamburg\"", "10.0", "53.55"),
+    ] { s.push(place(c.0, "place", c.1, "city", c.2, "\"name\":{${c.3}},\"country_code\":\"de\"", c.4, c.5)) }
+    let ln = "\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.770,50.7780],[8.780,50.7780]]}"
+    let ks = jn("Königsberger Straße")
+    for st in [(10u64, "$ks,$marburg,$ln", "8.775", "50.778"), (11, "$ks,$other", "8.58", "50.77"),
+        (12, "\"name\":{\"name\":\"Neue Straße\",\"old_name\":\"Königsberger Straße\"},$marburg", "8.776", "50.7781")]
+    { s.push(place(st.0, "highway", "residential", "street", "0.05", st.1, st.2, st.3)) }
+    let (house, far) = (on_st(mb, "Königsberger Str."), on_st(gb, "Königsberger Straße"))
+    for h in [(20u64, "6", house.clone(), "8.7748", "50.7785"), (21, "6 a", house.clone(), "8.7749", "50.7785"),
+        (22, "6", far, "8.5801", "50.7701"), (23, "12-14", house.clone(), "8.7760", "50.7785")]
+    { s.push(place(h.0, "building", "yes", "house", "0.0", "\"housenumber\":\"${h.1}\",${h.2}", h.3, h.4)) }
+    let cafe = "\"name\":{\"name\":\"Café \\\"Zum Eck\\\"\"},\"housenumber\":\"3\",$house"
+    s.push(place(30, "amenity", "cafe", "house", "0.0", cafe, "8.7750", "50.7786")); s
+}

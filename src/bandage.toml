@@ -1,0 +1,52 @@
+# Architecture boundaries and code-health rules for Capillary.
+ignore = ["fold_table.blood"]
+
+entry = [
+    "capillary.server.main",
+    "capillary.build.main",
+    "capillary.query.main",
+    "capillary.verify.main",
+    "capillary.tokens.main",
+]
+
+# Top-down dependency layers (strictly acyclic DAG)
+layers = [
+    "capillary.server",
+    "capillary.query",
+    "capillary.verify",
+    "capillary.tokens",
+    "capillary.reply",
+    "capillary.params",
+    "capillary.batch",
+    "capillary.trust",
+    "capillary.reverse",
+    "capillary.search",
+    "capillary.postcode",
+    "capillary.build",
+    "capillary.categories",
+    "capillary.registers",
+    "capillary.streets",
+    "capillary.rank",
+    "capillary.index",
+    "capillary.paging",
+    "capillary.geo",
+    "capillary.dump",
+    "capillary.shorts",
+    "capillary.tidy",
+    "capillary.states",
+    "capillary.intern",
+    "capillary.text",
+]
+
+[rules]
+unused-function = "error"
+unused-const = "error"
+namespace-cycle = "error"
+boundary-violation = "error"
+code-duplication = "warn"
+
+[duplication]
+min_tokens = 50
+min_lines = 5
+threshold = 3.0
+include_tests = false

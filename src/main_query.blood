@@ -1,70 +1,53 @@
 /// Command line search, for looking at results: `capillary-query INDEX "Halle" "S&lat=50&lon=10"`.
-/// After the first "&" a query may have the parameters of `/api`.
 namespace capillary.query
 
 pub fn main() -> u8 {
     provide { std.sys.Host, capillary.paging.Paging, capillary.paging.Ahead.Live } {
-        try {
-            run()?
-            0u8
-        } catch {
-            std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("query: $path: $kind")
-                1
-            },
-            capillary.index.BadIndex.Header | capillary.index.BadIndex.Version { .. } | capillary.index.BadIndex.Size { .. } => {
-                std.sys.Stdio.eprintln("query: not an index file of this version")
-                1
-            },
-        }
+        try { run()? } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("query: $path: $kind"); 1 }, u => cli.report(u) }
     }
 }
+@derive(cli.Command)
+@cli.Command(name: "capillary-query", version: "0.14.0", about: "Search a Capillary .geo index from the command line")
+priv struct QueryArgs {
+    @cli.Command(positional: true, help: "Path to the .geo index file") index: str,
+    @cli.Command(positional: true, help: "Queries (optionally followed by '&' and /api parameters)") queries: Vec<str>,
+}
 
-priv fn run() needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, capillary.index.BadIndex } {
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(std.sys.Env.arg(0) ?? ""))?
-    defer { map.close() ?? () }
-    map.advise(std.MmapAdvice.Random) ?? ()
-    let d = map.view_of()
-    let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-    let s = capillary.search.Searcher.new()
-    let i: u64 = 1
-    while std.sys.Env.arg(i) is .Some(query) {
-        i += 1
-        let bytes = std.bytes.of_str(query).view_of()
-        let cut = bytes.find_byte(0, bytes.len(), '&')
-        let options = std.bytes.Bytes.new()
-        options.push_str("q=x&limit=8&lang=de")
-        options.push_bytes(bytes[cut..bytes.len()])
-        let .Ok(p) = try capillary.params.read(options, capillary.params.Ask.Typing) else {
-            std.sys.Stdio.eprintln("query: wrong parameters: $query")
-            continue
-        }
-        let start = std.perf.now_ns()
-        capillary.search.search(db, bytes[0..cut], p.request, mut s)
-        // An answer is only an answer when it is written.
-        let answer = std.bytes.Bytes.new()
-        capillary.reply.features(db, s.hits, p.request.lang, s.cut_short, true, mut s.fetcher, mut answer)
-        let micros = (std.perf.now_ns() - start) / 1000
-        let out = std.bytes.Bytes.new()
-        out.push_str("== $query  ($micros us, ${s.looked_at} looked at, ${s.fetcher.asked} asked${if s.cut_short { ", cut short" } else { "" }})\n")
+priv fn run() -> u8 needs { capillary.paging.Ahead, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, cli.Usage } {
+    let args = cli.parse<QueryArgs>(std.os.args())?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args.index))?; defer { map.close() ?? () }
+    map.advise(std.sys.AccessAdvice.Random) ?? (); let d = map.view_of()
+    let .Ok(l) = try capillary.index.read_layout(d) else {
+        std.sys.Stdio.eprintln("query: not an index file of this version"); return 1 }
+    let db = capillary.index.Db { d, l }
+    let index = capillary.search.Prepared.new(db)
+    let (s, opts, ans, out) = (capillary.search.Searcher.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for query in args.queries {
+        let bytes = std.bytes.of_str(query).view_of(); let cut = bytes.find_byte(0, bytes.len(), '&')
+        opts.clear(); opts.push_str("q=x&limit=8&lang=de"); opts.push_bytes(bytes[cut..bytes.len()])
+        let .Ok(p) = try capillary.params.read(opts, capillary.params.Ask.Typing) else {
+            std.sys.Stdio.eprintln("query: wrong parameters: $query"); continue }
+        let start = std.perf.now_ns(); index.search(db, bytes[0..cut], p.request, mut s)
+        ans.clear(); capillary.reply.features(db, s.hits, p.request.lang, capillary.reply.Shape { cut_short: s.cut_short, sure: true }, mut s.fetcher, mut ans)
+        let us = (std.perf.now_ns() - start) / 1000; let tail = if s.cut_short { ", cut short" } else { "" }
+        out.clear(); out.push_str("== $query  ($us us, ${s.looked_at} looked at, ${s.fetcher.asked} asked$tail)\n")
         for h in s.hits {
             let doc = db.doc(h.doc)
             out.push_str("  ${h.score} k${doc.kind} lost ${h.lost} lead ${h.lead} ")
-            out.push_bytes(capillary.reply.display_name(db, doc.names, 0))
-            if h.house != capillary.search.NONE {
-                out.push_str(" ")
-                out.push_bytes(db.string(db.house(h.house).number))
+            out.push_bytes(capillary.index.display_name(db, doc.names, 0))
+            if h.house != capillary.search.NONE { out.push_byte(' '); out.push_bytes(db.string(db.house(h.house).number)) }
+            out.push_str(" | "); out.push_bytes(db.text(db.area_postcode(doc.area)))
+            for p0 in 0..capillary.dump.PARTS {
+                out.push_str(" / "); out.push_bytes(db.text(db.area_part(doc.area, p0, capillary.dump.DE)))
             }
-            out.push_str(" | ")
-            out.push_bytes(db.text(db.area_postcode(doc.area)))
-            for part in 0..capillary.dump.PARTS {
-                out.push_str(" / ")
-                out.push_bytes(db.text(db.area_part(doc.area, part, capillary.dump.DE)))
-            }
-            let what: view str = if h.house != capillary.search.NONE { if h.loose { "similar house" } else { "house" } } else if h.estimate is .Some(_) { "estimate" }
-                else if h.closest != capillary.search.NONE || h.missed { "no house" } else if h.middle is .Some(_) { "postcode" } else { "entry" }
+            let what: view str = if h.house != capillary.search.NONE { if h.loose { "similar house" } else { "house" } }
+                else if h.estimate is .Some(_) { "estimate" }
+                else if h.closest != capillary.search.NONE || h.missed { "no house" }
+                else if h.middle is .Some(_) { "postcode" } else { "entry" }
             out.push_str("  imp ${doc.importance}, $what at ${h.place.lat} ${h.place.lon}\n")
         }
         std.sys.Stdio.write_out(out)?
     }
+    0
 }

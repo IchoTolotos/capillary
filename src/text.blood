@@ -1,120 +1,66 @@
-/// Turns names and queries into search tokens. The builder and the server both use this file, so
-/// a name and a query are always simplified the same way.
+/// Turns names and queries into search tokens shared by builder and server.
 namespace capillary.text
 
-/// Tokens of one text. `bytes[ends[i - 1]..ends[i]]` is token `i`; `from[i]..to[i]` is where it
-/// stood in the source text.
-pub struct Tokens {
-    pub bytes: std.bytes.Bytes,
-    pub ends: Vec<u32>,
-    pub from: Vec<u32>,
-    pub to: Vec<u32>,
-    /// The token stood inside parentheses.
-    pub aside: Vec<bool>,
-    /// Keep "ae", "oe" and "ue" as typed. Only for finding typos.
-    pub as_typed: bool,
-}
+@derive(Copy, Eq, std.SoA)
+pub struct TokenSpan { pub end: u32, pub from: u32, pub to: u32, pub aside: bool }
 
-pub fn Tokens.new() -> Tokens {
-    Tokens { bytes: std.bytes.Bytes.with_capacity(256), ends: [], from: [], to: [], aside: [], as_typed: false }
-}
+/// `bytes[start(i)..end[i]]` is token `i`; `from[i]..to[i]` is its source span.
+pub struct Tokens { pub bytes: std.bytes.Bytes, pub spans: TokenSpan.SoA, pub as_typed: bool }
 
-pub fn Tokens.clear(mut t: Tokens) {
-    t.bytes.clear()
-    t.ends.clear()
-    t.from.clear()
-    t.to.clear()
-    t.aside.clear()
-}
+pub fn Tokens.new() -> Tokens { Tokens { bytes: std.bytes.Bytes.with_capacity(256), spans: TokenSpan.SoA.new(), as_typed: false } }
+pub fn Tokens.clear(mut t: Tokens) { t.bytes.clear(); t.spans.clear() }
+@inline pub fn Tokens.len(t: Tokens) -> u64 { t.spans.len() }
+@inline pub fn Tokens.from_at(t: Tokens, i: u64) -> u64 { t.spans.view_of().from[i].to_u64() }
+@inline pub fn Tokens.to_at(t: Tokens, i: u64) -> u64 { t.spans.view_of().to[i].to_u64() }
+@inline pub fn Tokens.aside_at(t: Tokens, i: u64) -> bool { t.spans.view_of().aside[i] }
+@inline pub fn Tokens.start(t: Tokens, i: u64) -> u64 { if i == 0 { 0 } else { t.spans.view_of().end[i - 1].to_u64() } }
+@inline pub fn Tokens.token(t: Tokens, i: u64) -> [u8] { t.bytes.view_range(t.start(i), t.spans.view_of().end[i].to_u64()) }
 
-pub fn Tokens.len(t: Tokens) -> u64 { t.ends.len() }
+@inline pub fn is_digit(b: u8) -> bool { std.text.is_ascii_digit(b) }
+@inline pub fn starts_with_digit(t: [u8]) -> bool { t.len() > 0 && std.text.is_ascii_digit(t[0]) }
+@inline pub fn all_digits(t: [u8]) -> bool { for b in t { if !std.text.is_ascii_digit(b) { return false } }; true }
+@inline pub fn is_one_of(t: [u8], words: [view str]) -> bool { for w in words { if std.bytes.eq(t, w) { return true } }; false }
 
-@inline
-pub fn Tokens.start(t: Tokens, i: u64) -> u64 { if i == 0 { 0 } else { t.ends[i - 1].to_u64() } }
-
-pub fn Tokens.token(t: Tokens, i: u64) -> [u8] {
-    let lo = t.start(i)
-    let hi = t.ends[i].to_u64()
-    t.bytes.view_range(lo, hi)
-}
-
-@derive(Copy)
-priv struct Scalar { cp: u32, len: u64 }
-
-/// Reads one UTF-8 character. Broken bytes read as U+FFFD with length 1, so the caller always
-/// moves forward.
-@inline
-priv fn read_scalar(s: [u8], at: u64) -> Scalar {
-    let b0 = s[at].to_u32()
-    if b0 < 0x80 { return Scalar { cp: b0, len: 1 } }
-    let left = s.len() - at
-    if b0 >= 0xc2 && b0 < 0xe0 && left >= 2 {
-        return Scalar { cp: ((b0 & 0x1f) << 6) | (s[at + 1].to_u32() & 0x3f), len: 2 }
-    }
-    if b0 >= 0xe0 && b0 < 0xf0 && left >= 3 {
-        let cp = ((b0 & 0x0f) << 12) | ((s[at + 1].to_u32() & 0x3f) << 6) | (s[at + 2].to_u32() & 0x3f)
-        if cp >= 0x800 { return Scalar { cp, len: 3 } }
-    }
-    if b0 >= 0xf0 && b0 < 0xf5 && left >= 4 {
-        let cp = ((b0 & 0x07) << 18) | ((s[at + 1].to_u32() & 0x3f) << 12)
-            | ((s[at + 2].to_u32() & 0x3f) << 6) | (s[at + 3].to_u32() & 0x3f)
-        if cp >= 0x10000 { return Scalar { cp, len: 4 } }
-    }
-    Scalar { cp: 0xfffd, len: 1 }
-}
-
-/// 0 keeps the character, 1 ends the token, 2 drops the character, anything else is the UTF-8
-/// replacement packed little-endian.
+/// 0 keeps, 1 ends token, 2 drops, else LE-packed UTF-8 replacement.
 @inline
 priv fn fold(cp: u32) -> u32 {
     if cp < 0x600 { return FOLD_80[(cp - 0x80).to_u64()] }
     if cp >= 0x1e00 && cp < 0x2000 { return FOLD_1E00[(cp - 0x1e00).to_u64()] }
-    // Accents that stand on their own, in the rarer blocks.
-    if (cp >= 0x1ab0 && cp < 0x1b00) || (cp >= 0x1dc0 && cp < 0x1e00) || (cp >= 0x20d0 && cp < 0x2100) || (cp >= 0xfe20 && cp < 0xfe30) { return 2 }
-    // The signs for ohm, kelvin and ångström are letters.
-    if cp == 0x2126 { return 0x89cf }
-    if cp == 0x212a { return 'k' }
-    if cp == 0x212b { return 'a' }
-    if cp >= 0x2000 && cp < 0x2c00 { return 1 }
-    if cp >= 0x3000 && cp < 0x3004 { return 1 }
-    if cp == 0xfeff { return 2 }
-    if cp == 0xfffd { return 1 }
-    0
+    if (cp >= 0x1ab0 && cp < 0x1b00) || (cp >= 0x1dc0 && cp < 0x1e00) || (cp >= 0x20d0 && cp < 0x2100) || (cp >= 0xfe20 && cp < 0xfe30) || cp == 0xfeff { return 2 }
+    match cp {
+        0x2126 => 0x89cf
+        0x212a => 'k'
+        0x212b => 'a'
+        0xfffd => 1
+        _ => if (cp >= 0x2000 && cp < 0x2c00) || (cp >= 0x3000 && cp < 0x3004) { 1 } else { 0 }
+    }
 }
 
-/// Appends the tokens of `s` to `t`.
 pub fn tokenize(s: [u8], mut t: Tokens) {
-    let at: u64 = 0
-    let start = t.bytes.len()
-    let from: u64 = 0
-    let depth: u64 = 0
+    let (at, start, from, depth) = (0u64, t.bytes.len(), 0u64, 0u64)
     while at < s.len() {
         let b = s[at]
         if b < 0x80 {
-            let is_word = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-            let is_upper = b >= 'A' && b <= 'Z'
-            if is_word || is_upper {
+            let upper = std.text.is_ascii_upper(b)
+            if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || upper {
                 if t.bytes.len() == start { from = at }
-                t.bytes.push_byte(if is_upper { b + 32 } else { b })
+                t.bytes.push_byte(if upper { b + 32 } else { b })
             } else {
                 finish(mut t, start, from, at, depth > 0)
                 start = t.bytes.len()
-                if b == '(' { depth += 1 }
-                if b == ')' && depth > 0 { depth -= 1 }
+                if b == '(' { depth += 1 } else if b == ')' && depth > 0 { depth -= 1 }
             }
             at += 1
             continue
         }
-        let c = read_scalar(s, at)
-        let f = fold(c.cp)
+        let (cp, clen) = match try std.bytes.decode_utf8_at(s, at) { .Ok(d) => { let c: u32 = d.c; (c, d.len) }, .Err(_) => (0xfffdu32, 1u64) }
+        let f = fold(cp)
         if f == 1 {
             finish(mut t, start, from, at, depth > 0)
             start = t.bytes.len()
         } else if f != 2 {
             if t.bytes.len() == start { from = at }
-            if f == 0 {
-                t.bytes.push_bytes(s[at..at + c.len])
-            } else {
+            if f == 0 { t.bytes.push_bytes(s[at..at + clen]) } else {
                 let rest = f
                 while rest != 0 {
                     t.bytes.push_byte((rest & 0xff).to_u8())
@@ -122,7 +68,7 @@ pub fn tokenize(s: [u8], mut t: Tokens) {
                 }
             }
         }
-        at += c.len
+        at += clen
     }
     finish(mut t, start, from, s.len(), depth > 0)
 }
@@ -130,64 +76,41 @@ pub fn tokenize(s: [u8], mut t: Tokens) {
 priv const STRASSE: [u8; 7] = b"strasse"
 pub const MAX_TOKEN: u64 = 64
 
-/// Closes the token that began at `start`: German spelling, "Str." and joined street names.
 priv fn finish(mut t: Tokens, start: u64, from: u64, to: u64, aside: bool) {
     if t.bytes.len() == start { return }
     let len = if t.as_typed { t.bytes.len() - start } else { german(mut t.bytes, start) }
     if len > MAX_TOKEN {
-        // Never leave half a character behind.
-        len = MAX_TOKEN
-        while t.bytes.byte(start + len) & 0xc0 == 0x80 { len -= 1 }
+        let cut_at = std.bytes.utf8_rewind_incomplete(t.bytes.view_of(), start + MAX_TOKEN)
+        len = if cut_at > start { cut_at - start } else { 0 }
         t.bytes.truncate(start + len)
     }
     let end = start + len
-    let cut: u64 = if ends_with(t.bytes, start, end, STRASSE) { 7 }
-        else if ends_with(t.bytes, start, end, b"str") { 3 }
+    let cut: u64 = if len >= 7 && std.bytes.eq(t.bytes.view_range(end - 7, end), STRASSE) { 7 }
+        else if len >= 3 && std.bytes.eq(t.bytes.view_range(end - 3, end), b"str") { 3 }
         else { 0 }
-    // "haupt|strasse", "haupt|str", "str". Short rests such as "bistr" stay whole.
     if cut > 0 && (len == cut || len >= cut + 3) {
         t.bytes.truncate(end - cut)
-        if len > cut { push_end(mut t, from, to, aside) }
+        if len > cut { t.spans.push(TokenSpan { end: t.bytes.len().to_u32(), from: from.to_u32(), to: to.to_u32(), aside }) }
         t.bytes.push_bytes(STRASSE)
-        push_end(mut t, from, to, aside)
-        return
-    }
-    if len == 2 && t.bytes.byte(start) == 's' && t.bytes.byte(start + 1) == 't' {
+    } else if len == 2 && t.bytes.byte(start) == 's' && t.bytes.byte(start + 1) == 't' {
         t.bytes.truncate(start)
         t.bytes.push_bytes(b"sankt")
     }
-    push_end(mut t, from, to, aside)
+    t.spans.push(TokenSpan { end: t.bytes.len().to_u32(), from: from.to_u32(), to: to.to_u32(), aside })
 }
 
-priv fn push_end(mut t: Tokens, from: u64, to: u64, aside: bool) {
-    t.ends.push(t.bytes.len().to_u32())
-    t.from.push(from.to_u32())
-    t.to.push(to.to_u32())
-    t.aside.push(aside)
-}
-
-priv fn ends_with(b: std.bytes.Bytes, start: u64, end: u64, tail: [u8]) -> bool {
-    if end - start < tail.len() { return false }
-    std.bytes.eq(b.view_range(end - tail.len(), end), tail)
-}
-
-/// "ae", "oe" and "ue" become "a", "o" and "u", as in Lucene's German filter: "ue" stays after a
-/// vowel or "q" ("neue", "quelle"). Returns the new token length.
+/// German umlaut folding ("ae"/"oe"/"ue" -> "a"/"o"/"u", keeping "ue" after vowel or "q").
 priv fn german(mut b: std.bytes.Bytes, start: u64) -> u64 {
-    // 0: after a consonant, 1: after a vowel, 2: after a, o or u that may start an umlaut.
-    let state: u8 = 0
-    let out = start
-    let end = b.len()
-    for at in start..end {
+    let (state, out) = (0u8, start)
+    for at in start..b.len() {
         let c = b.byte(at)
-        if c == 'e' && state == 2 {
-            state = 1
-            continue
+        if c == 'e' && state == 2 { state = 1; continue }
+        state = match c {
+            'a' | 'o' => 2
+            'u' => if state == 0 { 2 } else { 1 }
+            'e' | 'i' | 'q' | 'y' => 1
+            _ => 0
         }
-        state = if c == 'a' || c == 'o' { 2 }
-            else if c == 'u' { if state == 0 { 2 } else { 1 } }
-            else if c == 'e' || c == 'i' || c == 'q' || c == 'y' { 1 }
-            else { 0 }
         b.set(out, c)
         out += 1
     }
@@ -195,14 +118,12 @@ priv fn german(mut b: std.bytes.Bytes, start: u64) -> u64 {
     out - start
 }
 
-/// Number of letters, whatever their length in bytes.
 pub fn letters(s: [u8]) -> u64 {
-    let n: u64 = 0
+    let n = 0u64
     for b in s { if b < 0x80 || b >= 0xc0 { n += 1 } }
     n
 }
 
-/// Where the letter after the one at `at` begins.
 @inline
 pub fn next_letter(s: [u8], at: u64) -> u64 {
     let i = at + 1
@@ -210,14 +131,88 @@ pub fn next_letter(s: [u8], at: u64) -> u64 {
     i
 }
 
-/// A stable 64-bit hash (FNV-1a with a final mix), written into index files.
-@overflow(wrap)
-pub fn hash(b: [u8]) -> u64 {
-    let h: u64 = 0xcbf2_9ce4_8422_2325
-    for x in b {
-        h = (h ^ x.to_u64()) * 0x100_0000_01b3
+@inline
+pub fn hash(b: [u8]) -> u64 { std.hash.mix64(std.hash.fnv1a(b)) }
+
+priv fn letters_of(s: [u8], mut out: [u32; 40]) -> u64 {
+    let (at, n) = (0u64, 0u64)
+    while at < s.len() {
+        let next = next_letter(s, at)
+        if n < 40 {
+            let code = 0u32
+            for k in at..next { code = (code << 8) | s[k].to_u32() }
+            out[n] = code
+        }
+        n += 1
+        at = next
     }
-    h = h ^ (h >> 32)
-    h = h * 0x9e37_79b9_7f4a_7c15
-    h ^ (h >> 29)
+    n
+}
+
+@inline
+priv fn edits_ascii_one(a: [u8], b: [u8]) -> u64 {
+    let (n, m, p) = (a.len(), b.len(), 0u64)
+    let limit = std.num.min(n, m)
+    while p < limit && a[p] == b[p] { p += 1 }
+    if p == n && p == m { return 0 }
+    if n == m {
+        let skip = if p + 1 < n && a[p] == b[p + 1] && a[p + 1] == b[p] { 2u64 } else { 1u64 }
+        return if std.bytes.eq(a[p + skip..n], b[p + skip..n]) { 1 } else { 2 }
+    }
+    if n == m + 1 { return if std.bytes.eq(a[p + 1..n], b[p..m]) { 1 } else { 2 } }
+    if m == n + 1 { return if std.bytes.eq(a[p..n], b[p + 1..m]) { 1 } else { 2 } }
+    2
+}
+
+/// Banded OSA Damerau-Levenshtein up to `most` edits on slices of length <= 40.
+@inline
+@overflow(wrap)
+priv fn banded_dl<T: std.Eq + std.Copy>(first: [T], second: [T], most: u64) -> u64 {
+    let (fn_, fm, p, s) = (first.len(), second.len(), 0u64, 0u64)
+    let min_nm = std.num.min(fn_, fm)
+    while p < min_nm && first[p] == second[p] { p += 1 }
+    if p == fn_ && p == fm { return 0 }
+    while s < min_nm - p && first[fn_ - 1 - s] == second[fm - 1 - s] { s += 1 }
+    let (a, b) = (first[p..fn_ - s], second[p..fm - s])
+    let (n, m) = (a.len(), b.len())
+    if n == 0 { return std.num.min(m, most + 1) }
+    if m == 0 { return std.num.min(n, most + 1) }
+    if (if n > m { n - m } else { m - n }) > most { return most + 1 }
+    let inf = std.num.min(most + 1, 250).to_u8()
+    let (two, one, band) = ([inf; 41], [inf; 41], most + 1)
+    for j in 0..std.num.min(m, band) + 1 { one[j] = j.to_u8() }
+    for i in 1..n + 1 {
+        let row = [inf; 41]
+        let lo = if i > band { i - band } else { 1 }
+        let hi = std.num.min(m, i + band)
+        if lo == 1 { row[0] = i.to_u8() }
+        let least = if lo == 1 { i.to_u8() } else { inf }
+        let ai = a[i - 1]
+        for j in lo..hi + 1 {
+            let bj = b[j - 1]
+            let v = std.num.min(std.num.min(one[j] + 1, row[j - 1] + 1), one[j - 1] + if ai == bj { 0 } else { 1 })
+            if i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == bj { v = std.num.min(v, two[j - 2] + 1) }
+            row[j] = v
+            if v < least { least = v }
+        }
+        if least.to_u64() > most { return most + 1 }
+        two = one
+        one = row
+    }
+    std.num.min(one[m].to_u64(), most + 1)
+}
+
+/// Damerau-Levenshtein edits (transposition = 1), capped at `most + 1`.
+@overflow(wrap)
+pub fn edits(first: [u8], second: [u8], most: u64) -> u64 {
+    if most <= 2 && first.len() <= 40 && second.len() <= 40 && std.bytes.is_ascii(first) && std.bytes.is_ascii(second) {
+        if (if first.len() > second.len() { first.len() - second.len() } else { second.len() - first.len() }) > most { return most + 1 }
+        if most == 0 { return if std.bytes.eq(first, second) { 0 } else { 1 } }
+        if most == 1 { return edits_ascii_one(first, second) }
+        return banded_dl(first, second, 2)
+    }
+    let (a, b) = ([0u32; 40], [0u32; 40])
+    let (n, m) = (letters_of(first, mut a), letters_of(second, mut b))
+    if n > 40 || m > 40 || (if n > m { n - m } else { m - n }) > most { return most + 1 }
+    banded_dl(a[0..n], b[0..m], most)
 }

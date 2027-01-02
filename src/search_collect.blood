@@ -1,0 +1,1001 @@
+/// Candidate collection, range narrowing, spatial viewport seeding, and block traversal.
+namespace capillary.search
+
+priv const WHOLE_LIST: u64 = 32_768
+priv const SHORT_LIST: u64 = 4_096
+priv const MANY_LOOKED_AT: u64 = 1_000
+priv const LONG_LIST: u64 = 131_072
+priv const MOST_UNORDERED: u64 = 131_072
+priv const MOST_RANGES: u64 = 20_000
+priv const MOST_ORDERED_RANGES: u64 = 131_072
+priv const MOST_COMMON: u64 = 20_000
+@derive(Copy, Eq) priv enum Scope { Everywhere, Areas, Names, NamesAndAreasNoBeside }
+priv const SPLIT_WORDS: u64 = 5
+
+@inline @overflow(wrap) priv fn own_postings(_db: capillary.index.Db, req: Request, w: Word) -> (u64, u64) {
+    if w.list != w.list_end && !req.full_scan { (w.list.to_u64(), w.list_end.to_u64()) }
+    else { (w.spans.p_lo.to_u64(), w.spans.p_hi.to_u64()) }
+}
+@inline @overflow(wrap) priv fn spans_of(s: Searcher, w: Word, k: u64) -> capillary.index.TermSpans {
+    if k == 0 { w.spans } else { s.also[w.also_at.to_u64() + k - 1].spans }
+}
+priv fn in_order(req: Request, w: Word) -> bool { w.to <= w.from + 1 || (w.list != w.list_end && !req.full_scan) }
+@inline @overflow(wrap) priv fn span_len(sp: capillary.index.TermSpans, which: u8) -> u64 {
+    if which == 0 { (sp.p_hi - sp.p_lo).to_u64() } else if which == 1 { (sp.b_hi - sp.b_lo).to_u64() }
+    else if which == 2 { (sp.i_hi - sp.i_lo).to_u64() } else { (sp.r_hi - sp.r_lo).to_u64() }
+}
+@inline @overflow(wrap) priv fn sum_spans(s: Searcher, w: Word, which: u8, init: u64) -> u64 {
+    let n = init; for k in 0..w.also.to_u64() { n += span_len(s.also[w.also_at.to_u64() + k].spans, which) }; n
+}
+@inline priv fn name_count(db: capillary.index.Db, req: Request, s: Searcher, w: Word) -> u64 {
+    let (lo, hi) = own_postings(db, req, w); sum_spans(s, w, 0, hi - lo)
+}
+@inline priv fn beside_count(_db: capillary.index.Db, s: Searcher, w: Word) -> u64 { sum_spans(s, w, 1, span_len(w.spans, 1)) }
+@inline priv fn inside_count(_db: capillary.index.Db, s: Searcher, w: Word) -> u64 { sum_spans(s, w, 2, span_len(w.spans, 2)) }
+@inline priv fn area_count(_db: capillary.index.Db, s: Searcher, w: Word) -> u64 { sum_spans(s, w, 3, span_len(w.spans, 3)) }
+priv fn load_lands_ranges(mut s: Searcher) { s.ranges.clear(); for r in s.lands { s.ranges.push(r) } }
+
+priv fn collect(db: capillary.index.Db, query: [u8], request: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
+    fill_sieve(mut s); let nw = s.words.len()
+    s.w_all = if nw == 0 { 0u32 } else { (1u32 << nw.to_u32()) - 1 }
+    s.w_last = if nw == 0 { 0u32 } else { 1u32 << (nw - 1).to_u32() }
+    let (fillers, real_words, ways, telling, codes) = (0u32, 0u64, 0u32, 0u32, 0u8)
+    for w in 0..nw {
+        let bit = 1u32 << w.to_u32()
+        if s.words[w].filler { fillers |= bit } else { real_words += 1 }
+        if s.words[w].way { ways |= bit } else if !s.words[w].filler && !s.words[w].numeric { telling |= bit }
+        if !s.sure_code && !request.full_scan && s.words[w].code != 0 && fits_or_is_wrong(s, w) { codes |= s.words[w].code }
+    }
+    s.w_fillers = fillers; s.w_real = real_words; s.w_ways = ways; s.w_telling = telling
+    if codes == 0 { collect_quickly(db, query, request, mut s); return }
+    s.sure_code = true; collect_quickly(db, query, request, mut s); s.sure_code = false
+    if s.cut_short || s.numbers.is_empty() { return }
+    let lands: Vec<Range> = []; collect_code_lands(db, codes, s.lands, mut lands); if lands.is_empty() { return }
+    let wanted = s.lands.clone(); s.lands = move lands; s.wrong_code = true
+    collect_quickly(db, query, request, mut s); s.wrong_code = false; s.lands = move wanted
+}
+priv fn collect_quickly(db: capillary.index.Db, query: [u8], request: Request, mut s: Searcher) needs { capillary.paging.Ahead } {
+    let first = s.words.len() > 1 && !request.full_scan && s.work + request.first_try < MOST_WORK
+    if first { s.allowed = s.work + request.first_try }
+    collect_within(db, query, request, false, mut s); s.allowed = MOST_WORK
+    if first && s.cut_short && s.work <= MOST_WORK { s.cut_short = false; collect_within(db, query, request, true, mut s) }
+}
+priv fn other_name_sum(db: capillary.index.Db, request: Request, s: Searcher, skip: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.words.len() { if i != skip && !s.words[i].filler { total += name_count(db, request, s, s.words[i]) } }; total
+}
+
+@inline @overflow(wrap) priv fn eval_filter(s: Searcher, f: Filter, doc: u32, has_street: bool) -> (bool, bool, bool, bool, i64) {
+    let doc_u = doc.to_u64(); if f.req_mask != 0 && !s.matches.has(doc_u) { return (false, false, false, false, 0) }
+    let num_absent = f.num_mask != 0 && !s.addresses.has(doc_u)
+    let (p_hit, s_hit) = (num_absent && f.split_houses && s.primary.has(doc_u), num_absent && f.has_houses && s.second.has(doc_u))
+    let house_absent = num_absent && f.has_houses && !p_hit && !s_hit
+    let may_code = house_absent && f.has_code && in_ranges(s.code_lands, doc)
+    if house_absent && !may_code && (f.all_five || !has_street || (f.req_when_no_house && !s.matches.has(doc_u))) {
+        return (false, false, false, false, 0)
+    }
+    let loss = if house_absent { if may_code { f.code_loss } else { f.miss_loss } }
+        else if num_absent { if f.split_houses && !p_hit { f.second_loss } else { f.hit_loss } } else { 0i64 }
+    (true, num_absent, house_absent && !may_code, !num_absent || p_hit || (!f.split_houses && s_hit), loss)
+}
+priv fn scan_filtered_ranges(
+    db: capillary.index.Db, query: [u8], request: Request, done: u32, f: Filter, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    for r in 0..s.ranges.len() {
+        if r % 256 == 0 { load_standings(db, r, mut s) }
+        for doc in s.ranges[r].from..s.ranges[r].to {
+            let (ok, num_absent, only_street, _, loss) = eval_filter(s, f, doc, true); if !ok { continue }
+            let extra = if num_absent { f.num_mask } else { 0u32 }
+            look(db, request, doc, db.standing(doc), done | extra, near_limit(request, s), loss, LookScope { only_street, refine_near: true }, mut s)
+            if s.waiting.len() >= 256 { judge_waiting(db, query, request, std.i64.MIN, mut s); if s.cut_short { return } }
+        }
+        if s.cut_short { return }
+    }
+    judge_waiting(db, query, request, std.i64.MIN, mut s)
+}
+@inline @overflow(wrap) priv fn range_total(ranges: Vec<Range>) -> u64 { let n: u64 = 0; for r in ranges { n += (r.to - r.from).to_u64() }; n }
+priv fn filter_or_reuse(
+    db: capillary.index.Db, query: [u8], request: Request, w: u64, done: u32, inside: u64, reused: Filter, mut s: Searcher,
+) -> Filter needs { capillary.paging.Ahead } {
+    if reused.req_mask != 0 || reused.num_mask != 0 || reused.req_when_no_house { reused }
+    else if inside > 4_096 { filter_for_size(db, query, request, w, done, inside / capillary.index.BLOCK + 1, mut s) }
+    else { Filter {} }
+}
+
+priv fn collect_within(
+    db: capillary.index.Db, query: [u8], request: Request, again: bool, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    s.area = std.u64.MAX; s.area_part_mask = 0; s.waiting.clear(); s.limits.clear(); s.last_limit_done = std.u32.MAX; s.last_limit_idx = 0; s.marks1.clear(); s.marks2.clear()
+    while s.around.len() < s.words.len() { s.around.push(Around {}) }
+    for i in 0..s.around.len() { s.around[i].asked = 0; s.around[i].known = false }
+    for w in s.words {
+        let (m1, m2) = (w.mark & capillary.index.MARKS1_MASK, w.mark & capillary.index.MARKS2_MASK); let wild2 = m2 == 0
+        for k in 0..w.also.to_u64() {
+            let am = s.also[w.also_at.to_u64() + k].mark; m1 |= am & capillary.index.MARKS1_MASK
+            if am & capillary.index.MARKS2_MASK == 0 { wild2 = true } else { m2 |= am & capillary.index.MARKS2_MASK }
+        }
+        s.marks1.push(m1); s.marks2.push(if wild2 { 0 } else { m2 })
+    }
+    if !s.fetcher.disabled && s.words.len() != 1 {
+        for w in s.words {
+            for k in 0..w.also.to_u64() + 1 {
+                let (from, to) = terms_of(s, w, k); if from == to { continue }; let sp = spans_of(s, w, k)
+                let p = if k == 0 { own_postings(db, request, w) } else { (sp.p_lo.to_u64(), sp.p_hi.to_u64()) }
+                for l in [p, (sp.b_lo.to_u64(), sp.b_hi.to_u64())] {
+                    if l.1 - l.0 <= SHORT_LIST { load_postings(db, l.0, l.1, mut s) }
+                }
+            }
+            if area_count(db, s, w) <= SHORT_LIST { load_ranges(db, w, mut s) }
+        }
+    }
+    find_exact_towns(db, mut s); let (lead, lead_cost) = (0u64, std.u64.MAX)
+    for i in 0..s.words.len() {
+        if !must_fit(s, i) { continue }; let (w, last_only) = (s.words[i], s.last_in_name && i + 1 == s.words.len())
+        let (names, around) = (name_count(db, request, s, w), if last_only { 0 } else { area_count(db, s, w) })
+        let beside = if s.words.len() > 1 && !last_only { beside_count(db, s, w) } else { 0 }
+        if names == 0 && around == 0 && beside == 0 { return }
+        let cost = names + around * 8 + beside / 4 + if last_only { 0 } else { inside_count(db, s, w) / 16 }
+        if cost < lead_cost { lead = i; lead_cost = cost }
+    }
+    let unled = lead_cost == std.u64.MAX
+    if unled || request.full_scan {
+        let rarest = std.u64.MAX; for w in s.words { if !w.filler { rarest = std.num.min(rarest, name_count(db, request, s, w)) } }
+        let (most, done) = (std.num.max(rarest, WHOLE_LIST * 2), 0u32); load_lands_ranges(mut s)
+        for i in 0..s.words.len() {
+            if s.words[i].filler || s.cut_short
+                || (unled && !request.full_scan && name_count(db, request, s, s.words[i]) > most) { continue }
+            let _ = look_at_names(db, query, request, i, !s.lands.is_empty(), done, mut s); done |= 1u32 << i.to_u32()
+        }
+        return
+    }
+    if s.words.len() > 1 && s.min_standing == 0 && look_at_common(db, query, request, again, mut s) { return }
+    if !request.full_scan && lead_cost > 250_000 && s.numbers.len() >= 2 && !s.last_in_name
+        && try_two_number_leaders(db, query, request, lead_cost, mut s) { return }
+    if !again && !request.full_scan && s.numbers.is_empty() && s.hits.len() < s.room && s.only_typos_word == NONE
+        && s.min_standing == 0 && !s.wrong_code && lead_cost > 512 {
+        if request.near is .Some(p) { seed_near(db, query, request, p, lead, mut s) }
+    }
+    if s.last_in_name && lead + 1 < s.words.len() && beside_count(db, s, s.words[lead]) > other_name_sum(db, request, s, lead) / 8 {
+        lead = s.words.len() - 1
+    }
+    load_lands_ranges(mut s)
+    let lead_filter = look_at_names(db, query, request, lead, !s.lands.is_empty(), 0, mut s)
+    if s.words.len() == 1 || s.cut_short || (s.last_in_name && lead + 1 == s.words.len()) { return }
+    let (done, anywhere) = (1u32 << lead.to_u32(), beside_count(db, s, s.words[lead]) > other_name_sum(db, request, s, lead) / 8)
+    if !anywhere {
+        let reused = look_beside(db, query, request, lead, done, lead_filter, mut s)
+        if area_count(db, s, s.words[lead]) == 0 || s.cut_short { return }
+        fill_ranges(db, s.words[lead], mut s); let (inside, ways) = (range_total(s.ranges), 0u64)
+        for i in 0..s.words.len() {
+            if i == lead || s.words[i].filler { continue }; let n = name_count(db, request, s, s.words[i])
+            ways += if in_order(request, s.words[i]) { std.num.min(n, s.ranges.len() * 24) } else { n }
+        }
+        if inside <= ways && (inside <= 8_192 || reused.req_mask != 0) {
+            let f = filter_or_reuse(db, query, request, lead, done, inside, reused, mut s)
+            scan_filtered_ranges(db, query, request, done, f, mut s); return
+        }
+    }
+    let bounded = !anywhere || !s.lands.is_empty()
+    loop {
+        let (next, least) = (NONE.to_u64(), std.u64.MAX)
+        for i in 0..s.words.len() {
+            if done & (1u32 << i.to_u32()) != 0 || s.words[i].filler { continue }
+            let names = name_count(db, request, s, s.words[i]); if names < least { next = i; least = names }
+        }
+        if next == NONE.to_u64() || s.cut_short { return }
+        let _ = look_at_names(db, query, request, next, bounded, done, mut s); done |= 1u32 << next.to_u32()
+    }
+}
+
+priv fn try_two_number_leaders(
+    db: capillary.index.Db, query: [u8], request: Request, lead_cost: u64, mut s: Searcher,
+) -> bool needs { capillary.paging.Ahead } {
+    let (best_u, best_v, best_cost, cands) = (s.words.len(), s.words.len(), lead_cost / 4, 0u32)
+    for idx in 0..s.words.len() {
+        let w = s.words[idx]; if w.numeric && !w.filler && w.twin == 0 && w.code == 0 { cands |= 1u32 << idx.to_u32() }
+    }
+    for n in s.numbers { if n.five { cands &= ~number_words(n) } }
+    for u in 0..s.words.len() {
+        if cands & (1u32 << u.to_u32()) == 0 { continue }
+        let (wu, u_in, u_be) = (s.words[u], inside_count(db, s, s.words[u]), beside_count(db, s, s.words[u]))
+        if u_in > 500_000 || u_be > 200_000 { continue }
+        let u_cost = name_count(db, request, s, wu) + area_count(db, s, wu) * 8 + u_be / 4 + std.num.min(u_in, 50_000) / 16
+        if u_cost >= best_cost { continue }
+        for v in u + 1..s.words.len() {
+            if cands & (1u32 << v.to_u32()) == 0 || (u + 1 == v && names_house(s.tokens.token(wu.at.to_u64()))) { continue }
+            if for n in s.numbers { if u >= n.first && u < n.first + n.words && v >= n.first && v < n.first + n.words { break true } }
+                else { false } { continue }
+            let (wv, v_in, v_be) = (s.words[v], inside_count(db, s, s.words[v]), beside_count(db, s, s.words[v]))
+            if v_in > 500_000 || u_be + v_be > 200_000 { continue }
+            let total = u_cost + name_count(db, request, s, wv) + area_count(db, s, wv) * 8 + v_be / 4 + std.num.min(v_in, 50_000) / 16
+            if total < best_cost { best_cost = total; best_u = u; best_v = v }
+        }
+    }
+    if best_u >= s.words.len() { return false }
+    for w in [best_u, best_v] {
+        if s.cut_short { break }; load_lands_ranges(mut s)
+        let lead_filter = look_at_names(db, query, request, w, !s.lands.is_empty(), 0, mut s); if s.cut_short { break }
+        let done = 1u32 << w.to_u32(); let reused = look_beside(db, query, request, w, done, lead_filter, mut s)
+        if s.cut_short || area_count(db, s, s.words[w]) == 0 || inside_count(db, s, s.words[w]) > 50_000 { continue }
+        fill_ranges(db, s.words[w], mut s)
+        let f = filter_or_reuse(db, query, request, w, done, range_total(s.ranges), reused, mut s)
+        scan_filtered_ranges(db, query, request, done, f, mut s)
+    }
+    !s.hits.is_empty() && !poor(s)
+}
+
+@overflow(wrap) priv fn look_at_common(
+    db: capillary.index.Db, query: [u8], request: Request, again: bool, mut s: Searcher,
+) -> bool needs { capillary.paging.Ahead } {
+    let (order, order_len) = ([(0u64, 0u64); 32], 0u64)
+    for i in 0..s.words.len() {
+        if !must_fit(s, i) { continue }; let w = s.words[i]
+        order[order_len] = (name_count(db, request, s, w) + beside_count(db, s, w) + area_count(db, s, w) * 4, i); order_len += 1
+    }
+    for i in 1..order_len {
+        let (key, j) = (order[i], i)
+        while j > 0 && (order[j - 1].0 > key.0 || (order[j - 1].0 == key.0 && order[j - 1].1 > key.1)) {
+            order[j] = order[j - 1]; j -= 1
+        }
+        order[j] = key
+    }
+    let blim = if s.words.len() > 2 { 32_768u64 } else { 8_192u64 }
+    if order_len < 2 || order[0].0 > blim * capillary.index.BLOCK || (order[0].0 > 512_000 && order[1].0 > 512_000) {
+        if s.open_ended != 0 { s.allowed = MOST_WORK }; return false
+    }
+    if !again && order[0].0 > WHOLE_LIST * 2 { return false }
+    load_lands_ranges(mut s); if s.ranges.is_empty() { s.ranges.push(Range { from: 0, to: db.l.docs.to_u32() }) }
+    let narrowed: u64 = 0
+    for k in 0..order_len {
+        if k > 0 { let cur = range_total(s.ranges); if cur <= MOST_COMMON && order[k].0 > cur * 6 && order[k].0 > 1_024 { break } }
+        let done = narrow(db, request, s.words[order[k].1], .Everywhere, mut s)
+        if k == 0 && !done { return false }; if done { narrowed += 1 }; if s.ranges.is_empty() { return true }
+    }
+    let n = range_total(s.ranges)
+    if (narrowed < 2 && n > 2_048) || (!again && request.near is .Some(_) && n > 2_048)
+        || n > (if again { MOST_COMMON * 5 } else { MOST_COMMON }) { return false }
+    s.allowed = MOST_WORK; s.work += n / 16
+    if n <= TOGETHER {
+        s.ready.clear(); for r in s.ranges { for id in r.from..r.to { s.ready.push(Waiting { id, most: 0, near: 0 }) } }
+        load_entries(db, 0, s.ready.len(), mut s); let all_marks = capillary.index.ALL_MARKS << capillary.index.OWN_BITS.to_u32()
+        let own_mask = (1u64 << capillary.index.OWN_BITS.to_u32()) - 1
+        for i in 0..s.ready.len() {
+            let id = s.ready[i].id
+            look(db, request, id, (db.standing(id) & own_mask) | all_marks, 0, near_limit(request, s), 0, LookScope { only_street: false, refine_near: false }, mut s)
+        }
+    } else {
+        let max_near = near_limit(request, s)
+        for i in 0..s.ranges.len() {
+            if i % 256 == 0 { load_standings(db, i, mut s) }
+            for doc in s.ranges[i].from..s.ranges[i].to {
+                look(db, request, doc, db.standing(doc), 0, max_near, 0, LookScope { only_street: false, refine_near: true }, mut s)
+                if request.near is .None && s.waiting.len() >= 128 {
+                    judge_waiting(db, query, request, std.i64.MIN, mut s); if s.cut_short { return true }
+                }
+            }
+        }
+    }
+    judge_waiting(db, query, request, std.i64.MIN, mut s); true
+}
+
+@derive(Copy) priv struct SeedMark { m1: u64, m2: u64, m1_all: bool, m2_zero: bool, max: u64 }
+@inline priv fn push_seed_if_marked(db: capillary.index.Db, doc: u32, sm: SeedMark, mut sorting: Vec<u64>) -> bool {
+    let marks = db.standing(doc) >> capillary.index.OWN_BITS
+    if (!sm.m1_all && marks & sm.m1 == 0) || (!sm.m2_zero && marks & sm.m2 == 0) { return false }
+    sorting.push(doc.to_u64()); sorting.len() >= sm.max
+}
+@overflow(wrap) priv fn seed_near_grid(
+    db: capillary.index.Db, p: Point, seed_r: f64, grid: capillary.index.Grid, sm: SeedMark, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    let (r_m, step, max_r, max_c) = if grid.is_fine() { (std.num.min(seed_r, 450.0), 55.6f64, 8u64, 10u64) }
+        else { (seed_r, 222.0f64, 5u64, 6u64) }
+    let rows = std.num.min((r_m / step).to_u64() + 1, max_r)
+    let cols = std.num.min((r_m / std.num.max(s.near_scale * step, 1.0)).to_u64() + 1, max_c)
+    let (row, col) = (grid.row(p.lat), grid.column(p.lon))
+    let (left, right) = (col.saturating_sub(cols), std.num.min(col + cols, grid.last_column()))
+    let cursor = capillary.index.GridCursor.new(db, grid)
+    let pcursor = capillary.index.GridCursor.new(db, grid)
+    for r in row.saturating_sub(rows)..row + rows + 1 {
+        let (lo, hi) = (grid.key(r, left), grid.key(r, right) + 1)
+        if !s.fetcher.disabled {
+            let (st, ln) = pcursor.span_bytes(db.d, lo, hi)
+            s.fetcher.fetch(db.d, st, ln)
+        }
+        s.seed_docs.clear()
+        cursor.visit_ids(db.d, lo, hi, mut s.seed_docs)
+        for doc in s.seed_docs { if push_seed_if_marked(db, doc, sm, mut s.sorting) { return } }
+    }
+}
+priv fn seed_near(
+    db: capillary.index.Db, query: [u8], request: Request, p: Point, lead: u64, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    let has_pois = db.l.spans[capillary.index.DOC_CELL_GUIDE].len > 0
+    let has_streets = db.l.spans[capillary.index.STREET_CELL_GUIDE].len > 0
+    if !has_pois && !has_streets { return }
+    let (seed_r, m1, m2) = (std.num.clamp(s.near_curve.close_half * 0.5, 400.0, 1_800.0), s.marks1[lead], s.marks2[lead])
+    let sm = SeedMark { m1, m2, m1_all: m1 == capillary.index.ALL_MARKS, m2_zero: m2 == 0, max: 1_536 }; s.sorting.clear()
+    if has_pois { seed_near_grid(db, p, seed_r, .Places, sm, mut s) }
+    if has_streets && s.sorting.len() < sm.max { seed_near_grid(db, p, seed_r, .Streets, sm, mut s) }
+    if s.sorting.is_empty() { return }; if s.sorting.len() > 1 { sort_u64_fast(mut s.sorting) }
+    let (last_doc, has_lands) = (std.u64.MAX, !s.lands.is_empty())
+    for d in s.sorting {
+        if d == last_doc { continue }; last_doc = d; let doc = d.to_u32()
+        if !has_lands || in_ranges(s.lands, doc) { look(db, request, doc, db.standing(doc), 0, near_limit(request, s), 0, LookScope { only_street: false, refine_near: true }, mut s) }
+    }
+    if !s.waiting.is_empty() { judge_waiting(db, query, request, std.i64.MIN, mut s) }
+}
+
+@inline priv fn place_of(db: capillary.index.Db, doc: u32, mut s: Searcher) -> [u16; 4] {
+    let group = doc.to_u64() / capillary.index.BLOCK
+    if s.group_at != group { s.group_places.open(db.d, db.group_places(group)); s.group_at = group }
+    s.group_places.place(db.d, doc.to_u64() % capillary.index.BLOCK)
+}
+priv fn load_standings(db: capillary.index.Db, from: u64, mut s: Searcher) needs { capillary.paging.Ahead } {
+    if s.fetcher.disabled { return }; let size = capillary.index.BLOCK
+    for i in from..std.num.min(from + 256, s.ranges.len()) {
+        let (first, last) = (s.ranges[i].from.to_u64() / size, (s.ranges[i].to.to_u64() - 1) / size)
+        load(db, capillary.index.STANDING_RAW, 8, first * size, (last - first + 1) * size, mut s)
+        let (lo, hi) = (db.u32_at(capillary.index.PLACES_AT, first).to_u64(), db.u32_at(capillary.index.PLACES_AT, last + 1).to_u64())
+        load(db, capillary.index.PLACES, 1, lo, hi - lo, mut s)
+    }
+}
+priv fn must_fit(s: Searcher, i: u64) -> bool { (s.words[i].code == 0 || s.sure_code) && fits_or_is_wrong(s, i) }
+priv fn fits_or_is_wrong(s: Searcher, i: u64) -> bool {
+    let w = s.words[i]; if w.filler || w.twin != 0 { return false }
+    for n in s.numbers {
+        if (i >= n.first && i < n.first + n.words) || (i + 1 == n.first && names_house(s.tokens.token(w.at.to_u64()))) { return false }
+    }
+    true
+}
+priv fn names_house(t: [u8]) -> bool {
+    capillary.text.letters(t) <= 1 || (t.len() <= 12 && capillary.text.is_one_of(t, [
+        "ev", "бл", "unit", "units", "lt", "вл", "уч", "bl", "lote", "lotes", "lot", "no", "nr", "cci", "km", "block", "loja",
+        "блок", "ix", "flat", "flats", "fn", "bloco", "bloc", "casa", "поз", "бн", "ent", "cp", "cl", "стр", "haus", "vl",
+        "sv", "vb", "stand", "apt", "корпус", "корп", "соор", "дом",
+    ]))
+}
+
+@derive(Copy) priv struct NarrowRun { runs: u64 = 0, split_at: u64 = 0, all_ordered: bool = true }
+@inline @overflow(wrap) priv fn note_run(before: u64, after: u64, ord: bool, mut nr: NarrowRun) {
+    if after <= before { return }
+    if !ord { nr.all_ordered = false }; if nr.runs == 1 { nr.split_at = before }; nr.runs += 1
+}
+@inline priv fn ensure_block_slice(db: capillary.index.Db, b: u64, lo: u64, hi: u64, mut s: Searcher) -> (u64, u64) {
+    if b != s.block_at { db.unpack(b, mut s.block); s.block_at = b }
+    let from = b * capillary.index.BLOCK; (if from < lo { lo - from } else { 0 }, std.num.min(capillary.index.BLOCK, hi - from))
+}
+@overflow(wrap) priv fn narrow(
+    db: capillary.index.Db, request: Request, w: Word, scope: Scope, mut s: Searcher,
+) -> bool needs { capillary.paging.Ahead } {
+    s.sorting.clear()
+    let whole_db = s.ranges.len() == 1 && s.ranges[0].from == 0 && s.ranges[0].to.to_u64() == db.l.docs
+    let names = !(scope is .Areas) || s.codes >> w.at & 1 == 1
+    if names && !s.fetcher.disabled {
+        for k in 0..w.also.to_u64() + 1 {
+            let (from, to) = terms_of(s, w, k); if from == to { continue }; let sp = spans_of(s, w, k)
+            let p = if k == 0 { own_postings(db, request, w) } else { (sp.p_lo.to_u64(), sp.p_hi.to_u64()) }
+            for l in [p, (sp.b_lo.to_u64(), sp.b_hi.to_u64())] {
+                if read_whole(s, l.0, l.1, to == from + 1) { load_postings(db, l.0, l.1, mut s) }
+            }
+        }
+    }
+    let nr = NarrowRun {}
+    for k in 0..w.also.to_u64() + 1 {
+        let (from, to) = terms_of(s, w, k); if from == to { continue }; let (sp, one_term) = (spans_of(s, w, k), to == from + 1)
+        if names {
+            let (lo, hi) = if k == 0 { own_postings(db, request, w) } else { (sp.p_lo.to_u64(), sp.p_hi.to_u64()) }
+            if lo < hi {
+                let (before, ord) = (s.sorting.len(), one_term || (k == 0 && in_order(request, w)))
+                if !add_docs(db, lo, hi, ord, mut s) { return false }; note_run(before, s.sorting.len(), ord, mut nr)
+            }
+            if scope is .Everywhere && sp.b_lo < sp.b_hi {
+                let before = s.sorting.len()
+                if !add_docs(db, sp.b_lo.to_u64(), sp.b_hi.to_u64(), one_term, mut s) { return false }
+                note_run(before, s.sorting.len(), one_term, mut nr)
+            }
+            if scope is .Names { continue }
+        }
+        let (a, b) = (sp.r_lo.to_u64(), sp.r_hi.to_u64())
+        if a < b {
+            if b - a > (if one_term { MOST_ORDERED_RANGES } else { MOST_RANGES }) { return false }
+            load(db, capillary.index.AREA_RANGES, 8, a, b - a, mut s); let before = s.sorting.len()
+            if one_term && (!whole_db || b - a > SHORT_LIST) { add_ranges_inside(db, a, b, mut s) }
+            else { add_ranges_span(db, a, b, mut s.sorting) }
+            note_run(before, s.sorting.len(), one_term, mut nr)
+        }
+    }
+    if s.sorting.is_empty() { s.ranges.clear(); return true }
+    s.work += s.sorting.len() / 32
+    if !nr.all_ordered || nr.runs > 2 { sort_u64_fast(mut s.sorting) } else if nr.runs == 2 {
+        let (n, a, b) = (s.sorting.len(), 0u64, nr.split_at); s.sorting2.clear(); s.sorting2.reserve(n)
+        while a < nr.split_at && b < n {
+            if s.sorting[a] <= s.sorting[b] { s.sorting2.push(s.sorting[a]); a += 1 } else { s.sorting2.push(s.sorting[b]); b += 1 }
+        }
+        while a < nr.split_at { s.sorting2.push(s.sorting[a]); a += 1 }; while b < n { s.sorting2.push(s.sorting[b]); b += 1 }
+        std.mem.swap(mut s.sorting, mut s.sorting2)
+    }
+    s.common.clear()
+    if whole_db { merge_sorted_ranges(s.sorting, mut s.common) } else {
+        let (at, rn) = (0u64, s.ranges.len())
+        for pair in s.sorting {
+            let (from, to) = unpack_u32(pair)
+            while at < rn && s.ranges[at].to <= from { at += 1 }; let i = at
+            while i < rn && s.ranges[i].from < to {
+                let (lo, hi, n) = (std.num.max(from, s.ranges[i].from), std.num.min(to, s.ranges[i].to), s.common.len())
+                if !(n > 0 && hi <= s.common[n - 1].to) {
+                    if n > 0 && lo <= s.common[n - 1].to { s.common[n - 1].to = hi } else { s.common.push(Range { from: lo, to: hi }) }
+                }
+                i += 1
+            }
+        }
+    }
+    std.mem.swap(mut s.ranges, mut s.common); true
+}
+
+@inline priv fn scan_block_ranges(db: capillary.index.Db, b: u64, lo: u64, hi: u64, mut range: u64, mut s: Searcher) -> bool {
+    let ((start, end), rn) = (ensure_block_slice(db, b, lo, hi, mut s), s.ranges.len())
+    for j in start..end {
+        let doc = s.block[j]; while range < rn && s.ranges[range].to <= doc { range += 1 }
+        if range == rn { return false }; if s.ranges[range].from <= doc { s.sorting.push(only(doc)) }
+    }
+    true
+}
+@inline @overflow(wrap) priv fn push_block_docs(db: capillary.index.Db, lo: u64, hi: u64, check_ranges: bool, mut s: Searcher) {
+    if lo >= hi { return }; let (b, last_b) = (lo / capillary.index.BLOCK, (hi - 1) / capillary.index.BLOCK)
+    while b <= last_b {
+        let (start, end) = ensure_block_slice(db, b, lo, hi, mut s)
+        for k in start..end { if !check_ranges || in_ranges(s.ranges, s.block[k]) { s.sorting.push(only(s.block[k])) } }; b += 1
+    }
+}
+priv fn add_docs(
+    db: capillary.index.Db, lo: u64, hi: u64, ordered: bool, mut s: Searcher,
+) -> bool needs { capillary.paging.Ahead } {
+    let whole_db = s.ranges.len() == 1 && s.ranges[0].from == 0 && s.ranges[0].to.to_u64() == db.l.docs
+    if ordered && !whole_db {
+        let blocks = (hi - lo) / capillary.index.BLOCK + 1
+        if !read_whole(s, lo, hi, true) || (blocks >= 4 && s.ranges.len() * 2 < blocks) { return add_blocks_inside(db, lo, hi, mut s) }
+        load_postings(db, lo, hi, mut s); let (range, b, last_b) = (0u64, lo / capillary.index.BLOCK, (hi - 1) / capillary.index.BLOCK)
+        while b <= last_b && scan_block_ranges(db, b, lo, hi, mut range, mut s) { b += 1 }; return true
+    }
+    if !read_whole(s, lo, hi, ordered) {
+        if ordered { return add_blocks_inside(db, lo, hi, mut s) }; if hi - lo > MOST_UNORDERED { return false }
+        s.work += (hi - lo) / 256; load_postings(db, lo, hi, mut s); push_block_docs(db, lo, hi, !whole_db, mut s); return true
+    }
+    load_postings(db, lo, hi, mut s); push_block_docs(db, lo, hi, false, mut s); true
+}
+priv fn add_blocks_inside(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searcher) -> bool needs { capillary.paging.Ahead } {
+    let (block, r, lim) = (lo / capillary.index.BLOCK, 0u64, if s.words.len() > 2 { 32_768u64 } else { 8_192u64 }); s.blocks.clear()
+    while next_block(db, s.ranges, lo, hi, mut block, mut r) {
+        if s.blocks.len() == lim { return false }; s.blocks.push(block.to_u32()); block += 1
+    }
+    s.work += s.blocks.len() / 8
+    if !s.fetcher.disabled {
+        let (size, at) = (capillary.index.BLOCK, 0u64)
+        while at < s.blocks.len() {
+            let end = at + 1; while end < s.blocks.len() && s.blocks[end] == s.blocks[end - 1] + 1 { end += 1 }
+            load_postings(db, s.blocks[at].to_u64() * size, (s.blocks[end - 1].to_u64() + 1) * size, mut s); at = end
+        }
+    }
+    let range: u64 = 0
+    for k in 0..s.blocks.len() { if !scan_block_ranges(db, s.blocks[k].to_u64(), lo, hi, mut range, mut s) { return true } }; true
+}
+priv fn next_block(db: capillary.index.Db, ranges: Vec<Range>, lo: u64, hi: u64, mut block: u64, mut r: u64) -> bool {
+    let last = (hi - 1) / capillary.index.BLOCK
+    while block <= last && r < ranges.len() {
+        let first = if block * capillary.index.BLOCK < lo { 0u32 } else { db.block_first(block) }
+        if ranges[r].to <= first { r = first_true(r + 1, ranges.len()) { i => ranges[i].to > first }; continue }
+        let from = ranges[r].from; if block == last || db.block_first(block + 1) > from { return true }
+        block = first_true(block + 1, last) { i => db.block_first(i + 1) > from }
+    }
+    false
+}
+@inline priv fn first_true(from: u64, to: u64, yes: u64 -> bool) -> u64 {
+    let (lo, hi, step, passed) = (from, to, 1u64, false)
+    while lo < hi {
+        let i = if passed { (lo + hi) / 2 } else { std.num.min(lo + step, hi) - 1 }
+        if yes(i) { hi = i; passed = true } else { lo = i + 1; step *= 2 }
+    }
+    lo
+}
+priv fn add_ranges_inside(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searcher) {
+    let r: u64 = 0
+    for i in lo..hi {
+        let (from, to) = (db.u32_at(capillary.index.AREA_RANGES, i * 2), db.u32_at(capillary.index.AREA_RANGES, i * 2 + 1))
+        if r < s.ranges.len() && s.ranges[r].to <= from { r = first_true(r + 1, s.ranges.len()) { k => s.ranges[k].to > from } }
+        if r == s.ranges.len() { return }
+        if s.ranges[r].from < to { s.sorting.push(pack_u32(from, to)) }
+    }
+}
+priv fn read_whole(s: Searcher, lo: u64, hi: u64, ordered: bool) -> bool {
+    hi - lo <= WHOLE_LIST && !(ordered && s.ranges.len() * 128 < hi - lo)
+}
+priv fn terms_of(s: Searcher, w: Word, k: u64) -> (u32, u32) {
+    if k > 0 { let t = s.also[w.also_at.to_u64() + k - 1].term; (t, t + 1) }
+    else if w.to > w.from { (w.from, w.to) } else if w.exact != NONE { (w.exact, w.exact + 1) } else { (0u32, 0u32) }
+}
+
+@derive(Copy)
+priv struct Split { letters: u64 = 0, grow: u64 = 0, share: u64 = 0, outside: i64 = 0, grows: bool = false, every: bool = true }
+@overflow(wrap) priv fn limit(s: Searcher, done: u32) -> Limit {
+    let one_number = s.numbers.len() == 1 && s.numbers[0].words == 1
+    let rest = -s.penalty - (if s.wrong_code { capillary.rank.NEAR_CODE_PENALTY.to_i64() } else { 0 })
+        + if s.numbers.len() > 0 && !one_number { capillary.rank.HOUSE_POINTS.to_i64() } else { 0 }
+    let (length, real, n, splits) = (0u64, 0u64, 1u64, [Split {}; 32])
+    for i in 0..s.words.len() {
+        let (w, own) = (s.words[i], s.words[i].len.to_u64())
+        let share_len = if w.with_next != NONE && i + 1 < s.words.len() { own + s.words[i + 1].len.to_u64() } else { own }
+        let letters = own; for k in 0..w.also.to_u64() { letters = std.num.max(letters, s.also[w.also_at.to_u64() + k].len.to_u64()) }
+        let alone = if w.filler { -w.price } else if one_number && s.numbers[0].first == i { capillary.rank.HOUSE_POINTS.to_i64() }
+            else if s.unsure >> i.to_u32() & 1 == 1 { 0 } else { capillary.rank.TOWN_POINTS.to_i64() }
+        let first: i64 = if i == 0 || (i == 1 && s.words[0].numeric) { capillary.rank.FIRST_POINTS.to_i64() } else { 0 }
+        let (in_name, grows) = (done & (1u32 << i.to_u32()) == 0, w.to > w.from)
+        let (both, grow_len) = (in_name && i < SPLIT_WORDS, if grows { own } else { letters })
+        for k in 0..n {
+            let x = splits[k]
+            let added = Split {
+                letters: x.letters + letters, grow: x.grow + grow_len, share: x.share + share_len,
+                outside: x.outside + first, grows: x.grows || grows, every: x.every,
+            }
+            if both { splits[n + k] = added }
+            splits[k] = if in_name && !both { Split { outside: added.outside + std.num.max(alone, 0), ..added } }
+                else { Split { outside: x.outside + alone, every: x.every && w.filler, ..x } }
+        }
+        if both { n *= 2 }; length += own; if !w.filler { real += 1 }
+    }
+    length = std.num.max(length, 1); let l = Limit { points: [std.i64.MIN; 64] }
+    for k in 0..n {
+        let x = splits[k]; let share = std.num.min(x.share, length)
+        let base_around = (capillary.rank.SHARE_POINTS * share / length).to_i64() + x.outside + rest
+        let whole = capillary.rank.WHOLE_POINTS * share / length + (if x.every || s.accents { s.spelling } else { 0 })
+            + if x.every && real > 1 { capillary.rank.EVERY_WORD_POINTS } else { 0 }
+        let (full_pts, up) = ((capillary.rank.NAME_POINTS + whole).to_i64() + base_around, std.num.min(x.letters + 1, 64))
+        for lt in 0..up { if full_pts > l.points[lt] { l.points[lt] = full_pts } }
+        let num = capillary.rank.NAME_POINTS * x.letters
+        for lt in up..64 {
+            let np = if x.grows { std.num.max(num / lt, capillary.rank.most_name_points(x.grow, lt - x.grow, lt)) } else { num / lt }
+            let v = np.to_i64() + base_around; if v > l.points[lt] { l.points[lt] = v }
+        }
+    }
+    l
+}
+@inline @overflow(wrap) priv fn bar(s: Searcher) -> i64 { if s.hits.len() < s.room { std.i64.MIN } else { s.hits[s.room - 1].score } }
+
+priv fn find_exact_towns(db: capillary.index.Db, mut s: Searcher) needs { capillary.paging.Ahead } {
+    s.unsure = 0; s.exactly.clear()
+    for i in 0..s.words.len() {
+        let w = s.words[i]; if w.to <= w.from || s.unsure != 0 { continue }; s.sorting.clear()
+        let ok = for k in 0..w.also.to_u64() + 1 {
+            let term = if k == 0 { w.exact } else { s.also[w.also_at.to_u64() + k - 1].term }
+            if term == NONE || (k > 0 && s.also[w.also_at.to_u64() + k - 1].typo) { continue }
+            let (lo, hi) = if k > 0 {
+                let sp = s.also[w.also_at.to_u64() + k - 1].spans; (sp.r_lo.to_u64(), sp.r_hi.to_u64())
+            } else { db.sums(capillary.index.AT_RANGES, term, term + 1) }
+            if hi - lo > SHORT_LIST { break false }
+            load(db, capillary.index.AREA_RANGES, 8, lo, hi - lo, mut s); add_ranges_span(db, lo, hi, mut s.sorting)
+        } else { true }
+        if !ok { continue }; if w.also != 0 { sort_u64_fast(mut s.sorting) }
+        merge_sorted_ranges(s.sorting, mut s.exactly); s.unsure = 1u32 << i.to_u32()
+    }
+}
+
+@derive(Copy) priv struct MatchScope { names: bool, around: bool }
+@derive(Copy, Eq) priv enum MatchTarget { Matches, Addresses }
+priv fn mark_matches(
+    db: capillary.index.Db, request: Request, w: Word, scope: MatchScope, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    s.match_word = NONE; s.matches.reset(db.l.docs); add_matches(db, request, w, scope, .Matches, mut s)
+}
+priv fn mark_posting_list(
+    db: capillary.index.Db, lo: u64, hi: u64, target: MatchTarget, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    let at = lo
+    while at < hi {
+        let end = std.num.min(at + 131_072, hi); load_postings(db, at, end, mut s); let cur = at
+        while cur < end {
+            let blk = cur / capillary.index.BLOCK; let blk_end = std.num.min((blk + 1) * capillary.index.BLOCK, end)
+            let (off, stop) = ensure_block_slice(db, blk, cur, blk_end, mut s)
+            match target {
+                .Matches => { for i in off..stop { s.matches.set(s.block[i].to_u64()) } }
+                .Addresses => { for i in off..stop { s.addresses.set(s.block[i].to_u64()) } }
+            }
+            cur = blk_end
+        }
+        at = end
+    }
+    s.work += (hi - lo) / 256
+}
+priv fn add_matches(
+    db: capillary.index.Db, request: Request, w: Word, scope: MatchScope, target: MatchTarget, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    if scope.around { load_ranges(db, w, mut s) }
+    for k in 0..w.also.to_u64() + 1 {
+        let (from, to) = terms_of(s, w, k); if from == to { continue }; let sp = spans_of(s, w, k)
+        if scope.names {
+            let own = if k == 0 { own_postings(db, request, w) } else { (sp.p_lo.to_u64(), sp.p_hi.to_u64()) }
+            mark_posting_list(db, own.0, own.1, target, mut s)
+        }
+        if !scope.around { continue }; mark_posting_list(db, sp.b_lo.to_u64(), sp.b_hi.to_u64(), target, mut s)
+        let (lo, hi) = (sp.r_lo.to_u64(), sp.r_hi.to_u64()); s.work += (hi - lo) / 32
+        for j in lo..hi {
+            let (a, b) = (db.u32_at(capillary.index.AREA_RANGES, j * 2), db.u32_at(capillary.index.AREA_RANGES, j * 2 + 1))
+            match target { .Matches => s.matches.mark_range(a, b), .Addresses => s.addresses.mark_range(a, b) }
+        }
+    }
+}
+priv fn mark_numbers(db: capillary.index.Db, list: u64, mut s: Searcher) needs { capillary.paging.Ahead } {
+    let (a, b) = (db.u32_at(capillary.index.NUMBER_AT, list).to_u64(), db.u32_at(capillary.index.NUMBER_AT, list + 1).to_u64())
+    let (start, at, id, shift) = (db.l.spans[capillary.index.NUMBER_DOCS].at, a, 0u64, 0u32)
+    while at < b { load(db, capillary.index.NUMBER_DOCS, 1, at, b - at, mut s); at += 1 << 20 }
+    for byte in db.d[start + a..start + b] {
+        id += (byte.to_u64() & 127) << shift; if byte >= 128 { shift += 7 } else { s.second.set(id); shift = 0 }
+    }
+    s.work += (b - a) / 256
+}
+priv fn same_lists(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }; for i in 0..a.len() { if a[i] != b[i] { return false } }; true
+}
+priv fn add_number_lists(db: capillary.index.Db, lists: Vec<u64>, mut s: Searcher) needs { capillary.paging.Ahead } {
+    if !s.second_lists.is_empty() && s.second.ready_for(db.l.docs) && same_lists(s.second_lists, lists) { return }
+    s.second.reset(db.l.docs); for list in lists { mark_numbers(db, list, mut s) }
+    s.second_lists.clear(); for list in lists { s.second_lists.push(list) }
+}
+
+@derive(Copy) priv struct Filter {
+    req_mask: u32 = 0, req_when_no_house: bool = false, split_houses: bool = false, typo_loss: i64 = 0,
+    num_mask: u32 = 0, has_houses: bool = false, has_code: bool = false, all_five: bool = false,
+    miss_loss: i64 = 0, code_loss: i64 = 0, hit_loss: i64 = 0, second_loss: i64 = 0,
+}
+priv fn word_filter_metrics(db: capillary.index.Db, request: Request, s: Searcher, j: u64, done: u32) -> (bool, u64, u64) {
+    let (w, bit, nearby) = (s.words[j], 1u32 << j.to_u32(), !(s.last_in_name && j + 1 == s.words.len()))
+    let names = if done & bit == 0 { name_count(db, request, s, w) } else { 0 }
+    let beside = if nearby { beside_count(db, s, w) } else { 0 }
+    let (ar, ins) = (if nearby { 4 * area_count(db, s, w) } else { 0 }, if nearby { inside_count(db, s, w) } else { 0 })
+    (nearby, names + beside + ar, names + beside + ins)
+}
+priv fn ensure_matches_cache(
+    db: capillary.index.Db, request: Request, word_idx: u64, done: u32, nearby: bool, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    let (bit, want_done) = (1u32 << word_idx.to_u32(), done & (1u32 << word_idx.to_u32()))
+    if s.match_word == word_idx.to_u32() && s.match_done == want_done && s.match_around == nearby
+        && s.matches.ready_for(db.l.docs) { return }
+    mark_matches(db, request, s.words[word_idx], MatchScope { names: done & bit == 0, around: nearby }, mut s)
+    s.match_word = word_idx.to_u32(); s.match_done = want_done; s.match_around = nearby
+}
+priv fn ensure_addresses_cache(
+    db: capillary.index.Db, request: Request, mask: u32, done: u32, check_last: bool, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    let (last_bit, want_done) = (1u32 << (s.words.len() - 1).to_u32(), done & mask)
+    let last_ok = if check_last { s.addr_last == s.last_in_name || mask & last_bit == 0 } else { !s.addr_last }
+    if s.addr_mask == mask && s.addr_done == want_done && last_ok && s.addresses.ready_for(db.l.docs) { return }
+    s.addresses.reset(db.l.docs)
+    for j in 0..s.words.len() {
+        let bit = 1u32 << j.to_u32(); if mask & bit == 0 { continue }
+        let sc = MatchScope { names: done & bit == 0, around: check_last && !(s.last_in_name && j + 1 == s.words.len()) }
+        add_matches(db, request, s.words[j], sc, .Addresses, mut s)
+    }
+    s.addr_mask = mask; s.addr_done = want_done; s.addr_last = if check_last { s.last_in_name } else { false }
+}
+@derive(Copy) priv struct NumberLists { include_last: bool, record: bool }
+priv fn push_num_lists(n: Number, query: [u8], opts: NumberLists, skip: Vec<u64>, mut dst: Vec<u64>) -> bool {
+    let (named, seen) = (capillary.index.named_value(query[n.from.to_u64()..n.to.to_u64()]), false)
+    for k in 0..3 {
+        if k == 1 && (!opts.include_last || n.last == 0) { continue }
+        let list = capillary.index.number_list(if k == 0 { n.value } else if k == 1 { n.last } else { named })
+        if !skip.contains(list) { seen = true; if opts.record && !dst.contains(list) { dst.push(list) } }
+    }
+    seen
+}
+
+@overflow(wrap) priv fn setup_number_filter(
+    db: capillary.index.Db, query: [u8], request: Request, i: u64, done: u32, budget: u64, mut filter: Filter, mut s: Searcher,
+) -> u64 needs { capillary.paging.Ahead } {
+    let (lists, num_lists_cost, all_num_mask) = (Vec.new<u64>(), 0u64, 0u32)
+    for n in s.numbers {
+        all_num_mask |= number_words(n); let before = lists.len()
+        let _ = push_num_lists(n, query, NumberLists { include_last: true, record: true }, [], mut lists)
+        for idx in before..lists.len() {
+            let l = lists[idx]
+            num_lists_cost += db.u32_at(capillary.index.NUMBER_AT, l + 1).to_u64() - db.u32_at(capillary.index.NUMBER_AT, l).to_u64()
+        }
+    }
+    let (anchor_j, num_mask, num_cost) = (s.words.len(), 0u32, num_lists_cost); if num_lists_cost >= budget { return anchor_j }
+    for n in s.numbers {
+        let j = n.first; if j == i || s.words[j].twin != 0 || s.words[j].filler { continue }
+        let (_, c, _) = word_filter_metrics(db, request, s, j, done)
+        if num_cost + c < budget { anchor_j = j; num_mask = 1u32 << j.to_u32(); num_cost += c; break }
+    }
+    if anchor_j >= s.words.len() { return anchor_j }
+    for j in 0..s.words.len() {
+        let bit = 1u32 << j.to_u32()
+        if j == i || j == anchor_j || all_num_mask & bit == 0 || s.words[j].twin != 0 || s.words[j].filler { continue }
+        let (_, cost, reach) = word_filter_metrics(db, request, s, j, done)
+        if cost < 1_000_000 && reach < 2_000_000 && num_cost + cost < budget { num_mask |= bit; num_cost += cost }
+    }
+    ensure_addresses_cache(db, request, num_mask, done, true, mut s)
+    let (anchor_bit, one_number, town_loss) = (1u32 << anchor_j.to_u32(), s.numbers.len() == 1 && s.numbers[0].words == 1, 0i64)
+    for j in 0..s.words.len() {
+        if num_mask >> j.to_u32() & 1 != 0 && !one_number && !s.words[j].filler && (s.unsure >> j.to_u32() & 1) == 0 {
+            town_loss += capillary.rank.TOWN_POINTS.to_i64()
+        }
+    }
+    let code_bits = if s.words[anchor_j].code != 0 && !s.sure_code { s.words[anchor_j].code } else { 0u8 }; s.code_lands.clear()
+    if s.wrong_code { for r in s.lands { s.code_lands.push(r) } }
+    else if code_bits != 0 { collect_code_lands(db, code_bits, [], mut s.code_lands) }
+    let anchor_all_five = for n in s.numbers { if number_words(n) & anchor_bit != 0 && !n.five { break false } } else { true }
+    let extra_disjoint = !s.wrong_code && for j in 0..s.words.len() {
+        let bit = 1u32 << j.to_u32(); if j == anchor_j || num_mask & bit == 0 || s.words[j].code != 0 { continue }
+        let (ok, together) = (true, false)
+        for n in s.numbers {
+            let m = number_words(n); if m & bit != 0 && (n.five || n.direction) { ok = false }
+            if n.first > 0 && (names_house(s.tokens.token(s.words[n.first - 1].at.to_u64())) || says_number(query, s, n.first - 1)) {
+                m |= 1u32 << (n.first - 1).to_u32()
+            }
+            if m & anchor_bit != 0 && m & bit != 0 { together = true }
+        }
+        if ok && !together { break true }
+    } else { false }
+    let code_loss = town_loss + capillary.rank.HOUSE_POINTS.to_i64()
+    filter.num_mask = num_mask; filter.has_houses = true; filter.has_code = !s.code_lands.is_empty()
+    filter.all_five = anchor_all_five; filter.code_loss = code_loss
+    filter.miss_loss = code_loss + capillary.rank.NO_HOUSE_PENALTY.to_i64()
+    filter.hit_loss = town_loss + if extra_disjoint { capillary.rank.OTHER_NUMBER_PENALTY.to_i64() } else { 0i64 }; anchor_j
+}
+
+@overflow(wrap) priv fn filter_for_size(
+    db: capillary.index.Db, query: [u8], request: Request, i: u64, done: u32, parts_len: u64, mut s: Searcher,
+) -> Filter needs { capillary.paging.Ahead } {
+    if request.full_scan || s.allowed != MOST_WORK || s.words.len() < 2 { return Filter {} }
+    let min_parts = std.num.clamp(db.l.docs / 20_000, 64, 256)
+    if parts_len <= min_parts && (parts_len <= min_parts / 2 || s.addr_mask == 0) { return Filter {} }
+    let (budget, scan_docs, filter) = (16_000_000u64, parts_len * capillary.index.BLOCK, Filter {})
+    let (req_best, req_reach, req_j, req_around) = (std.num.min(budget, scan_docs * 2), std.u64.MAX, s.words.len(), false)
+    for j in 0..s.words.len() {
+        if j == i || !must_fit(s, j) { continue }; let (nearby, cost, reach) = word_filter_metrics(db, request, s, j, done)
+        if cost < req_best && (reach < req_reach || (reach == req_reach && cost < req_best)) {
+            req_best = cost; req_reach = reach; req_j = j; req_around = nearby
+        }
+    }
+    let anchor_j = if !s.numbers.is_empty() { setup_number_filter(db, query, request, i, done, budget, mut filter, mut s) }
+        else { s.words.len() }
+    if anchor_j >= s.words.len() && parts_len >= MOST_WORK / 10 {
+        let (fill_best, fill_j) = (std.num.min(budget, scan_docs), s.words.len())
+        for j in 0..s.words.len() {
+            if j == i || !s.words[j].filler { continue }
+            let n = if done & (1u32 << j.to_u32()) == 0 { name_count(db, request, s, s.words[j]) } else { 0 }
+            if n < fill_best { fill_best = n; fill_j = j }
+        }
+        if fill_j < s.words.len() {
+            let bit = 1u32 << fill_j.to_u32(); ensure_addresses_cache(db, request, bit, done, false, mut s); filter.num_mask = bit
+        }
+    }
+    let (primary, secondary, has_unit, has_other, earlier) = (Vec.new<u64>(), Vec.new<u64>(), false, false, true)
+    if filter.has_houses {
+        let anchor_bit = 1u32 << anchor_j.to_u32()
+        for n in s.numbers { if number_words(n) & anchor_bit != 0 { let _ = push_num_lists(n, query, NumberLists { include_last: false, record: true }, [], mut primary) } }
+        for n in s.numbers {
+            if number_words(n) & anchor_bit != 0 {
+                if n.last != 0 {
+                    let list = capillary.index.number_list(n.last)
+                    if !primary.contains(list) { has_unit = true; if !secondary.contains(list) { secondary.push(list) } }
+                }
+            } else {
+                if push_num_lists(n, query, NumberLists { include_last: true, record: !filter.all_five || filter.has_code }, primary, mut secondary) { has_other = true }
+                for na in s.numbers { if number_words(na) & anchor_bit != 0 && !na.five && na.first >= n.first { earlier = false } }
+            }
+        }
+    }
+    let req_limit = if req_j < s.words.len() && done & (1u32 << req_j.to_u32()) == 0 { db.l.docs / 3 } else { db.l.docs / 4 }
+    if req_j < s.words.len() && (secondary.is_empty() || req_reach < req_limit) {
+        ensure_matches_cache(db, request, req_j, done, req_around, mut s); filter.req_mask = 1u32 << req_j.to_u32()
+    }
+    if !filter.has_houses { return filter }
+    if !secondary.is_empty() {
+        let flags = (if has_unit { 1u8 } else { 0 }) | (if filter.has_code && has_other { 2u8 } else { 0 })
+        if flags == 0 && s.primary_flags == 0 && s.primary.ready_for(db.l.docs) && s.second.ready_for(db.l.docs)
+            && !s.primary_lists.is_empty() && !s.second_lists.is_empty()
+            && same_lists(s.primary_lists, secondary) && same_lists(s.second_lists, primary) {
+            std.mem.swap(mut s.primary, mut s.second); std.mem.swap(mut s.primary_lists, mut s.second_lists)
+        }
+        add_number_lists(db, secondary, mut s)
+        let primary_hit = !s.primary_lists.is_empty() && s.primary_flags == flags
+            && s.primary.ready_for(db.l.docs) && same_lists(s.primary_lists, primary)
+        if !primary_hit {
+            s.primary.reset(db.l.docs)
+            if has_unit {
+                let unit_lands: Vec<Range> = []; find_lands(db, [0x6175u32, 0x6e7a, 0x6361], mut unit_lands)
+                copy_bit_ranges(unit_lands, s.second, mut s.primary)
+            }
+            if filter.has_code && has_other { copy_bit_ranges(s.code_lands, s.second, mut s.primary) }
+            std.mem.swap(mut s.primary, mut s.second); for list in primary { mark_numbers(db, list, mut s) }
+            std.mem.swap(mut s.primary, mut s.second)
+            s.primary_lists.clear(); for list in primary { s.primary_lists.push(list) }; s.primary_flags = flags
+        }
+        filter.split_houses = true
+        let unit_loss = filter.hit_loss + (capillary.rank.HOUSE_POINTS - capillary.rank.HOUSE_CLOSE_POINTS).to_i64()
+        let other_loss = (filter.code_loss - capillary.rank.HOUSE_POINTS.to_i64())
+            + if earlier { capillary.rank.EARLIER_NUMBER_PENALTY.to_i64() } else { capillary.rank.OTHER_NUMBER_PENALTY.to_i64() }
+        filter.second_loss = if has_unit && has_other && !filter.all_five { std.num.min(unit_loss, other_loss) }
+            else if has_unit { unit_loss } else { other_loss }
+    } else {
+        if filter.req_mask == 0 && anchor_j > 0 {
+            let (p, w) = (anchor_j - 1, s.words[anchor_j - 1])
+            if p != i && !w.filler && w.twin == 0 && (w.code == 0 || s.sure_code)
+                && names_house(s.tokens.token(w.at.to_u64())) && !says_number(query, s, p) {
+                let (nearby, cost, _) = word_filter_metrics(db, request, s, p, done)
+                if cost < budget { ensure_matches_cache(db, request, p, done, nearby, mut s); filter.req_when_no_house = true }
+            }
+        }
+        add_number_lists(db, primary, mut s)
+    }
+    filter
+}
+
+priv fn look_at_names(
+    db: capillary.index.Db, query: [u8], request: Request, i: u64, inside: bool, done: u32, mut s: Searcher,
+) -> Filter needs { capillary.paging.Ahead } {
+    let (lim, skip_own) = (limit_idx(done, mut s), s.only_typos_word == i.to_u32())
+    s.parts.clear(); let (lo, hi) = own_postings(db, request, s.words[i])
+    let ordered = in_order(request, s.words[i])
+    let (also_at, also_n, exact) = (s.words[i].also_at.to_u64(), s.words[i].also.to_u64(), s.words[i].exact)
+    if !skip_own && hi > lo { add_postings(db, request, lo, hi, PostingMode { ordered, inside }, lim, 0, done, mut s) }
+    let typo_loss = (capillary.rank.TYPO_PENALTY + if exact != NONE { capillary.rank.KNOWN_WORD_PENALTY } else { 0 }).to_i64()
+    for k in 0..also_n {
+        let a = s.also[also_at + k]; if skip_own && !a.typo { continue }
+        let penalty = if a.typo { typo_loss } else { 0 }
+        add_postings(db, request, a.spans.p_lo.to_u64(), a.spans.p_hi.to_u64(), PostingMode { ordered: true, inside }, lim, penalty, done, mut s)
+    }
+    let filter = filter_for_size(db, query, request, i, done, s.parts.len(), mut s); if skip_own { filter.typo_loss = typo_loss }
+    if done == 0 && s.only_typos_word == NONE && seed_house_hits(db, query, request, inside, filter, mut s) {
+        let drop_loss = if filter.has_code { std.num.min(filter.code_loss, filter.miss_loss) } else { filter.miss_loss }
+        for p in 0..s.parts.len() { if s.parts[p].most != std.i64.MAX { s.parts[p].most -= drop_loss } }
+    }
+    look_at_parts(db, query, request, done, inside, filter, mut s); filter
+}
+priv fn seed_house_hits(
+    db: capillary.index.Db, query: [u8], request: Request, inside: bool, filter: Filter, mut s: Searcher,
+) -> bool needs { capillary.paging.Ahead } {
+    let min_parts = std.num.clamp(db.l.docs / 20_000, 64, 256)
+    if request.full_scan || !filter.has_houses || s.cut_short || s.parts.len() <= min_parts || filter.typo_loss != 0 { return false }
+    let (mask, cap) = (BitMask { use_req: filter.req_mask != 0, inside }, std.num.min(4_096u64, s.parts.len() * capillary.index.BLOCK / 4))
+    if cap < 64 { return false }
+    let docs: Vec<u32> = []; std.mem.swap(mut docs, mut s.seed_docs); docs.clear(); defer { std.mem.swap(mut docs, mut s.seed_docs) }
+    if (filter.split_houses && !collect_bitset_docs(s.primary, s.matches, s.ranges, mask, cap, mut docs))
+        || !collect_bitset_docs(s.second, s.matches, s.ranges, mask, cap, mut docs)
+        || !collect_bitset_docs(s.addresses, s.matches, s.ranges, mask, cap, mut docs) { return false }
+    if docs.is_empty() { return true }; docs.sort_unstable()
+    if !s.fetcher.disabled {
+        let group = std.u64.MAX
+        for doc in docs {
+            let next = doc.to_u64() / capillary.index.BLOCK
+            if next != group {
+                group = next; load(db, capillary.index.STANDING_RAW, 8, group * capillary.index.BLOCK, capillary.index.BLOCK, mut s)
+            }
+        }
+    }
+    let prev = NONE
+    for doc in docs {
+        if doc == prev { continue }; prev = doc
+        look(db, request, doc, db.standing(doc), 0, near_limit(request, s), 0, LookScope { only_street: false, refine_near: false }, mut s)
+        if s.cut_short { return false }
+    }
+    judge_waiting(db, query, request, std.i64.MIN, mut s); !s.cut_short
+}
+priv fn look_beside(
+    db: capillary.index.Db, query: [u8], request: Request, i: u64, done: u32, reused: Filter, mut s: Searcher,
+) -> Filter needs { capillary.paging.Ahead } {
+    let (lim, inside, also_n) = (limit_idx(done, mut s), !s.lands.is_empty(), s.words[i].also.to_u64()); s.parts.clear()
+    for k in 0..also_n + 1 {
+        let (from, to) = terms_of(s, s.words[i], k); if from == to { continue }; let sp = spans_of(s, s.words[i], k)
+        if sp.b_hi > sp.b_lo {
+            add_postings(db, request, sp.b_lo.to_u64(), sp.b_hi.to_u64(), PostingMode { ordered: to == from + 1, inside }, lim, 0, done, mut s)
+        }
+    }
+    let filter = if reused.req_mask != 0 || reused.num_mask != 0 || reused.req_when_no_house { reused }
+        else { filter_for_size(db, query, request, i, done, s.parts.len(), mut s) }
+    look_at_parts(db, query, request, done, inside, filter, mut s); filter
+}
+@derive(Copy) priv struct PostingMode { ordered: bool, inside: bool }
+priv fn add_postings(
+    db: capillary.index.Db, request: Request, lo: u64, hi: u64, mode: PostingMode, lim: u64, penalty: i64, done: u32, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    if !mode.inside { add_blocks(db, request, lo, hi, mode.ordered, lim, penalty, mut s); return }
+    if mode.ordered {
+        let (size, block, r, n) = (capillary.index.BLOCK, lo / capillary.index.BLOCK, 0u64, 0u64)
+        while next_block(db, s.ranges, lo, hi, mut block, mut r) {
+            add_blocks(db, request, std.num.max(block * size, lo), std.num.min((block + 1) * size, hi), true, lim, penalty, mut s)
+            block += 1; n += 1
+        }
+        s.work += n / 8; return
+    }
+    s.work += (hi - lo) / 8; load_postings(db, lo, hi, mut s)
+    for i in lo..hi {
+        let doc = posting(db, i, mut s)
+        if in_ranges(s.ranges, doc) { s.rough.push(Waiting { id: doc, most: 0, near: near_limit(request, s) }) }
+    }
+    look_at_rough(db, request, std.i64.MIN, false, done, 0, mut s)
+}
+
+@overflow(wrap) priv fn look_at_rough(
+    db: capillary.index.Db, request: Request, floor: i64, place: bool, done: u32, num_mask: u32, mut s: Searcher,
+) needs { capillary.paging.Ahead } {
+    partition_waiting(mut s.rough, floor, if floor == std.i64.MIN { floor } else { bar(s) }, floor == std.i64.MIN, mut s.ready)
+    if !s.fetcher.disabled && s.ready.len() > 256 {
+        s.sorting.clear(); for i in 0..s.ready.len() { s.sorting.push((s.ready[i].id.to_u64() << 32) | i) }; reorder_ready(mut s)
+    }
+    if s.words.len() > 1 && !request.full_scan { learn_around(db, mut s) }
+    if !s.fetcher.disabled {
+        let (need_places, group) = (place || request.box is .Some(_), std.u64.MAX)
+        for i in 0..s.ready.len() {
+            let next = s.ready[i].id.to_u64() / capillary.index.BLOCK; if next == group { continue }; group = next
+            load(db, capillary.index.STANDING_RAW, 8, group * capillary.index.BLOCK, capillary.index.BLOCK, mut s)
+            if need_places {
+                let from = db.u32_at(capillary.index.PLACES_AT, group).to_u64()
+                load(db, capillary.index.PLACES, 1, from, db.u32_at(capillary.index.PLACES_AT, group + 1).to_u64() - from, mut s)
+            }
+        }
+    }
+    for i in 0..s.ready.len() {
+        let (x, count) = (s.ready[i], s.waiting.len()); let extra = if x.num_absent { num_mask } else { 0u32 }
+        look(db, request, x.id, db.standing(x.id), done | extra, x.near, x.loss.to_i64(), LookScope { only_street: x.only_street, refine_near: place }, mut s)
+        if x.num_absent && s.waiting.len() > count { s.waiting[count].most = std.num.min(s.waiting[count].most, x.most) }
+    }
+    s.ready.clear()
+}
+@inline @overflow(wrap) priv fn near_limit(request: Request, s: Searcher) -> i64 {
+    if request.near is .Some(_) { (s.near_curve.far_pts + s.near_curve.close_pts).to_i64() + 1 } else { 0 }
+}
+priv fn load_postings(db: capillary.index.Db, lo: u64, hi: u64, mut s: Searcher) needs { capillary.paging.Ahead } {
+    if s.fetcher.disabled || hi <= lo { return }
+    let (first, last) = (lo / capillary.index.BLOCK, (hi - 1) / capillary.index.BLOCK); let from = db.block_data(first)
+    s.fetcher.fetch(db.d, from, std.num.min(db.block_data(last) + capillary.index.MOST_BLOCK - from, 1 << 20))
+}
+@inline priv fn posting(db: capillary.index.Db, i: u64, mut s: Searcher) -> u32 {
+    let block = i / capillary.index.BLOCK; if s.block_at != block { db.unpack(block, mut s.block); s.block_at = block }
+    s.block[i % capillary.index.BLOCK]
+}
+priv fn in_ranges(ranges: Vec<Range>, doc: u32) -> bool { touches(ranges, doc, doc + 1) }
+@inline @overflow(wrap) priv fn touches(ranges: Vec<Range>, from: u32, to: u32) -> bool {
+    let lo = ranges.view_of().partition_point { r => r.to <= from }; lo < ranges.len() && ranges[lo].from < to
+}
+@overflow(wrap) priv fn add_blocks(
+    db: capillary.index.Db, request: Request, lo: u64, hi: u64, ordered: bool, lim: u64, penalty: i64, mut s: Searcher,
+) {
+    let (size, cur_bar, kinds, max_near, at) = (capillary.index.BLOCK, bar(s), block_kinds(request, s), near_limit(request, s), lo)
+    s.work += (hi - lo) / size / 8
+    while at < hi {
+        let (from, end) = (at, std.num.min((at / size + 1) * size, hi)); at = end
+        if request.full_scan { s.parts.push(Part { most: std.i64.MAX, near: 0, at: from.to_u32(), end: end.to_u32() }); continue }
+        let b = db.block(from / size); if b.standing < s.min_standing || kinds & b.kinds.to_u32() == 0 { continue }
+        let p_pts = if ordered {
+            let f = if from % size == 0 { db.block_first(from / size) } else { 0 }
+            place_points(s, f, if end < hi { db.block_first(end / size) } else { NONE })
+        } else { place_points(s, 0, NONE) }
+        let points = b.standing.to_i64() + s.limits[lim].1.points[std.num.min(b.letters.to_u64(), 63)] - penalty + p_pts
+        if points + max_near <= cur_bar { continue }
+        if request.box is .Some(w) && (b.east < capillary.index.box_x(w.west) || b.west > capillary.index.box_x(w.east)
+            || b.north < capillary.index.box_y(w.south) || b.south > capillary.index.box_y(w.north)) { continue }
+        let near: i64 = if request.near is .Some(p) {
+            near_box(s.near_curve, p, s.near_scale, [b.west, b.south, b.east, b.north])
+        } else { 0 }
+        if points + near > cur_bar { s.parts.push(Part { most: points + near, near, at: from.to_u32(), end: end.to_u32() }) }
+    }
+}
+priv fn block_kinds(request: Request, s: Searcher) -> u32 {
+    if request.kinds == 0 { return 0xffff }
+    request.kinds | if s.numbers.len() > 0 && kind_wanted(request, capillary.dump.KIND_HOUSE) {
+        1u32 << capillary.dump.KIND_STREET.to_u32()
+    } else { 0 }
+}
+@inline @overflow(wrap) priv fn near_box(c: NearCurve, p: Point, scale: f64, b: [u16; 4]) -> i64 {
+    let step = capillary.index.BOX_STEP
+    let (west, south) = (b[0].to_i64() * step - 1_800_000_000, b[1].to_i64() * step - 900_000_000)
+    let (east, north) = ((b[2].to_i64() + 1) * step - 1_800_000_000, (b[3].to_i64() + 1) * step - 900_000_000)
+    let (y, plon) = (std.num.clamp(std.num.clamp(p.lat.to_i64(), south, north), -900_000_000, 900_000_000).to_i32(), p.lon.to_i64())
+    let cl = std.num.clamp(std.num.clamp(plon, west, east), -1_800_000_000, 1_800_000_000).to_i32()
+    let best = near_points_scaled(c, p, scale, y, cl)
+    if plon - west > 1_800_000_000 || east - plon > 1_800_000_000 {
+        best = std.num.max(best, near_points_scaled(c, p, scale, y, std.num.clamp(west, -1_800_000_000, 1_800_000_000).to_i32()))
+        best = std.num.max(best, near_points_scaled(c, p, scale, y, std.num.clamp(east, -1_800_000_000, 1_800_000_000).to_i32()))
+    }
+    best
+}

@@ -1,0 +1,178 @@
+namespace capillary.index
+
+priv fn check_fixed_le<T: FixedLe + std.Eq>(x: T) -> bool {
+    let out = std.bytes.Bytes.new(); out.push_byte(0xaa); x.write_le(mut out)
+    out.len() == 1 + FixedLe.fixed_size<T>() && FixedLe.read_le<T>(out, 1) == x
+}
+
+test "verify FixedLe wire structs round-trip with exact v14 sizes" {
+    assert Span.fixed_size() == 16 && CountryRow.fixed_size() == 32 && BlockWire.fixed_size() == 24
+    assert BeginningRow.fixed_size() == 16 && EntryHead.fixed_size() == 36 && GlanceWire.fixed_size() == 20
+    verify.property(seed: 101, trials: 200) { mut t =>
+        let (sp, cr, bw): (Span, CountryRow, BlockWire) = (t.draw(), t.draw(), t.draw())
+        let (br, eh, gw): (BeginningRow, EntryHead, GlanceWire) = (t.draw(), t.draw(), t.draw())
+        check_fixed_le(sp) && check_fixed_le(cr) && check_fixed_le(bw)
+            && check_fixed_le(br) && check_fixed_le(eh) && check_fixed_le(gw)
+    }
+}
+
+test "verify packed houses round-trip and match coord decoders" {
+    verify.property(seed: 11, trials: 200) { mut t =>
+        let (n, wide) = (1 + t.pick(64), if t.pick(10) == 0 { 1_790_000_000u64 } else { 1 + t.pick(100_000) })
+        let (rows, zero_osm, big_val): (Vec<HouseRow>, bool, bool) = ([], t.pick(4) == 0, t.pick(7) == 0)
+        let own_flag = t.pick(3) == 0
+        for _i in 0..n {
+            let (y, x, side) = (t.pick(wide / 2 + 1), t.pick(wide), if t.bool() { -1i64 } else { 1 })
+            let value = t.pick(if big_val { 2_000_000 } else { 300 }).to_u32()
+            let plain = value < PLAIN_NUMBERS && t.pick(4) != 0
+            let num = if plain { PLAIN } else { t.pick(5).to_u32() * 9 | if own_flag { OWN_STREET } else { SECOND_NUMBER } }
+            let osm = if zero_osm || t.pick(3) == 0 { 0 } else { ((1 + t.pick(3)) << 62) | (t.pick(1_000_000) * 9) }
+            rows.push(HouseRow { lat: (side * y.to_i64()).to_i32(), lon: (side * x.to_i64()).to_i32(), value, number: num, osm })
+        }
+        let out = std.bytes.Bytes.new(); out.push_byte(1); pack_houses(rows, mut out); out.push_u64_le(0)
+        let (lats, lons): ([i32; 64], [i32; 64]) = ([0i32; 64], [0i32; 64]); let cp = house_coords_block(out, 1, mut lats, mut lons)
+        for k in 0..n {
+            let (r, h, no_osm) = (rows[k], house_in(out, 1, k), decode_house(out, 1, k, false))
+            let ((clat, clon), (mnum, mosm)) = (house_coord_at(out, 1, k), house_meta_at(out, 1, cp, k))
+            let want_num = if r.number == PLAIN { plain_string(r.value) } else { r.number & ~(OWN_STREET | SECOND_NUMBER) }
+            let want_own = r.number != PLAIN && r.number & OWN_STREET != 0
+            if (h.lat.to_i64() - r.lat.to_i64()).abs() > 50 || (h.lon.to_i64() - r.lon.to_i64()).abs() > 50
+                || h.value != r.value || h.osm != r.osm || h.number != want_num || h.own_street != want_own
+                || no_osm.lat != h.lat || no_osm.lon != h.lon || no_osm.value != h.value
+                || no_osm.number != h.number || no_osm.own_street != h.own_street || no_osm.osm != 0
+                || clat != h.lat || clon != h.lon || lats[k] != h.lat || lons[k] != h.lon
+                || mnum != h.number || mosm != h.osm { return false }
+        }
+        true
+    }
+}
+
+test "every plain number has its place" {
+    let at: u32 = 2
+    for v in 0..PLAIN_NUMBERS { assert plain_string(v) == at; at += 2 + "$v".len().to_u32() }
+    assert is_plain(b"0", 0) && is_plain(b"17", 17) && !is_plain(b"017", 17)
+    assert !is_plain(b"17a", 17) && !is_plain(b"", 0) && !is_plain(b"100000", 100_000)
+}
+
+test "verify packed cells round-trip and range-filter" {
+    verify.property(seed: 5, trials: 30) { mut t =>
+        let (items, dense, count): (Vec<u64>, bool, u64) = ([], t.bool(), t.pick(800))
+        for _i in 0..count {
+            items.push(((t.pick(if dense { 300 } else { 1 << 31 }) * 8) << CELL_NUMBER_BITS) | (t.pick(1 << 20) & CELL_NUMBERS))
+        }
+        items.sort_u64(); items.dedup()
+        let (out, guide, back): (std.bytes.Bytes, Vec<u64>, Vec<u64>) = (std.bytes.Bytes.new(), [], [])
+        out.push_bytes(b"abc"); pack_cells(items, 0, mut out, mut guide); out.push_u64_le(0)
+        for word in guide { unpack_cells(out, 0, word, 0, std.u64.MAX, mut back) }
+        if back != items { return false }; if items.len() < 4 { return true }
+        let (from, to) = (items[items.len() / 4] >> CELL_NUMBER_BITS, items[items.len() / 2] >> CELL_NUMBER_BITS)
+        back.clear(); for word in guide { unpack_cells(out, 0, word, from, to, mut back) }
+        back == [x for x in items if x >> CELL_NUMBER_BITS >= from && x >> CELL_NUMBER_BITS < to]
+    }
+}
+
+test "verify packed fine cells round-trip" {
+    verify.property(seed: 7, trials: 25) { mut t =>
+        let (items, dense, count): (Vec<(u64, u32)>, bool, u64) = ([], t.bool(), t.pick(600))
+        for _i in 0..count { items.push((t.pick(if dense { 400 } else { 1 << 36 }), t.pick(100_000).to_u32())) }
+        items.sort_unstable_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        let deduped: Vec<(u64, u32)> = []
+        for x in items {
+            let n = deduped.len()
+            if n == 0 || deduped[n - 1].0 != x.0 || deduped[n - 1].1 != x.1 { deduped.push(x) }
+        }
+        let (out, guide, back): (std.bytes.Bytes, Vec<u64>, Vec<(u64, u32)>) = (std.bytes.Bytes.new(), [], [])
+        pack_fine_cells(deduped, 0, mut out, mut guide); out.push_u64_le(0)
+        for b in 0..guide.len() / 2 { unpack_fine_cells_pairs(out, 0, guide[b * 2], guide[b * 2 + 1], 0, std.u64.MAX, 0, mut back) }
+        if back.len() != deduped.len() { return false }
+        for i in 0..deduped.len() { if back[i].0 != deduped[i].0 || back[i].1 != deduped[i].1 { return false } }; true
+    }
+}
+
+test "verify packed places stay within grid tolerance" {
+    verify.property(seed: 4, trials: 200) { mut t =>
+        let (xs, ys, wide): ([u16; 64], [u16; 64], u64) = ([0u16; 64], [0u16; 64], 1u64 << t.pick(17).to_u32())
+        for i in 0..64 { xs[i] = (65_535 - t.pick(wide)).to_u16(); ys[i] = t.pick(200).to_u16() }
+        let (n, out, bits, st) = (1 + t.pick(64), std.bytes.Bytes.new(), Bits.new(), PlaceBoxes.none())
+        pack_places(xs, ys, n, mut bits, mut out); bits.end(mut out); out.push_u64_le(0); st.open(out, 0)
+        for i in 0..n {
+            let p = st.place(out, i)
+            if !(p[0] <= xs[i] && xs[i] <= p[2] && p[2] - p[0] < 256 && p[1] == ys[i] && p[3] == ys[i]) { return false }
+        }
+        true
+    }
+}
+
+test "verify read_layout rejects arbitrary and mutated header bytes without trapping" {
+    verify.property(seed: 19, trials: 60) { mut t =>
+        let raw = t.bytes(512)
+        if !((try read_layout(raw)) is .Err(_)) { return false }
+        let hdr = std.bytes.Bytes.new(); hdr.push_bytes(b"CAPG"); hdr.push_bytes(t.bytes(256))
+        (try read_layout(hdr)) is .Err(_)
+    }
+}
+
+test "verify bits_for algebraic laws" {
+    assert bits_for(0) == 0 && bits_for(1) == 0
+    verify.property(seed: 23, trials: 60) { mut t =>
+        let a = t.uint_span(0, 1u64 << 60)
+        let b = a + t.uint_span(0, (1u64 << 60) - a)
+        let (ba, bb) = (bits_for(a), bits_for(b))
+        if ba > bb { return false }
+        let ok_a = a == 0 || ((1u64 << ba) >= a && (a == 1 || (1u64 << (ba - 1)) < a))
+        let ok_b = b == 0 || ((1u64 << bb) >= b && (b == 1 || (1u64 << (bb - 1)) < b))
+        ok_a && ok_b
+    }
+}
+
+test "verify GridCursor matches brute-force cell unpacking across monotone spans" {
+    verify.property(seed: 31, trials: 40) { mut t =>
+        let fine = t.bool()
+        let grid = if fine { Grid.Houses } else { Grid.Streets }
+        let (pairs, coarse, count): (Vec<(u64, u32)>, Vec<u64>, u64) = ([], [], t.pick(700))
+        let max_c = if fine { 600u64 } else { 400u64 }
+        for _ in 0..count {
+            let (c, id) = (t.pick(max_c) * 3, t.pick(200_000).to_u32())
+            if fine { pairs.push((c, id)) } else { coarse.push((c << CELL_NUMBER_BITS) | (id.to_u64() & CELL_NUMBERS)) }
+        }
+        let (data, guide): (std.bytes.Bytes, Vec<u64>) = (std.bytes.Bytes.new(), [])
+        if fine {
+            pairs.sort_unstable_by { (a, b) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+            let ded: Vec<(u64, u32)> = []
+            for p in pairs { if ded.is_empty() || ded[ded.len() - 1].0 != p.0 || ded[ded.len() - 1].1 != p.1 { ded.push(p) } }
+            pairs = move ded; pack_fine_cells(pairs, 0, mut data, mut guide)
+        } else {
+            coarse.sort_u64(); coarse.dedup(); pack_cells(coarse, 0, mut data, mut guide)
+        }
+        data.push_u64_le(0)
+        let file = std.bytes.Bytes.new()
+        let g_at = 0u64; for w in guide { file.push_u64_le(w) }
+        let d_at = file.len(); file.push_bytes(data)
+        let spans = [Span.r#default(); 34]
+        spans[grid.guide()] = Span { at: g_at, len: d_at }
+        spans[grid.data()] = Span { at: d_at, len: data.len() }
+        let layout = Layout { spans, docs: 0, terms: 0, houses: 0, term_bits: 0, beginnings: 0 }
+        let db = Db { d: file.view_of(), l: layout }
+        let (cur_id, cur_p, cur_s) = (GridCursor.new(db, grid), GridCursor.new(db, grid), GridCursor.new(db, grid))
+        let pos: u64 = 0
+        for _step in 0..25 {
+            let lo = pos + t.pick(45); let hi = lo + 1 + t.pick(35); pos = hi
+            let (got_ids, got_pairs): (Vec<u32>, Vec<(u64, u32)>) = ([], [])
+            cur_id.visit_ids(db.d, lo, hi, mut got_ids)
+            cur_p.visit_pairs(db.d, lo, hi, mut got_pairs)
+            let (sb_at, sb_len) = cur_s.span_bytes(db.d, lo, hi)
+            if sb_len > 0 && sb_at + sb_len > d_at + data.len() { return false }
+            let want_pairs: Vec<(u64, u32)> = []
+            if fine {
+                for p in pairs { if p.0 >= lo && p.0 < hi { want_pairs.push(p) } }
+            } else {
+                for x in coarse { let c = x >> CELL_NUMBER_BITS; if c >= lo && c < hi { want_pairs.push((c, (x & CELL_NUMBERS).to_u32())) } }
+            }
+            if got_pairs.len() != want_pairs.len() || got_ids.len() != want_pairs.len() { return false }
+            for i in 0..want_pairs.len() {
+                if got_pairs[i].0 != want_pairs[i].0 || got_pairs[i].1 != want_pairs[i].1 || got_ids[i] != want_pairs[i].1 { return false }
+            }
+        }
+        true
+    }
+}

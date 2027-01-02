@@ -1,928 +1,457 @@
 namespace capillary.search
 
-/// Builds the small index and answers `query` as "kind name number, town" per result.
-priv fn ask(query: str, options: str) -> str needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.registers.BadRegister, capillary.index.BadIndex, capillary.params.BadRequest }
-{
-    ask_in(capillary.fixture.dump(), query, options)?
-}
-
-priv fn ask_in(dump: str, query: str, options: str) -> str needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.registers.BadRegister, capillary.index.BadIndex, capillary.params.BadRequest }
-{
-    let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
-    ask_index(query, options)?
-}
-
-/// Asks the index that the test has built.
-priv fn ask_index(query: str, options: str) -> str needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, capillary.index.BadIndex, capillary.params.BadRequest }
-{
-    let d = std.sys.Fs.read("test.geo")?
-    let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-    let p = capillary.params.read(std.bytes.of_str("q=$query$options"), capillary.params.Ask.Typing)?
-    let s = Searcher.new()
-    search(db, p.query, p.request, mut s)
+priv fn hdr() -> str { capillary.fixture.header() }
+priv fn base() -> str { capillary.fixture.dump() }
+priv fn ar(t: str, s: str, c: str, pc: str) -> str { capillary.fixture.area(t, s, c, pc) }
+priv fn bare(a: str) -> str { a.replace("\"street\":\"@\",", "") }
+priv fn on_st(a: str, s: str) -> str { a.replace("@", s) }
+priv fn cc_ar(a: str, cc: str) -> str { a.replace("\"de\"", "\"$cc\"") }
+priv fn mar(pc: str) -> str { ar("Marburg", "Cappel", "Marburg-Biedenkopf", pc) }
+priv fn jn(s: str) -> str { "\"name\":{\"name\":\"$s\"}" }
+priv fn n1(s: str) -> str { "\"name\":\"$s\"" }
+priv fn us_ar(t: str, st: str, pc: str, cc: str) -> str
+{ cc_ar(ar(t, "", "Some", pc), cc).replace("\"Hessen\",\"state:en\":\"Hesse\"", "\"$st\"") }
+priv fn pl(id: u64, k: str, v: str, kd: str, imp: str, m: str, lo: str, la: str) -> str
+{ capillary.fixture.place(id, k, v, kd, imp, m, lo, la) }
+priv fn named(id: u64, t: str, kd: str, imp: str, nm: str, a: str, lo: str, la: str) -> str
+{ pl(id, t, "x", kd, imp, "\"name\":{$nm},$a", lo, la) }
+priv fn st_row(id: u64, nm: str, a: str, lo: str, la: str) -> str
+{ pl(id, "highway", "residential", "street", "0.05", "${jn(nm)},${bare(a)}", lo, la) }
+priv fn hs_row(id: u64, num: str, a: str, st: str, lo: str, la: str) -> str
+{ pl(id, "building", "yes", "house", "0.0", "\"housenumber\":\"$num\",${on_st(a, st)}", lo, la) }
+priv fn city_row(id: u64, v: str, imp: str, nm: str, cc: str, lo: str, la: str) -> str
+{ pl(id, "place", v, "city", imp, "${jn(nm)},\"country_code\":\"$cc\"", lo, la) }
+priv fn with_rows(start: str, rows: [str]) -> str { let s = start.clone(); for r in rows { s.push(r) }; s }
+priv fn push_sh(mut d: str, id: u64, st: str, num: str, a: str, lo: str, la: str, hla: str)
+{ d.push(st_row(id, st, a, lo, la)); d.push(hs_row(id + 1, num, a, st, lo, hla)) }
+priv fn fmt_hits(db: capillary.index.Db, s: Searcher, lang: u64) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..s.hits.len() {
-        let doc = db.doc(s.hits[i].doc)
+        let (doc, house) = (db.doc(s.hits[i].doc), s.hits[i].house)
         if i > 0 { out.push_str(" / ") }
-        let house = s.hits[i].house
-        out.push_bytes(if house == NONE { capillary.reply.display_name(db, doc.names, p.request.lang) }
-            else { capillary.reply.street_name(db, doc.names, p.request.lang, house) })
-        if house != NONE {
-            out.push_byte(' ')
-            out.push_bytes(db.string(db.house(s.hits[i].house).number))
-        }
-        let town = db.text(db.area_part(doc.area, capillary.dump.CITY, p.request.lang))
-        if town.len() > 0 {
-            out.push_str(", ")
-            out.push_bytes(town)
-        }
+        out.push_bytes(if house == NONE { capillary.index.display_name(db, doc.names, lang) }
+            else { capillary.reply.street_name(db, doc.names, lang, house) })
+        if house != NONE { out.push_byte(' '); out.push_bytes(db.string(db.house(house).number)) }
+        let town = db.text(db.area_part(doc.area, capillary.dump.CITY, lang))
+        if town.len() > 0 { out.push_str(", "); out.push_bytes(town) }
     }
     out.to_str() ?? "?"
 }
-
-test "the well-known town wins, in short form too" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } { assert ask("Halle", "")? == "Halle (Saale) / Halle" }
+priv fn ask_db(db: capillary.index.Db, q: str, o: str) -> str needs { capillary.paging.Ahead } fails { capillary.params.BadRequest } {
+    let p = capillary.params.read(std.bytes.of_str("q=$q$o"), capillary.params.Ask.Typing)?
+    let s = Searcher.new(); search(db, p.query, p.request, mut s); fmt_hits(db, s, p.request.lang)
+}
+priv fn assert_all(db: capillary.index.Db, opts: str, want: str, qs: [str])
+    needs { capillary.paging.Ahead } fails { capillary.params.BadRequest }
+{ for q in qs { assert ask_db(db, q, opts)? == want } }
+priv fn build_bytes(dump: str, path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump, capillary.registers.BadRegister }
+{ capillary.fixture.build_bytes(dump, path)? }
+priv fn read_l(d: [u8]) -> capillary.index.Layout fails { capillary.index.BadIndex }
+{ capillary.index.read_layout(d)? }
+priv fn mk_db(d: [u8], l: view capillary.index.Layout) -> capillary.index.Db from { d, l }
+{ capillary.index.Db { d, l } }
+priv fn check_rows(start: str, rows: [str], cases: [(str, str, str)])
+    needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump,
+        capillary.registers.BadRegister, capillary.index.BadIndex, capillary.params.BadRequest }
+{ let d = build_bytes(with_rows(start, rows), "t.geo")?; let _l1 = read_l(d)?; let db = mk_db(d, _l1); for c in cases { assert ask_db(db, c.0, c.1)? == c.2 } }
+priv fn check_rq(start: str, rows: [str], opts: str, cases: [(str, str)])
+    needs { capillary.paging.Ahead, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, capillary.build.BadDump,
+        capillary.registers.BadRegister, capillary.index.BadIndex, capillary.params.BadRequest }
+{ let d = build_bytes(with_rows(start, rows), "t.geo")?; let _l2 = read_l(d)?; let db = mk_db(d, _l2); for c in cases { assert ask_db(db, c.0, opts)? == c.1 } }
+priv fn rev_hits(db: capillary.index.Db, lat: i32, lon: i32, limit: u64) -> Vec<Hit> needs { capillary.paging.Ahead } {
+    let (hits, f, r): (Vec<Hit>, capillary.paging.Fetcher, capillary.reverse.Scratch) =
+        ([], capillary.paging.Fetcher.new(), capillary.reverse.Scratch.new())
+    capillary.reverse.nearest_with(db, Point { lat, lon }, Request { limit }, mut r, mut f, mut hits); hits
+}
+priv fn parse_words(db: capillary.index.Db, query: str, typing: bool, mut s: Searcher) needs { capillary.paging.Ahead } {
+    s.tokens.clear(); let text = std.bytes.of_str(query)
+    capillary.text.tokenize(text, mut s.tokens); read_words(db, capillary.index.Blooms.empty(), text, typing, mut s)
 }
 
-test "an unfinished word completes while typing, but never for a whole name" {
+test "fixture: towns, completion, languages, typos, spaces, filters, houses and boxes" {
+    assert capillary.text.edits(b"hambrug", b"hamburg", 2) == 1 && capillary.text.edits(b"hamburg", b"hamburg", 2) == 0
+    assert capillary.text.edits(b"berlin", b"hamburg", 2) == 3 && capillary.text.edits(b"", b"ab", 2) == 2
+    let (k, kq, ks) = ("K%C3%B6nigsberger+Str", "K%C3%B6nigsberger%20Stra%C3%9Fe", "Königsberger Straße")
+    let (m6, m6a) = ("$ks 6, Marburg", "$ks 6 a, Marburg")
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask("Ham", "")? == "Hamburg"
-        assert ask("Ham", "&match=name")? == ""
-        assert ask("Hamburg", "&match=name")? == "Hamburg"
+        let d = build_bytes(base(), "test.geo")?; let _l3 = read_l(d)?; let db = mk_db(d, _l3)
+        assert_all(db, "", "Hamburg", ["Ham", "Hambrug", "Hmburg", "Hammburg"])?
+        assert_all(db, "", "Köln", ["Koeln", "colonia"])?
+        assert_all(db, "&limit=1", m6, ["$k+6+b+Marburg", "$k+6-8+Marburg", "$k+4%E2%80%936+Marburg", "$k+6,+35099+Marburg",
+            "$k+6,+Marburg+Marburg", "Buchladen+Xyzzy,+$k+6,+35043+Marburg", "$k+6,+PF+123456,+35043+Marburg",
+            "Buchladen,+$k+6,+35099+Marburg"])?
+        assert_all(db, "&limit=1", m6a, ["$k+6a+Marburg", "$k+6+A+Marburg", "K.+$k+6/A,+Marburg"])?
+        for c in [("Ham", "&match=name"), ("Hambrug", "&match=name"), ("Xyzzyplugh", ""), ("Hamburg", "&countrycode=at"),
+            ("Hamburg", "&bbox=5,47,9,52"), ("$kq", "&houses=1&bbox=8.7730,50.7779,8.77485,50.7786"),
+            ("$kq%2C%20Marburg", "&layer=house")] { assert ask_db(db, c.0, c.1)? == "" }
+        for c in [("Hamburg", "&match=name"), ("Hamburg", "&countrycode=DE&layer=city"), ("Ham%20burg", "&match=name")]
+        { assert ask_db(db, c.0, c.1)? == "Hamburg" }
+        for c in [("$k+99+Marburg", "&limit=1"), ("$kq%2099%2C%20Marburg", "&houses=1&limit=1"),
+            ("$kq", "&houses=1&bbox=8.77499,50.77799,8.77501,50.77801"),
+            ("$kq%2C%20Marburg", "&houses=1&layer=street&limit=1")] { assert ask_db(db, c.0, c.1)? == "$ks, Marburg" }
+        for c in [("$kq", "&houses=1&bbox=8.77485,50.7779,8.7755,50.77855"),
+            ("$kq%206", "&layer=house&bbox=8.77485,50.7779,8.7755,50.77855"),
+            ("$kq%2C%20Marburg", "&houses=1&layer=house&limit=1")] { assert ask_db(db, c.0, c.1)? == m6a }
+        for c in [("Halle", "", "Halle (Saale) / Halle"), ("Halle", "&bbox=9,51,10,53", "Halle"),
+            ("Cologne", "&lang=de", "Köln"), ("K%C3%B6ln", "&lang=en", "Cologne"),
+            ("Neue+Stra%C3%9Fe", "", "Neue Straße, Marburg"), ("Neuestra%C3%9Fe%20Mar%20burg", "", "Neue Straße, Marburg"),
+            ("Koenigsberger+Str.+6,+Marburg", "&layer=house", "$m6 / $ks 6, Gladenbach"),
+            ("K%C3%B6nigsberger+Stra%C3%9Fe+6,+35075+Gladenbach", "", "$ks 6, Gladenbach"),
+            ("$k+6+G", "&limit=1", "$ks 6, Gladenbach"), ("$k+12-14+Marburg", "&limit=1", "$ks 12-14, Marburg"),
+            ("$kq%2012%E2%80%9314", "&layer=house&limit=1", "$ks 12-14, Marburg"),
+            ("$kq%2C%20Marburg", "&houses=1", "$m6a / $m6 / $ks 6, Gladenbach")] { assert ask_db(db, c.0, c.1)? == c.2 }
+        check_rows(base(), [hs_row(95, "6", mar("35043"), ks, "8.7790", "50.7785")],
+            [("$kq%206", "&layer=house&bbox=8.7785,50.7779,8.7795,50.7786", m6)])?
     }
 }
 
-test "a name is found in any language and shown in the wanted one" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask("Cologne", "&lang=de")? == "Köln"
-        assert ask("K%C3%B6ln", "&lang=en")? == "Cologne"
-        assert ask("Koeln", "")? == "Köln"
-        assert ask("colonia", "")? == "Köln"
-    }
-}
-
-test "names in all other languages find a place, but never before one that is really called so" {
-    let dump = capillary.fixture.dump()
-    dump.push(capillary.fixture.place(80, "place", "city", "city", "0.8", "\"name\":{\"name\":\"München\",\"name:fi\":\"München\",\"name:it\":\"Monaco di Baviera\",\"name:ru\":\"Мюнхен\",\"name:etymology\":\"Mönche\"},\"country_code\":\"de\"", "11.57", "48.13"))
-    dump.push(capillary.fixture.place(81, "place", "village", "city", "0.3", "\"name\":{\"name\":\"Monaco\"},\"country_code\":\"de\"", "11.8", "48.3"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        for q in ["%D0%9C%D1%8E%D0%BD%D1%85%D0%B5%D0%BD", "%D0%9C%D1%8E%D0%BD%D1%85", "Monaco+di+Baviera"] { assert ask_in(dump, q, "&limit=1")? == "München" }
-        for q in ["Mon", "Monaco"] { assert ask_in(dump, q, "")? == "Monaco / München" }
-        assert ask_in(dump, "M%C3%B6nche", "")? == ""
-    }
-}
-
-test "the house in the named town comes first, not the one in the district" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask("Koenigsberger+Str.+6,+Marburg", "&layer=house")? == "Königsberger Straße 6, Marburg / Königsberger Straße 6, Gladenbach"
-        assert ask("K%C3%B6nigsberger+Stra%C3%9Fe+6,+35075+Gladenbach", "")? == "Königsberger Straße 6, Gladenbach"
-    }
-}
-
-test "house numbers with letters and ranges" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask("K%C3%B6nigsberger+Str+6a+Marburg", "&limit=1")? == "Königsberger Straße 6 a, Marburg"
-        assert ask("K%C3%B6nigsberger+Str+6+A+Marburg", "&limit=1")? == "Königsberger Straße 6 a, Marburg"
-        assert ask("K%C3%B6nigsberger+Str+12-14+Marburg", "&limit=1")? == "Königsberger Straße 12-14, Marburg"
-    }
-}
-
-test "a number the street does not have leaves the street" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } { assert ask("K%C3%B6nigsberger+Str+99+Marburg", "&limit=1")? == "Königsberger Straße, Marburg" }
-}
-
-test "an old name next door does not rename a street" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } { assert ask("Neue+Stra%C3%9Fe", "")? == "Neue Straße, Marburg" }
-}
-
-test "typos are found" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask("Hambrug", "")? == "Hamburg"
-        assert ask("Hmburg", "")? == "Hamburg"
-        assert ask("Hammburg", "")? == "Hamburg"
-    }
-}
-
-test "nothing fits, nothing is returned" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } { assert ask("Xyzzyplugh", "")? == "" }
-}
-
-test "filters" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask("Hamburg", "&countrycode=at")? == ""
-        assert ask("Hamburg", "&countrycode=DE&layer=city")? == "Hamburg"
-        assert ask("Hamburg", "&bbox=5,47,9,52")? == ""
-        assert ask("Halle", "&bbox=9,51,10,53")? == "Halle"
-    }
-}
-
-test "edits count swaps once" {
-    assert edits(b"hambrug", b"hamburg", 2) == 1
-    assert edits(b"hamburg", b"hamburg", 2) == 0
-    assert edits(b"berlin", b"hamburg", 2) == 3
-    assert edits(b"", b"ab", 2) == 2
-}
-
-test "a missing letter or a range still leads to the house that exists" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask("K%C3%B6nigsberger+Str+6+b+Marburg", "&limit=1")? == "Königsberger Straße 6, Marburg"
-        assert ask("K%C3%B6nigsberger+Str+6-8+Marburg", "&limit=1")? == "Königsberger Straße 6, Marburg"
-        assert ask("K%C3%B6nigsberger+Str+4%E2%80%936+Marburg", "&limit=1")? == "Königsberger Straße 6, Marburg"
-        // "6 G" is number 6 and the start of Gladenbach, not number 6g.
-        assert ask("K%C3%B6nigsberger+Str+6+G", "&limit=1")? == "Königsberger Straße 6, Gladenbach"
-    }
-}
-
-priv fn named(id: u64, tag: str, kind: str, importance: str, name: str, area: str, lon: str, lat: str) -> str {
-    capillary.fixture.place(id, tag, "x", kind, importance, "\"name\":{$name},$area", lon, lat)
-}
-
-test "two villages of one town keep their streets apart, pieces of one street do not" {
-    let moeckern = capillary.fixture.area("Möckern", "", "Jerichower Land", "39291").replace("\"street\":\"@\",", "")
-    let dump = capillary.fixture.header()
-    dump.push(named(1, "highway", "street", "0.05", "\"name\":\"Dorfstraße\"", moeckern, "11.827", "52.147"))
-    dump.push(named(2, "highway", "street", "0.05", "\"name\":\"Dorfstraße\"", moeckern, "12.169", "52.242"))
-    dump.push(named(3, "highway", "street", "0.05", "\"name\":\"Dorfstraße\"", moeckern, "12.174", "52.242"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask_in(dump, "Dorfstr", "")? == "Dorfstraße, Möckern / Dorfstraße, Möckern"
-    }
-}
-
-test "one street through two towns shows the number in both" {
-    let first = capillary.fixture.area("Scharbeutz", "", "Ostholstein", "23683")
-    let second = capillary.fixture.area("Timmendorfer Strand", "", "Ostholstein", "23669")
-    let line = "\"bbox\":[10.75,54.02,10.78,53.99],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[10.75,54.02],[10.76,54.01],[10.78,53.99]]}"
-    let dump = capillary.fixture.header()
-    let name = "\"name\":{\"name\":\"Strandallee\"}"
-    dump.push(capillary.fixture.place(1, "highway", "x", "street", "0.05", "$name,${first.replace("\"street\":\"@\",", "")},$line", "10.76", "54.01"))
-    dump.push(capillary.fixture.place(2, "building", "yes", "house", "0.0", "\"housenumber\":\"131\",${first.replace("@", "Strandallee")}", "10.75", "54.0201"))
-    dump.push(capillary.fixture.place(3, "building", "yes", "house", "0.0", "\"housenumber\":\"131\",${second.replace("@", "Strandallee")}", "10.78", "53.9901"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask_in(dump, "Strandallee+131", "")? == "Strandallee 131, Scharbeutz / Strandallee 131, Timmendorfer Strand"
-    }
-}
-
-test "names made of numbers, house names, old names on another piece" {
-    let monschau = capillary.fixture.area("Monschau", "", "Aachen", "52156").replace("\"street\":\"@\",", "")
-    let long = "\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[6.24,50.55],[6.25,50.55]]}"
-    let dump = capillary.fixture.header()
-    dump.push(named(1, "historic", "house", "0.0", "\"name\":\"1914-1918\"", monschau, "6.3", "50.5"))
-    dump.push(named(2, "building", "house", "0.0", "\"addr:housename\":\"Rose Cottage\"", monschau, "6.31", "50.5"))
-    dump.push(capillary.fixture.place(3, "highway", "x", "street", "0.05", "\"name\":{\"name\":\"Pferdebahn\"},$monschau,$long", "6.245", "50.55"))
-    dump.push(named(4, "highway", "street", "0.05", "\"name\":\"Pferdebahn\",\"loc_name\":\"Hierdejass\"", monschau, "6.2501", "50.55"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask_in(dump, "1914-1918", "")? == "1914-1918, Monschau"
-        assert ask_in(dump, "Rose+Cottage", "")? == "Rose Cottage, Monschau"
-        assert ask_in(dump, "Hierdejass", "")? == "Pferdebahn, Monschau"
-    }
-}
-
-test "a longer place that begins like the query does not hide the big town" {
-    let dump = capillary.fixture.header()
-    dump.push(named(1, "place", "city", "0.77", "\"name\":\"Dresden\"", "\"country_code\":\"de\"", "13.7", "51.0"))
-    dump.push(named(2, "natural", "other", "0.4", "\"name\":\"Dresdner Heide\"", "\"country_code\":\"de\"", "13.8", "51.1"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } { assert ask_in(dump, "Dresdne", "&limit=1")? == "Dresden" }
-}
-
-test "a title before the name of a town may be left out" {
+test "towns: translations, titles, centroids, scripts and word boundaries" {
+    assert capillary.text.edits(std.bytes.of_str("бузллуджа"), std.bytes.of_str("бузлуджа"), 2) == 1
+    assert capillary.text.edits(std.bytes.of_str("средц"), std.bytes.of_str("средец"), 2) == 1
     let de = "\"country_code\":\"de\""
-    let kassel = capillary.fixture.area("Kassel", "", "", "34117").replace("\"street\":\"@\",", "")
-    let dump = capillary.fixture.header()
-    dump.push(named(1, "place", "city", "0.6", "\"name\":\"Kassel\"", de, "9.5", "51.3"))
-    dump.push(named(2, "natural", "locality", "0.1", "\"name\":\"Stadt Kasselberg\"", de, "8.0", "48.5"))
-    dump.push(named(3, "highway", "street", "0.05", "\"name\":\"Markt\"", kassel, "9.5", "51.31"))
-    dump.push(named(4, "place", "city", "0.4", "\"name\":\"Stadt Wehlen\"", de, "14.0", "50.9"))
-    dump.push(named(5, "place", "city", "0.5", "\"name\":\"Wehlen\"", de, "7.0", "49.9"))
+    let mn = "\"name\":{\"name\":\"München\",\"name:fi\":\"München\",\"name:it\":\"Monaco di Baviera\","
+    let mn2 = "${mn}\"name:ru\":\"Мюнхен\",\"name:etymology\":\"Mönche\"},$de"
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask_in(dump, "Stadt+Kassel", "&limit=1")? == "Kassel"
-        assert ask_in(dump, "Stadt+Wehlen", "&limit=1")? == "Stadt Wehlen"
-        assert ask_in(dump, "Markt+Kassel", "&limit=1")? == "Markt, Kassel"
-    }
-}
-
-test "a municipality is where its town is, a province stays where it is" {
-    let de = "\"country_code\":\"de\""
-    let dump = capillary.fixture.header()
-    let box = "\"bbox\":[9.0,50.0,9.8,49.6]"
-    dump.push(capillary.fixture.place(1, "boundary", "administrative", "city", "0.47", "\"name\":{\"name\":\"Marktheidenfeld\"},$de,$box", "9.4", "49.8"))
-    dump.push(capillary.fixture.place(2, "place", "town", "district", "0.21", "\"name\":{\"name\":\"Marktheidenfeld\"},$de", "9.6", "49.84"))
-    // The same name, but outside.
-    dump.push(capillary.fixture.place(3, "place", "town", "city", "0.3", "\"name\":{\"name\":\"Marktheidenfeld\"},$de", "12.0", "49.8"))
-    dump.push(capillary.fixture.place(4, "boundary", "administrative", "county", "0.5", "\"name\":{\"name\":\"Sevilla\"},$de,$box", "9.4", "49.8"))
-    dump.push(capillary.fixture.place(5, "place", "city", "city", "0.7", "\"name\":{\"name\":\"Sevilla\"},$de", "9.6", "49.84"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "towns.geo")?
-        let d = std.sys.Fs.read("towns.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
+        check_rows(base(), [pl(80, "place", "city", "city", "0.8", mn2, "11.57", "48.13"),
+            city_row(81, "village", "0.3", "Monaco", "de", "11.8", "48.3")],
+            [("%D0%9C%D1%8E%D0%BD%D1%85%D0%B5%D0%BD", "&limit=1", "München"), ("%D0%9C%D1%8E%D0%BD%D1%85", "&limit=1", "München"),
+            ("Monaco+di+Baviera", "&limit=1", "München"), ("Mon", "", "Monaco / München"),
+            ("Monaco", "", "Monaco / München"), ("M%C3%B6nche", "", "")])?
+        check_rq(hdr(), [named(1, "place", "city", "0.77", n1("Dresden"), de, "13.7", "51.0"),
+            named(2, "natural", "other", "0.4", n1("Dresdner Heide"), de, "13.8", "51.1")], "&limit=1", [("Dresdne", "Dresden")])?
+        let k = bare(ar("Kassel", "", "", "34117"))
+        check_rq(hdr(), [named(1, "place", "city", "0.6", n1("Kassel"), de, "9.5", "51.3"),
+            named(2, "natural", "locality", "0.1", n1("Stadt Kasselberg"), de, "8.0", "48.5"),
+            named(3, "highway", "street", "0.05", n1("Markt"), k, "9.5", "51.31"),
+            named(4, "place", "city", "0.4", n1("Stadt Wehlen"), de, "14.0", "50.9"),
+            named(5, "place", "city", "0.5", n1("Wehlen"), de, "7.0", "49.9")],
+            "&limit=1", [("Stadt+Kassel", "Kassel"), ("Stadt+Wehlen", "Stadt Wehlen"), ("Markt+Kassel", "Markt, Kassel")])?
+        check_rq(hdr(), [named(1, "place", "district", "0.31", n1("Sophienthal"), de, "11.7", "49.9"),
+            named(2, "place", "district", "0.34", "${n1("Rzuski Las")},\"name:de\":\"Sophienthal\"", de, "17.0", "54.4"),
+            named(3, "place", "city", "0.8", "${n1("Warszawa")},\"name:de\":\"Warschau\"", de, "21.0", "52.2"),
+            named(4, "place", "city", "0.3", n1("Warschau"), de, "11.0", "52.2")],
+            "&limit=1", [("Sophienthal", "Sophienthal"), ("Warschau", "Warszawa")])?
+        check_rq(hdr(), [named(1, "landuse", "locality", "0.1", n1("Industriehafen"), de, "8.7", "53.1")],
+            "", [("Industr", "Industriehafen")])?
+        let h = "${jn("Bad Hersfeld")},\"address\":{\"county\":\"Hersfeld-Rotenburg\"},\"postcode\":\"36251\",$de"
+        check_rq(hdr(), [pl(1, "place", "municipality", "city", "0.52", h, "9.70", "50.87"),
+            pl(2, "place", "town", "city", "0.52", h, "9.74", "50.87")], "", [("Bad+H", "Bad Hersfeld")])?
+        let r = "${jn("Rügen")},$de"
+        check_rows(base(), [pl(50, "place", "island", "other", "0.3", r, "13.4", "54.4"),
+            pl(51, "shop", "bakery", "other", "0.4", r, "10.4", "51.4")],
+            [("R%C3%BCgen", "&layer=other", "Rügen / Rügen"), ("R%C3%BCgen", "&layer=city", "")])?
+        check_rq(base(), [st_row(95, "Poststraße", ar("Baden", "", "Kreis", "5300"), "8.24", "47.4"),
+            st_row(96, "Poststraße", ar("Baden-Baden", "", "Kreis", "76530"), "8.24", "48.7")], "&limit=1",
+            [("Poststra%C3%9Fe+Baden-Baden", "Poststraße, Baden-Baden"), ("Poststra%C3%9Fe+Baden", "Poststraße, Baden")])?
+        check_rq(base(), [city_row(80, "town", "0.4", "Славяново", "bg", "24.8", "43.4")], "",
+            [("%D0%A1%D0%BB%D0%B0%D0%B2%D0%BD%D0%BE%D0%B2%D0%BE", "Славяново")])?
+        let (bx, mh, sv) = ("\"bbox\":[9.0,50.0,9.8,49.6]", "${jn("Marktheidenfeld")},$de", "${jn("Sevilla")},$de")
+        let d = build_bytes(with_rows(hdr(), [pl(1, "boundary", "administrative", "city", "0.47", "$mh,$bx", "9.4", "49.8"),
+            pl(2, "place", "town", "district", "0.21", mh, "9.6", "49.84"), pl(3, "place", "town", "city", "0.3", mh, "12.0", "49.8"),
+            pl(4, "boundary", "administrative", "county", "0.5", "$sv,$bx", "9.4", "49.8"),
+            pl(5, "place", "city", "city", "0.7", sv, "9.6", "49.84")]), "towns.geo")?; let _l4 = read_l(d)?; let db = mk_db(d, _l4)
         for id in 0..db.l.docs.to_u32() {
-            let doc = db.doc(id)
-            if doc.osm & 0x3fff_ffff_ffff_ffff == 1 { assert doc.lon == 96_000_000 && doc.lat == 498_400_000 }
-            if doc.osm & 0x3fff_ffff_ffff_ffff == 4 { assert doc.lon == 94_000_000 && doc.lat == 498_000_000 }
+            let (doc, oid) = (db.doc(id), db.doc(id).osm & 0x3fff_ffff_ffff_ffff)
+            if oid == 1 { assert doc.lon == 96_000_000 && doc.lat == 498_400_000 }
+            if oid == 4 { assert doc.lon == 94_000_000 && doc.lat == 498_000_000 }
         }
     }
 }
 
-test "a small village with that name comes before one whose name was only translated, a big city does not" {
-    let dump = capillary.fixture.header()
-    let de = "\"country_code\":\"de\""
-    dump.push(named(1, "place", "district", "0.31", "\"name\":\"Sophienthal\"", de, "11.7", "49.9"))
-    dump.push(named(2, "place", "district", "0.34", "\"name\":\"Rzuski Las\",\"name:de\":\"Sophienthal\"", de, "17.0", "54.4"))
-    dump.push(named(3, "place", "city", "0.8", "\"name\":\"Warszawa\",\"name:de\":\"Warschau\"", de, "21.0", "52.2"))
-    dump.push(named(4, "place", "city", "0.3", "\"name\":\"Warschau\"", de, "11.0", "52.2"))
+test "streets: deduplication, multi-town, aliases, prefixes and own-street places" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask_in(dump, "Sophienthal", "&limit=1")? == "Sophienthal"
-        assert ask_in(dump, "Warschau", "&limit=1")? == "Warszawa"
+        let mk = bare(ar("Möckern", "", "Jerichower Land", "39291"))
+        let dorf = [named(c.0, "highway", "street", "0.05", n1("Dorfstraße"), mk, c.1, c.2)
+            for c in [(1u64, "11.827", "52.147"), (2, "12.169", "52.242"), (3, "12.174", "52.242")]]
+        check_rq(hdr(), dorf, "", [("Dorfstr", "Dorfstraße, Möckern / Dorfstraße, Möckern")])?
+        let (lats, lvls) = (["50.000", "50.008", "50.016"], ["0.6", "0.5", "0.4"])
+        for order in [[0u64, 1, 2], [0u64, 2, 1], [1u64, 0, 2], [1u64, 2, 0], [2u64, 0, 1], [2u64, 1, 0]]
+        { check_rq(hdr(), [named(i + 1, "highway", "street", lvls[i], n1("Dorfstraße"), mk, "11.8", lats[i]) for i in order],
+            "", [("Dorfstra%C3%9Fe", "Dorfstraße, Möckern / Dorfstraße, Möckern")])? }
+        let (s1, s2) = (ar("Scharbeutz", "", "Ostholstein", "23683"), ar("Timmendorfer Strand", "", "Ostholstein", "23669"))
+        let ln = "\"bbox\":[10.75,54.02,10.78,53.99],\"geometry\":{\"type\":\"LineString\","
+        let sa = "${jn("Strandallee")},${bare(s1)},${ln}\"coordinates\":[[10.75,54.02],[10.76,54.01],[10.78,53.99]]}"
+        check_rq(hdr(), [pl(1, "highway", "x", "street", "0.05", sa, "10.76", "54.01"),
+            hs_row(2, "131", s1, "Strandallee", "10.75", "54.0201"), hs_row(3, "131", s2, "Strandallee", "10.78", "53.9901")],
+            "", [("Strandallee+131", "Strandallee 131, Scharbeutz / Strandallee 131, Timmendorfer Strand")])?
+        let mn = bare(ar("Monschau", "", "Aachen", "52156"))
+        let lng = "\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[6.24,50.55],[6.25,50.55]]}"
+        check_rq(hdr(), [named(1, "historic", "house", "0.0", n1("1914-1918"), mn, "6.3", "50.5"),
+            named(2, "building", "house", "0.0", "\"addr:housename\":\"Rose Cottage\"", mn, "6.31", "50.5"),
+            pl(3, "highway", "x", "street", "0.05", "${jn("Pferdebahn")},$mn,$lng", "6.245", "50.55"),
+            named(4, "highway", "street", "0.05", "${n1("Pferdebahn")},\"loc_name\":\"Hierdejass\"", mn, "6.2501", "50.55")], "",
+            [("1914-1918", "1914-1918, Monschau"), ("Rose+Cottage", "Rose Cottage, Monschau"),
+            ("Hierdejass", "Pferdebahn, Monschau")])?
+        let (dd, sp) = (ar("Dresden", "", "", "01069"), jn("Sparkasse"))
+        check_rq(hdr(), [pl(1, "amenity", "bank", "house", "0.0", "$sp,${on_st(dd, "Grunaer Straße")}", "13.75", "51.04"),
+            pl(2, "amenity", "bank", "house", "0.0", "$sp,${on_st(dd, "Budapester Straße")}", "13.73", "51.03")], "",
+            [("Sparkasse+Grunaer", "Sparkasse, Dresden"), ("Sparkasse", "Sparkasse, Dresden / Sparkasse, Dresden"), ("Grunaer", "")])?
+        let (b, w) = (bare(ar("Berlin", "", "", "14059")), bare(ar("Fürth", "West", "", "90762")))
+        check_rq(hdr(), [named(1, "highway", "street", "0.05", n1("Berlinstraße"), w, "10.98", "49.47"),
+            named(2, "highway", "street", "0.05", n1("Weststraße"), b, "13.3", "52.5")],
+            "&limit=1", [("Weststra%C3%9Fe+Berlin", "Weststraße, Berlin")])?
+        let (m, m2, m3, berg) = (mar("35043"), mar("35041"), mar("35039"), ar("Berg", "", "Marburg-Biedenkopf", "35999"))
+        check_rq(base(), [city_row(60, "village", "0.3", "Berg", "de", "8.9", "50.9"), hs_row(61, "47", berg, "Berg", "8.91", "50.9")],
+            "", [("Berg", "Berg"), ("Berg%2047", "Berg 47, Berg")])?
+        let bd = with_rows(base(), [city_row(60, "village", "0.3", "Berg", "de", "8.9", "50.9"),
+            hs_row(61, "4", berg, "Bergstraße", "8.901", "50.9")])
+        check_rq(bd, [], "&layer=street", [("Bergstra%C3%9Fe", "Bergstraße, Berg")])?
+        check_rows(bd, [st_row(62, "Bergstraße", berg, "8.902", "50.9"), hs_row(63, "7", berg, "Berg", "8.902", "50.9001")],
+            [("Berg+7", "&layer=house&limit=1", "Berg 7, Berg"), ("Bergstra%C3%9Fe+7", "&layer=house", "")])?
+        check_rq(base(), [st_row(90, "Via A. Negri", m, "8.79", "50.79"), hs_row(91, "40", m, "Via Ada Negri", "8.79", "50.7901")],
+            "&limit=1", [("Via+Ada+Negri+40", "Via Ada Negri 40, Marburg"), ("Via+A.+Negri+40", "Via Ada Negri 40, Marburg")])?
+        check_rq(base(), [st_row(90, "Berliner Straße", m, "8.79", "50.79"),
+            pl(91, "highway", "residential", "street", "0.15", "${jn("Berliner Strauchweg")},${bare(m)}", "8.80", "50.80")],
+            "&limit=1", [("Berliner+Str", "Berliner Straße, Marburg"), ("Berliner+Strau", "Berliner Strauchweg, Marburg")])?
+        let cc = with_rows(base(), [st_row(90, "Calle C", m, "8.79", "50.79"), hs_row(91, "7", m, "Calle G", "8.791", "50.79")])
+        check_rq(cc, [], "&layer=house&match=name", [("Calle+C+7", ""), ("Calle+G+7", "Calle G 7, Marburg")])?
+        check_rq(cc, [st_row(92, "Rue Delacroix", m, "8.80", "50.80"), hs_row(93, "8", m, "Rue de la Croix", "8.80", "50.8001")],
+            "&layer=house&match=name", [("Rue+de+la+Croix+8", "Rue de la Croix 8, Marburg"),
+            ("Rue+Delacroix+8", "Rue de la Croix 8, Marburg")])?
+        let ams = ar("Amsterdam", "", "Amsterdam", "1012")
+        check_rq(base(), [st_row(90, "Damstraat", ams, "4.89", "52.37"), hs_row(91, "5", ams, "Damstraat", "4.89", "52.3701"),
+            st_row(92, "Dam", ams, "4.88", "52.38"), hs_row(93, "5", ams, "Dam", "4.88", "52.3801")], "&limit=1",
+            [("Damstr.+5,+Amsterdam", "Damstraat 5, Amsterdam"), ("Damstr.+5", "Damstraat 5, Amsterdam"),
+            ("Damstr", "Damstraat, Amsterdam")])?
+        let old_st = "\"name\":{\"name\":\"Parkweg\",\"old_name\":\"Mühlenpfad\"},${bare(m)}"
+        let pm = with_rows(base(), [pl(90, "highway", "residential", "street", "0.05", old_st, "8.790", "50.79"),
+            st_row(91, "Parkweg", m2, "8.791", "50.79"), hs_row(92, "7", m2, "Mühlenpfad", "8.7905", "50.7901")])
+        check_rq(pm, [], "&layer=house&limit=1", [("M%C3%BChlenpfad+7", "Mühlenpfad 7, Marburg")])?
+        check_rq(pm, [hs_row(93, "1", m3, "Parkweg", "8.7911", "50.7901"), hs_row(94, "9", m3, "Mühlenpfad", "8.7901", "50.7901")],
+            "&layer=house&limit=1", [("M%C3%BChlenpfad+9", "Mühlenpfad 9, Marburg")])?
+        check_rows(base(), [pl(90, "highway", "primary", "street", "0.15", "${jn("Parkweg")},${bare(m)}", "8.790", "50.79"),
+            st_row(91, "Parkweg", m2, "8.791", "50.79"), hs_row(92, "7", m2, "Parkweg", "8.791", "50.7901")],
+            [("Parkweg", "&layer=house&layer=street&houses=1&limit=1", "Parkweg 7, Marburg"),
+            ("Parkweg", "&layer=street&limit=1", "Parkweg, Marburg")])?
+        let cdg = "Avenue du Général de Division Charles de Gaulle"
+        let lm = "${jn("Luna")},${on_st(ar("Metz", "", "Moselle", "57000"), cdg)}"
+        check_rq(base(), [pl(90, "tourism", "attraction", "other", "0.0", lm, "6.17", "49.1")],
+            "&match=name", [("Luna+${cdg.replace(" ", "+")}", "Luna, Metz")])?
+        check_rq(base(), [st_row(90, "Rukki", m, "8.79", "50.79"), hs_row(91, "4", m, "Rukki", "8.79", "50.7901")],
+            "&layer=house&limit=1", [("Rukki+$s+4,+Marburg", "Rukki 4, Marburg") for s in ["t%C3%A4nav", "tn", "ulice"]])?
     }
 }
 
-test "typing on after 'str' does not break the word" {
-    let dump = capillary.fixture.header()
-    dump.push(named(1, "landuse", "locality", "0.1", "\"name\":\"Industriehafen\"", "\"country_code\":\"de\"", "8.7", "53.1"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } { assert ask_in(dump, "Industr", "")? == "Industriehafen" }
-}
-
-test "a point far north finds what is a kilometre to the east" {
-    let dump = capillary.fixture.header()
-    dump.push(named(1, "amenity", "house", "0.0", "\"name\":\"East\"", "\"country_code\":\"no\"", "19.018", "69.6"))
-    dump.push(named(2, "amenity", "house", "0.0", "\"name\":\"North\"", "\"country_code\":\"no\"", "19.0", "69.6081"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "north.geo")?
-        let d = std.sys.Fs.read("north.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let hits: Vec<Hit> = []
-        let fetcher = capillary.paging.Fetcher.new()
-        capillary.reverse.nearest(db, Point { lat: 696_000_000, lon: 190_000_000 }, 5, 0, mut fetcher, mut hits)
-        assert hits.len() == 2
-        assert std.bytes.eq(capillary.reply.display_name(db, db.doc(hits[0].doc).names, 0), b"East")
-        // At the pole every column is near; it must still answer.
-        capillary.reverse.nearest(db, Point { lat: 900_000_000, lon: 1_800_000_000 }, 5, 0, mut fetcher, mut hits)
-        assert hits.is_empty()
-    }
-}
-
-test "a place is found by its own street alone" {
-    let dump = capillary.fixture.header()
-    let a = capillary.fixture.area("Dresden", "", "", "01069")
-    dump.push(capillary.fixture.place(1, "amenity", "bank", "house", "0.0", "\"name\":{\"name\":\"Sparkasse\"},${a.replace("@", "Grunaer Straße")}", "13.75", "51.04"))
-    dump.push(capillary.fixture.place(2, "amenity", "bank", "house", "0.0", "\"name\":{\"name\":\"Sparkasse\"},${a.replace("@", "Budapester Straße")}", "13.73", "51.03"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask_in(dump, "Sparkasse+Grunaer", "")? == "Sparkasse, Dresden"
-        assert ask_in(dump, "Sparkasse", "")? == "Sparkasse, Dresden / Sparkasse, Dresden"
-        assert ask_in(dump, "Grunaer", "")? == ""
-    }
-}
-
-/// Two towns with the same streets, one of them with a town name full of connecting words.
-priv fn two_towns() -> str {
-    let weiden = capillary.fixture.area("Weiden in der Oberpfalz", "", "", "92637")
-    let berlin = capillary.fixture.area("Berlin", "", "", "10117")
-    let other = capillary.fixture.area("Berlin", "", "", "10969")
-    let dump = capillary.fixture.header()
-    let id: u64 = 10
-    for street in ["Friedrichstraße", "Berliner Straße"] {
-        for k in 0..3 {
-            let area = if k == 0 { weiden.clone() } else if k == 1 { berlin.clone() } else { other.clone() }
-            let lon = if k == 0 { "12.16" } else if k == 1 { "13.38" } else { "13.39" }
-            let lat = if k == 0 { "49.67" } else if k == 1 { "52.52" } else { "52.50" }
-            dump.push(capillary.fixture.place(id, "highway", "x", "street", "0.05", "\"name\":{\"name\":\"$street\"},${area.replace("\"street\":\"@\",", "")}", lon, lat))
-            // In Berlin only the part with 10117 has number 100.
-            let number = if k == 2 { "3" } else { "100" }
-            dump.push(capillary.fixture.place(id + 1, "building", "yes", "house", "0.0", "\"housenumber\":\"$number\",${area.replace("@", street)}", lon, lat))
-            id += 2
+test "two towns: connecting words, straße typos and floors" {
+    let (w, b1, b2) = (ar("Weiden in der Oberpfalz", "", "", "92637"), ar("Berlin", "", "", "10117"), ar("Berlin", "", "", "10969"))
+    let (dump, id) = (hdr(), 10u64)
+    for st in ["Friedrichstraße", "Berliner Straße"] {
+        for x in [(w.clone(), "12.16", "49.67", "100"), (b1.clone(), "13.38", "52.52", "100"), (b2.clone(), "13.39", "52.50", "3")] {
+            dump.push(pl(id, "highway", "x", "street", "0.05", "${jn(st)},${bare(x.0)}", x.1, x.2))
+            dump.push(hs_row(id + 1, x.3, x.0, st, x.1, x.2)); id += 2
         }
     }
-    dump
-}
-
-test "connecting words neither decide nor disturb" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask_in(two_towns(), "Friedrichstr+100+in+Berlin", "&limit=1")? == "Friedrichstraße 100, Berlin"
-        assert ask_in(two_towns(), "Friedrichstr+100+in", "&limit=2")? == ask_in(two_towns(), "Friedrichstr+100+", "&limit=2")?
-        assert ask_in(two_towns(), "in+der", "")? == ""
-        // At the beginning they belong to the name.
-        let dump = capillary.fixture.header()
-        dump.push(named(1, "place", "city", "0.4", "\"name\":\"Neuwiese\"", "\"country_code\":\"de\"", "14.1", "51.4"))
-        dump.push(named(2, "place", "locality", "0.13", "\"name\":\"In der Neuwiese\"", "\"country_code\":\"de\"", "8.4", "49.9"))
-        assert ask_in(dump, "In+der+Neuwiese", "&limit=1")? == "In der Neuwiese"
+        let d = build_bytes(dump, "test.geo")?; let _l5 = read_l(d)?; let db = mk_db(d, _l5)
+        assert ask_db(db, "Friedrichstr+100+in", "&limit=2")? == ask_db(db, "Friedrichstr+100+", "&limit=2")?
+        assert ask_db(db, "in+der", "")? == ""
+        let typos = ["Friedrichstrase", "Friedrichsraße", "Friedrichstrße", "Friedrichtraße",
+            "Friedrichstarße", "Friedrichstrae", "Friedrichstraßße", "Friedrichstrßae"]
+        let qs: Vec<str> = ["Friedrichstr+100+in+Berlin", "Friedrichstr+100+3+Berlin", "Friedrichstr+100,+3.+OG,+10117+Berlin"]
+        for t in typos { qs.push("${t.replace("ß", "%C3%9F")}+100+Berlin") }
+        assert_all(db, "&limit=1", "Friedrichstraße 100, Berlin", qs)?
+        let de = "\"country_code\":\"de\""
+        check_rq(hdr(), [named(1, "place", "city", "0.4", n1("Neuwiese"), de, "14.1", "51.4"),
+            named(2, "place", "locality", "0.13", n1("In der Neuwiese"), de, "8.4", "49.9")],
+            "&limit=1", [("In+der+Neuwiese", "In der Neuwiese")])?
     }
 }
 
-test "a typo inside the word straße" {
+test "house numbers: scripts, postcodes, Czech, Reykjavik, no-space and nearest" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        for typed in ["Friedrichstrase", "Friedrichsraße", "Friedrichstrße", "Friedrichtraße", "Friedrichstarße", "Friedrichstrae", "Friedrichstraßße", "Friedrichstrßae"] {
-            assert ask_in(two_towns(), "${typed.replace("ß", "%C3%9F")}+100+Berlin", "&limit=1")? == "Friedrichstraße 100, Berlin"
+        let (m, ks, kq) = (mar("35043"), "Königsberger Straße", "K%C3%B6nigsberger%20Stra%C3%9Fe")
+        let wd = with_rows(base(), [hs_row(70, "бл. 11", m, ks, "8.7752", "50.7786"),
+            hs_row(71, "82 bis", m, ks, "8.7753", "50.7786")])
+        check_rq(wd, [], "&limit=1", [("$kq%20%D0%B1%D0%BB.%2011%2C%20Marburg", "$ks бл. 11, Marburg"),
+            ("$kq%2082%20bis%2C%20Marburg", "$ks 82 bis, Marburg"), ("$kq%2082bis%2C%20Marburg", "$ks 82 bis, Marburg")])?
+        for n in ["50", "50 k-2", "11-а", "D44", "44", "bb", "6/A/1", "6/B/2"] { wd.push(hs_row(72, n, m, ks, "8.7754", "50.7786")) }
+        let typed = [("50+k-2", "50 k-2"), ("50", "50"), ("11-%D0%90", "11-а"), ("D44", "D44"), ("bb", "bb"), ("6/B/2", "6/B/2")]
+        check_rq(wd, [], "&limit=1", [("K%C3%B6nigsberger+Stra%C3%9Fe+${t.0}%2C+Marburg", "$ks ${t.1}, Marburg") for t in typed])?
+        let pl_a = cc_ar(ar("Tuczno", "", "Kreis", "78-640"), "pl")
+        check_rows(base(), [st_row(97, "Szkolna", pl_a, "16.15", "53.19"), st_row(98, "Am Sandtorkai", pl_a, "16.16", "53.19"),
+            hs_row(99, "78", pl_a, "Szkolna", "16.1501", "53.1901"), hs_row(99, "5", pl_a, "Szkolna", "16.1501", "53.1901")],
+            [("Szkolna%2C+78-640+Tuczno", "&limit=1", "Szkolna, Tuczno"),
+            ("Tuczno+Am", "&limit=1&layer=street", "Am Sandtorkai, Tuczno"),
+            ("Szkolna+5%2C+78-640+Tuczno", "&limit=1", "Szkolna 5, Tuczno"),
+            ("Szkolna+5%2C+78-641+Tuczno", "&limit=1", "Szkolna 5, Tuczno")])?
+        let lw = base()
+        for t in [("48.700", "76530", "5", "8.24"), ("48.701", "76532", "7", "8.241"), ("48.800", "76534", "9", "8.24")]
+        { push_sh(mut lw, 92, "Langer Weg", t.2, ar("Tuczno", "", "Kreis", t.1), t.3, t.0, t.0) }
+        check_rows(lw, [], [("Langer+Weg+7,+76530+Tuczno", "&limit=1", "Langer Weg 7, Tuczno"),
+            ("Langer+Weg+9,+76530+Tuczno", "&limit=1", "Langer Weg, Tuczno"), ("Langer+Weg+9,+76530+Tuczno", "&layer=house", "")])?
+        check_rows(lw, [hs_row(94, "7a", ar("Tuczno", "", "Kreis", "76530"), "Langer Weg", "8.24", "48.7")],
+            [("Langer+Weg+7,+76530+Tuczno", "&limit=1", "Langer Weg 7, Tuczno"),
+            ("Langer+Weg+7,+76530+Tuczno", "&layer=house&limit=1", "Langer Weg 7, Tuczno")])?
+        let usa = cc_ar(ar("Marburg", "", "Marburg-Biedenkopf", "35043"), "us")
+        check_rq(base(), [hs_row(90, "1", usa, "Market Street", "8.78", "50.79")],
+            "&limit=1", [("One+Market+Street,+Marburg", "Market Street 1, Marburg")])?
+        let (cz1, brno) = (cc_ar(ar("Praha", "", "Praha", "54321"), "cz"), cc_ar(ar("Brno", "", "Brno", "12345"), "cz"))
+        check_rq(base(), [st_row(90, "Broad Elm", cz1, "14.4", "50.08"), hs_row(91, "7", cz1, "Broad Elm", "14.4", "50.0801"),
+            pl(92, "amenity", "cafe", "house", "0.0", "${jn("Broad")},${on_st(brno, "Elm 7")}", "16.6", "49.2")],
+            "&limit=1", [("Broad+Elm+7+12345", "Broad Elm 7, Praha")])?
+        let cz = cc_ar(ar("Praha", "", "Praha", "11000"), "cz")
+        let dl = with_rows(base(), [st_row(90, "Dlouhá", cz, "14.4", "50.08"),
+            hs_row(91, "727/39", cz, "Dlouhá", "14.4", "50.0801"), hs_row(92, "39 / 5", cz, "Dlouhá", "14.4", "50.0802")])
+        check_rq(dl, [], "&limit=1", [("Dlouh%C3%A1+39", "Dlouhá 727/39, Praha"), ("Dlouh%C3%A1+727", "Dlouhá 727/39, Praha"),
+            ("Dlouh%C3%A1+727/39", "Dlouhá 727/39, Praha"), ("Dlouh%C3%A1+5", "Dlouhá 39 / 5, Praha")])?
+        check_rq(dl, [hs_row(93, "5", cz, "Dlouhá", "14.4", "50.0803")], "&limit=1", [("Dlouh%C3%A1+5", "Dlouhá 5, Praha")])?
+        check_rows(base(), [hs_row(95, "8a", m, ks, "8.7710", "50.7785"), hs_row(96, "8b", m, ks, "8.7790", "50.7785")],
+            [("$kq%208", "&limit=1&lat=50.7785&lon=8.7710", "$ks 8a, Marburg"),
+            ("$kq%208", "&limit=1&lat=50.7785&lon=8.7790", "$ks 8b, Marburg")])?
+        let elm = with_rows(base(), [st_row(90, "Elmweg", m, "8.79", "50.79"), hs_row(91, "123", m, "Elmweg", "8.79", "50.7901")])
+        check_rq(elm, [], "&layer=house&match=name", [("Elmweg123", "Elmweg 123, Marburg")])?
+        elm.push(hs_row(93, "7", m, "Elmweg", "8.79", "50.7902"))
+        check_rows(elm, [], [("Elmweg7", "&layer=house&match=name", "Elmweg 7, Marburg"),
+            ("K%C3%B6nigsbergerstra%C3%9Fe6,+Marburg", "&layer=house&limit=1", "$ks 6, Marburg"),
+            ("${kq}6,+Marburg", "&layer=house&limit=1", "$ks 6, Marburg")])?
+        let p92 = pl(92, "tourism", "attraction", "other", "0.1", "${jn("123")},${bare(m)}", "8.80", "50.80")
+        check_rq(elm, [p92], "&layer=house&match=name", [("Elmweg123", "Elmweg 123, Marburg")])?
+        let is_a = cc_ar(ar("Reykjavík", "", "Reykjavík", "101"), "is")
+        let rv = with_rows(base(), [st_row(90, "Laugavegur", is_a, "-21.9", "64.14")])
+        for n in ["20", "30a", "101", "82 rosso"] { rv.push(hs_row(91, n, is_a, "Laugavegur", "-21.9", "64.1401")) }
+        let (rq, h1) = ("101+Reykjav%C3%ADk", "&layer=house&limit=1")
+        let brv = build_bytes(rv, "rv.geo")?; let _l6 = read_l(brv)?; let dbrv = mk_db(brv, _l6)
+        for c in [("$rq+Laugavegur+20", "20"), ("$rq+Laugavegur+30", "30a"), ("Laugavegur+101,+$rq", "101")]
+        { assert ask_db(dbrv, c.0, h1)? == "Laugavegur ${c.1}, Reykjavík" }
+        assert_all(dbrv, h1, "Laugavegur 82 rosso, Reykjavík", ["Laugavegur+$q" for q in ["82rosso", "82ROSSO", "82+Rosso"]])?
+        check_rq(rv, [st_row(95, "Main Steps", is_a, "-21.9", "64.14"), st_row(95, "Main Street", is_a, "-21.9", "64.14")],
+            "&limit=1", [("$rq+Laugavegur", "Laugavegur, Reykjavík"), ("Main+St", "Main Street, Reykjavík"),
+            ("Main+Ste", "Main Steps, Reykjavík")])?
+    }
+}
+
+test "American and Canadian addresses: directions, states, mail towns and flats" {
+    let o = "&layer=house&layer=street&limit=1"
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let ha = cc_ar(ar("Haymarket", "", "Prince William", "20169"), "us").replace("\"Hessen\",\"state:en\":\"Hesse\"", "\"VA\"")
+        let (d1, at) = (base(), 90u64)
+        for x in [("Admiral Baker Circle", "15402", "11.10"), ("South 93rd Street", "3601", "11.11"),
+            ("North 93rd Street", "3601", "11.13"), ("West Main Street", "12", "11.12")]
+        { push_sh(mut d1, at, x.0, x.1, ha, x.2, "47.39", "47.3901"); at += 2 }
+        let b1 = build_bytes(d1, "t1.geo")?; let _l7 = read_l(b1)?; let db1 = mk_db(b1, _l7)
+        assert_all(db1, o, "Admiral Baker Circle 15402, Haymarket", [
+            "15402+Admiral+Baker+Cir,+Haymarket,+VA+20169", "15402+Admiral+Baker+Circle,+Haymarket,+Virginia,+USA",
+            "15402+Admiral+Baker+Cir+20169", "15402+Admirral+Baker+Cir,+Haymarket"])?
+        for c in [("3601+S+93rd+St,+20169", "South 93rd Street 3601, Haymarket"),
+            ("12+W+Main+St,+Haymarket", "West Main Street 12, Haymarket"),
+            ("3601+N+93rd+St,+Haymarket,+VA", "North 93rd Street 3601, Haymarket")] { assert ask_db(db1, c.0, o)? == c.1 }
+        assert ask_db(db1, "West+Main+St,+Haymarket,+Virginia,+USA", "&match=name&limit=1")? == "West Main Street, Haymarket"
+        let (d2, at2) = (base(), 90u64)
+        for t in [("Louisville", "KY", "40202", "10.10"), ("Columbus", "IN", "47201", "10.30"), ("Columbus", "OH", "43085", "10.50"),
+            ("Oxford", "OH", "45056", "10.70"), ("Wakefield", "MA", "01880", "10.90")] {
+            let (a, imp) = (us_ar(t.0, t.1, t.2, "us"), if t.1 == "OH" { "0.6" } else { "0.4" })
+            d2.push(pl(at2, "place", "town", "city", imp, "${jn(t.0)},${bare(a)}", t.3, "47.39")); at2 += 1
+            if t.0 == "Louisville" {
+                for x in [("South 5th Street", "7"), ("South 2nd Street", "100"), ("North 5th Street", "100"),
+                    ("N Street", "1700"), ("Q Street", "1500")]
+                { push_sh(mut d2, at2, x.0, x.1, a, t.3, "47.3$at2", "47.3${at2}1"); at2 += 2 }
+            }
+            let st = if t.0 == "Oxford" { "High Street" } else if t.0 == "Wakefield" { "High Oxford Street" } else { continue }
+            d2.push(st_row(at2, st, a, t.3, "47.41"))
+            for n in [3u64, 10] { d2.push(hs_row(at2 + n, "$n", a, st, t.3, "47.4101")) }; at2 += 11
         }
-    }
-}
-
-test "a floor does not hide the house" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask_in(two_towns(), "Friedrichstr+100+3+Berlin", "&limit=1")? == "Friedrichstraße 100, Berlin"
-        assert ask_in(two_towns(), "Friedrichstr+100,+3.+OG,+10117+Berlin", "&limit=1")? == "Friedrichstraße 100, Berlin"
-    }
-}
-
-test "a whole name has no typos" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask("Hambrug", "&match=name")? == ""
-        assert ask("Hambrug", "")? == "Hamburg"
-    }
-}
-
-test "straße belongs to the word it was typed with" {
-    let berlin = capillary.fixture.area("Berlin", "", "", "14059").replace("\"street\":\"@\",", "")
-    let west = capillary.fixture.area("Fürth", "West", "", "90762").replace("\"street\":\"@\",", "")
-    let dump = capillary.fixture.header()
-    dump.push(named(1, "highway", "street", "0.05", "\"name\":\"Berlinstraße\"", west, "10.98", "49.47"))
-    dump.push(named(2, "highway", "street", "0.05", "\"name\":\"Weststraße\"", berlin, "13.3", "52.5"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } { assert ask_in(dump, "Weststra%C3%9Fe+Berlin", "&limit=1")? == "Weststraße, Berlin" }
-}
-
-test "a town mapped twice shows once" {
-    let hersfeld = "\"address\":{\"county\":\"Hersfeld-Rotenburg\"},\"postcode\":\"36251\",\"country_code\":\"de\""
-    let dump = capillary.fixture.header()
-    dump.push(capillary.fixture.place(1, "place", "municipality", "city", "0.52", "\"name\":{\"name\":\"Bad Hersfeld\"},$hersfeld", "9.70", "50.87"))
-    dump.push(capillary.fixture.place(2, "place", "town", "city", "0.52", "\"name\":{\"name\":\"Bad Hersfeld\"},$hersfeld", "9.74", "50.87"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } { assert ask_in(dump, "Bad+H", "")? == "Bad Hersfeld" }
-}
-
-test "which repeats are hidden does not depend on the order" {
-    let area = capillary.fixture.area("Möckern", "", "Jerichower Land", "39291").replace("\"street\":\"@\",", "")
-    let lats = ["50.000", "50.008", "50.016"]
-    let levels = ["0.6", "0.5", "0.4"]
-    for order in [[0u64, 1, 2], [0u64, 2, 1], [1u64, 0, 2], [1u64, 2, 0], [2u64, 0, 1], [2u64, 1, 0]] {
-        let dump = capillary.fixture.header()
-        for i in order { dump.push(named(i + 1, "highway", "street", levels[i], "\"name\":\"Dorfstraße\"", area, "11.8", lats[i])) }
-        provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } { assert ask_in(dump, "Dorfstra%C3%9Fe", "")? == "Dorfstraße, Möckern / Dorfstraße, Möckern" }
-    }
-}
-
-test "a street typed without a number can be answered with its houses" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask("K%C3%B6nigsberger%20Stra%C3%9Fe%2C%20Marburg", "&houses=1")? == "Königsberger Straße 6 a, Marburg / Königsberger Straße 6, Marburg / Königsberger Straße 6, Gladenbach"
-        // A number the street does not have is no reason to offer others.
-        assert ask("K%C3%B6nigsberger%20Stra%C3%9Fe%2099%2C%20Marburg", "&houses=1&limit=1")? == "Königsberger Straße, Marburg"
-    }
-}
-
-test "an island is found like a town and answers to the layer it is shown in" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        dump.push(capillary.fixture.place(50, "place", "island", "other", "0.3", "\"name\":{\"name\":\"Rügen\"},\"country_code\":\"de\"", "13.4", "54.4"))
-        dump.push(capillary.fixture.place(51, "shop", "bakery", "other", "0.4", "\"name\":{\"name\":\"Rügen\"},\"country_code\":\"de\"", "10.4", "51.4"))
-        assert ask_in(dump, "R%C3%BCgen", "&layer=other")? == "Rügen / Rügen"
-        assert ask_in(dump, "R%C3%BCgen", "&layer=city")? == ""
-    }
-}
-
-test "a house numbered in its village is found, but the village is shown once" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let village = capillary.fixture.area("Berg", "", "Marburg-Biedenkopf", "35999")
-        dump.push(capillary.fixture.place(60, "place", "village", "city", "0.3", "\"name\":{\"name\":\"Berg\"},\"country_code\":\"de\"", "8.9", "50.9"))
-        dump.push(capillary.fixture.place(61, "building", "yes", "house", "0.0", "\"housenumber\":\"47\",${village.replace("@", "Berg")}", "8.91", "50.9"))
-        assert ask_in(dump, "Berg", "")? == "Berg"
-        assert ask_in(dump, "Berg%2047", "")? == "Berg 47, Berg"
-    }
-}
-
-test "a missing or extra space does not hide a place" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask("Ham%20burg", "&match=name")? == "Hamburg"
-        assert ask("Neuestra%C3%9Fe%20Mar%20burg", "")? == "Neue Straße, Marburg"
-    }
-}
-
-test "a word that belongs to the house number" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let house = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("@", "Königsberger Straße")
-        dump.push(capillary.fixture.place(70, "building", "yes", "house", "0.0", "\"housenumber\":\"бл. 11\",$house", "8.7752", "50.7786"))
-        dump.push(capillary.fixture.place(71, "building", "yes", "house", "0.0", "\"housenumber\":\"82 bis\",$house", "8.7753", "50.7786"))
-        assert ask_in(dump, "K%C3%B6nigsberger%20Stra%C3%9Fe%20%D0%B1%D0%BB.%2011%2C%20Marburg", "&limit=1")? == "Königsberger Straße бл. 11, Marburg"
-        assert ask_in(dump, "K%C3%B6nigsberger%20Stra%C3%9Fe%2082%20bis%2C%20Marburg", "&limit=1")? == "Königsberger Straße 82 bis, Marburg"
-        assert ask_in(dump, "K%C3%B6nigsberger%20Stra%C3%9Fe%2082bis%2C%20Marburg", "&limit=1")? == "Königsberger Straße 82 bis, Marburg"
-        for number in ["50", "50 k-2", "11-а", "D44", "44", "bb", "6/A/1", "6/B/2"] {
-            dump.push(capillary.fixture.place(72, "building", "yes", "house", "0.0", "\"housenumber\":\"${number}\",$house", "8.7754", "50.7786"))
+        let b2 = build_bytes(d2, "t2.geo")?; let _l8 = read_l(b2)?; let db2 = mk_db(b2, _l8)
+        for c in [("100+S+5th+St,+Louisville,+KY", "South 5th Street, Louisville"), ("High+Street,+Oxford", "High Street, Oxford"),
+            ("100+N+5th+St,+Louisville,+KY", "North 5th Street 100, Louisville"), ("High+Street+Oxford", "High Street, Oxford"),
+            ("1700+N+Street,+Louisville", "N Street 1700, Louisville"), ("1500+N+St,+Louisville", "N Street, Louisville")]
+        { assert ask_db(db2, c.0, o)? == c.1 }
+        assert_all(db2, o, "High Street 10, Oxford",
+            ["Flat+3,+10+High+Street,+Oxford", "10+High+Street,+Flat+3,+Oxford", "10+High+St+Apt+4B,+Oxford"])?
+        assert ask_db(db2, "Columbus", "")? == "Columbus, Columbus / Columbus, Columbus"
+        assert_all(db2, "", "Columbus, Columbus", ["Columbus,+IN", "Columbus+IN", "Columbus,+Indiana", "Columbus,+IN+47201,+USA"])?
+        let (d3, at3) = (base(), 90u64)
+        let (dg, dl) = ("Downers Grove", "Drover Lane")
+        for t in [("Woodridge", "us", "IL", "60516", "$dl", "3072"), ("$dg", "us", "IL", "60515", "$dl", "5"),
+            ("$dg", "us", "IL", "60516", "Lane Place", "3"), ("Scott Township", "us", "IA", "50662", "18th Street", "12408"),
+            ("Oelwein", "us", "IA", "50662", "18th Street", "7"), ("Toronto", "ca", "ON", "M9P 1A1", "Anthia Drive", "130")] {
+            let a = us_ar(t.0, t.2, t.3, t.1)
+            d3.push(pl(at3, "place", "town", "city", "0.4", "${jn(t.0)},${bare(a)}", "10.$at3", "47.39"))
+            push_sh(mut d3, at3 + 1, t.4, t.5, a, "10.$at3", "47.391", "47.3911"); at3 += 3
         }
-        let typed: [(view str, view str); 6] = [
-            ("50+k-2", "50 k-2"), ("50", "50"), ("11-%D0%90", "11-а"), ("D44", "D44"), ("bb", "bb"), ("6/B/2", "6/B/2"),
-        ]
-        for t in typed {
-            assert ask_in(dump, "K%C3%B6nigsberger+Stra%C3%9Fe+${t.0}%2C+Marburg", "&limit=1")? == "Königsberger Straße ${t.1}, Marburg"
-        }
+        let b3 = build_bytes(d3, "t3.geo")?; let _l9 = read_l(b3)?; let db3 = mk_db(b3, _l9)
+        let (dgq, dlq) = ("Downers+Grove", "Drover+Lane")
+        assert_all(db3, o, "$dl 3072, Woodridge", ["3072+$dlq,+$dgq,+IL+60516", "$dlq+3072,+60516+$dgq"])?
+        assert_all(db3, o, "$dl, $dg", ["3072+$dlq,+$dgq", "3073+$dlq,+$dgq,+IL+60515"])?
+        assert_all(db3, o, "Anthia Drive 130, Toronto", ["130+Anthia+Drive,+Toronto,+ON+$p" for p in ["L4L+4T5", "M9P+1A1"]])?
+        assert ask_db(db3, "5+$dlq,+$dgq,+IL+60515", o)? == "$dl 5, $dg"
+        assert ask_db(db3, "12408+18th+Street,+Oelwein+50662", o)? == "18th Street 12408, Scott Township"
     }
 }
 
-test "a postcode is no house number, and an unfinished small word may begin a name" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let house = capillary.fixture.area("Tuczno", "", "Kreis", "78-640").replace("\"de\"", "\"pl\"").replace("@", "Szkolna")
-        let street = house.replace("\"street\":\"Szkolna\",", "")
-        dump.push(capillary.fixture.place(97, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Szkolna\"},$street", "16.15", "53.19"))
-        dump.push(capillary.fixture.place(98, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Am Sandtorkai\"},$street", "16.16", "53.19"))
-        for n in ["78", "5"] { dump.push(capillary.fixture.place(99, "building", "yes", "house", "0.0", "\"housenumber\":\"$n\",$house", "16.1501", "53.1901")) }
-        assert ask_in(dump, "Szkolna%2C+78-640+Tuczno", "&limit=1")? == "Szkolna, Tuczno"
-        assert ask_in(dump, "Szkolna+5%2C+78-640+Tuczno", "&limit=1")? == "Szkolna 5, Tuczno"
-        assert ask_in(dump, "Szkolna+5%2C+78-641+Tuczno", "&limit=1")? == "Szkolna 5, Tuczno"
-        assert ask_in(dump, "Tuczno+Am", "&limit=1&layer=street")? == "Am Sandtorkai, Tuczno"
-    }
-}
-
-test "a town that says its name twice" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        for t in [("Baden", "5300"), ("Baden-Baden", "76530")] {
-            let street = capillary.fixture.area(t.0, "", "Kreis", t.1).replace("\"street\":\"@\",", "")
-            dump.push(capillary.fixture.place(if t.1 == "5300" { 95 } else { 96 }, "highway", "residential", "street", "0.05",
-                "\"name\":{\"name\":\"Poststraße\"},$street", "8.24", if t.1 == "5300" { "47.4" } else { "48.7" }))
-        }
-        assert ask_in(dump, "Poststra%C3%9Fe+Baden-Baden", "&limit=1")? == "Poststraße, Baden-Baden"
-        assert ask_in(dump, "Poststra%C3%9Fe+Baden", "&limit=1")? == "Poststraße, Baden"
-    }
-}
-
-test "a street is found under the name its houses give it" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let street = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("\"street\":\"@\",", "")
-        let house = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("@", "Via Ada Negri")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Via A. Negri\"},$street", "8.79", "50.79"))
-        dump.push(capillary.fixture.place(91, "building", "yes", "house", "0.0", "\"housenumber\":\"40\",$house", "8.79", "50.7901"))
-        assert ask_in(dump, "Via+Ada+Negri+40", "&limit=1")? == "Via Ada Negri 40, Marburg"
-        assert ask_in(dump, "Via+A.+Negri+40", "&limit=1")? == "Via Ada Negri 40, Marburg"
-    }
-}
-
-test "typos are counted in letters, in every script" {
-    assert edits(std.bytes.of_str("бузллуджа"), std.bytes.of_str("бузлуджа"), 2) == 1
-    assert edits(std.bytes.of_str("средц"), std.bytes.of_str("средец"), 2) == 1
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        dump.push(capillary.fixture.place(80, "place", "town", "city", "0.4", "\"name\":{\"name\":\"Славяново\"},\"country_code\":\"bg\"", "24.8", "43.4"))
-        assert ask_in(dump, "%D0%A1%D0%BB%D0%B0%D0%B2%D0%BD%D0%BE%D0%B2%D0%BE", "")? == "Славяново"
-    }
-}
-
-test "a wrong postcode, a repeated word and words that belong elsewhere do not hide the house" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let right = "Königsberger Straße 6, Marburg"
-        assert ask("K%C3%B6nigsberger+Str+6,+35099+Marburg", "&limit=1")? == right
-        assert ask("K%C3%B6nigsberger+Str+6,+Marburg+Marburg", "&limit=1")? == right
-        assert ask("Buchladen+Xyzzy,+K%C3%B6nigsberger+Str+6,+35043+Marburg", "&limit=1")? == right
-        assert ask("K%C3%B6nigsberger+Str+6,+PF+123456,+35043+Marburg", "&limit=1")? == right
-        assert ask("K.+K%C3%B6nigsberger+Str+6/A,+Marburg", "&limit=1")? == "Königsberger Straße 6 a, Marburg"
-        assert ask("Buchladen,+K%C3%B6nigsberger+Str+6,+35099+Marburg", "&limit=1")? == right
-    }
-}
-
-test "an address with too much or wrong around it still leads to the street, else to its postcode or town" {
-    let dump = capillary.fixture.dump()
-    dump.push(capillary.fixture.place(90, "place", "town", "city", "0.5", "\"name\":{\"name\":\"Marburg\"},\"country_code\":\"de\"", "8.77", "50.80"))
-    dump.push(capillary.fixture.place(91, "place", "town", "city", "0.4", "\"name\":{\"name\":\"Gladenbach\"},\"country_code\":\"de\"", "8.58", "50.77"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let house: view str = "Königsberger Straße 6, Marburg"
-        for x in [
-            ("Zahnarztpraxis+Qwertz+und+Partner,+Hinterhaus+links,+K%C3%B6nigsberger+Str.+6,+35043+Marburg,+Hessen,+Deutschland", house),
-            ("K%C3%B6nigsberger+Str.+6,+35043+Marburg,+K%C3%B6nigsberger+Str.+6,+35043+Marburg", house),
-            ("K%C3%B6nigsberger+Str.+6,+Postfach+1234,+35043+Marburg", house),
-            // The street is there, but not in the town that was typed.
-            ("Neue+Str.+4,+35043+Gladenbach", "Neue Straße, Marburg"),
-            // There is no such street, and the word for street alone is none.
-            ("Qwertzgasse+12,+Marburg", "Marburg"), ("Qwertz+Stra%C3%9Fe+12,+Gladenbach", "Gladenbach"),
-        ] { assert ask_in(dump, x.0, "&limit=1")? == x.1 }
-        // A whole name is never cut.
-        assert ask_in(dump, "Qwertzgasse+Marburg", "&match=name")? == ""
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "m.geo")?
-        let d = std.sys.Fs.read("m.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        search(db, b"Qwertzgasse 12, 35075", Request { limit: 1 }, mut s)
-        assert s.hits.len() == 1 && s.hits[0].middle is .Some(_)
-        let out = std.bytes.Bytes.new()
-        capillary.reply.features(db, s.hits, 0, false, true, mut s.fetcher, mut out)
-        assert (out.to_str() ?? "").contains("\"osm_value\":\"postcode\"") && (out.to_str() ?? "").contains("35075") && (out.to_str() ?? "").contains("\"confidence\":0.")
-    }
-}
-
-test "a house number written as a word" {
-    let dump = capillary.fixture.dump()
-    let house = capillary.fixture.area("Marburg", "", "Marburg-Biedenkopf", "35043").replace("@", "Market Street").replace("\"de\"", "\"us\"")
-    dump.push(capillary.fixture.place(90, "building", "yes", "house", "0.0", "\"housenumber\":\"1\",$house", "8.78", "50.79"))
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        assert ask_in(dump, "One+Market+Street,+Marburg", "&limit=1")? == "Market Street 1, Marburg"
-    }
-}
-
-test "a street with the typed postcode shows the house on its next piece" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        for t in [("48.700", "76530", "5", "8.24"), ("48.701", "76532", "7", "8.241"), ("48.800", "76534", "9", "8.24")] {
-            let house = capillary.fixture.area("Tuczno", "", "Kreis", t.1).replace("@", "Langer Weg")
-            let street = house.replace("\"street\":\"Langer Weg\",", "")
-            dump.push(capillary.fixture.place(92, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Langer Weg\"},$street", t.3, t.0))
-            dump.push(capillary.fixture.place(93, "building", "yes", "house", "0.0", "\"housenumber\":\"${t.2}\",$house", t.3, t.0))
-        }
-        assert ask_in(dump, "Langer+Weg+7,+76530+Tuczno", "&limit=1")? == "Langer Weg 7, Tuczno"
-        // Eleven kilometres away it is another street.
-        assert ask_in(dump, "Langer+Weg+9,+76530+Tuczno", "&limit=1")? == "Langer Weg, Tuczno"
-        assert ask_in(dump, "Langer+Weg+9,+76530+Tuczno", "&layer=house")? == ""
-        // The very number on the next piece before a similar one here.
-        let house = capillary.fixture.area("Tuczno", "", "Kreis", "76530").replace("@", "Langer Weg")
-        dump.push(capillary.fixture.place(94, "building", "yes", "house", "0.0", "\"housenumber\":\"7a\",$house", "8.24", "48.7"))
-        assert ask_in(dump, "Langer+Weg+7,+76530+Tuczno", "&limit=1")? == "Langer Weg 7, Tuczno"
-        assert ask_in(dump, "Langer+Weg+7,+76530+Tuczno", "&layer=house&limit=1")? == "Langer Weg 7, Tuczno"
-    }
-}
-
-test "a search that takes too long ends and says so" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let path = "test.geo"
-        let _ = capillary.build.build_from_text(std.bytes.of_str(capillary.fixture.dump()), path)?
-        let d = std.sys.Fs.read(path)?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        search(db, b"Hamburg", Request {}, mut s)
-        assert s.hits.len() == 1 && !s.cut_short
-        search(db, b"Hamburg", Request { patience_ns: 0 }, mut s)
-        assert s.cut_short
-    }
-}
-
-test "houses offered for a street, and houses with one number, are those in the box" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        // The street is in the box, its houses are not.
-        assert ask("K%C3%B6nigsberger%20Stra%C3%9Fe", "&houses=1&bbox=8.77499,50.77799,8.77501,50.77801")? == "Königsberger Straße, Marburg"
-        assert ask("K%C3%B6nigsberger%20Stra%C3%9Fe", "&houses=1&bbox=8.7730,50.7779,8.77485,50.7786")? == ""
-        assert ask("K%C3%B6nigsberger%20Stra%C3%9Fe", "&houses=1&bbox=8.77485,50.7779,8.7755,50.77855")? == "Königsberger Straße 6 a, Marburg"
-        let dump = capillary.fixture.dump()
-        let house = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("@", "Königsberger Straße")
-        dump.push(capillary.fixture.place(95, "building", "yes", "house", "0.0", "\"housenumber\":\"6\",$house", "8.7790", "50.7785"))
-        assert ask_in(dump, "K%C3%B6nigsberger%20Stra%C3%9Fe%206", "&layer=house&bbox=8.7785,50.7779,8.7795,50.7786")? == "Königsberger Straße 6, Marburg"
-        // Only the house with a letter is in the box.
-        assert ask("K%C3%B6nigsberger%20Stra%C3%9Fe%206", "&layer=house&bbox=8.77485,50.7779,8.7755,50.77855")? == "Königsberger Straße 6 a, Marburg"
-        assert ask("K%C3%B6nigsberger%20Stra%C3%9Fe%2C%20Marburg", "&houses=1&layer=street&limit=1")? == "Königsberger Straße, Marburg"
-        assert ask("K%C3%B6nigsberger%20Stra%C3%9Fe%2C%20Marburg", "&houses=1&layer=house&limit=1")? == "Königsberger Straße 6 a, Marburg"
-        assert ask("K%C3%B6nigsberger%20Stra%C3%9Fe%2C%20Marburg", "&layer=house")? == ""
-        // The long dash.
-        assert ask("K%C3%B6nigsberger%20Stra%C3%9Fe%2012%E2%80%9314", "&layer=house&limit=1")? == "Königsberger Straße 12-14, Marburg"
-    }
-}
-
-test "a joined 'str.' may be a straat" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let street = capillary.fixture.area("Amsterdam", "", "Amsterdam", "1012").replace("\"street\":\"@\",", "")
-        let house = capillary.fixture.area("Amsterdam", "", "Amsterdam", "1012").replace("@", "Damstraat")
-        let dam = capillary.fixture.area("Amsterdam", "", "Amsterdam", "1012").replace("@", "Dam")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Damstraat\"},$street", "4.89", "52.37"))
-        dump.push(capillary.fixture.place(91, "building", "yes", "house", "0.0", "\"housenumber\":\"5\",$house", "4.89", "52.3701"))
-        dump.push(capillary.fixture.place(92, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Dam\"},$street", "4.88", "52.38"))
-        dump.push(capillary.fixture.place(93, "building", "yes", "house", "0.0", "\"housenumber\":\"5\",$dam", "4.88", "52.3801"))
-        assert ask_in(dump, "Damstr.+5,+Amsterdam", "&limit=1")? == "Damstraat 5, Amsterdam"
-        assert ask_in(dump, "Damstr.+5", "&limit=1")? == "Damstraat 5, Amsterdam"
-        assert ask_in(dump, "Damstr", "&limit=1")? == "Damstraat, Amsterdam"
-    }
-}
-
-test "a house keeps the old name of its street across a postcode border" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let one = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("\"street\":\"@\",", "")
-        let two = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35041").replace("\"street\":\"@\",", "")
-        let house = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35041").replace("@", "Mühlenpfad")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Parkweg\",\"old_name\":\"Mühlenpfad\"},$one", "8.790", "50.79"))
-        dump.push(capillary.fixture.place(91, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Parkweg\"},$two", "8.791", "50.79"))
-        dump.push(capillary.fixture.place(92, "building", "yes", "house", "0.0", "\"housenumber\":\"7\",$house", "8.7905", "50.7901"))
-        assert ask_in(dump, "M%C3%BChlenpfad+7", "&layer=house&limit=1")? == "Mühlenpfad 7, Marburg"
-        // The same where the postcode has no piece of the street at all, and another house comes first.
-        let three = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35039")
-        dump.push(capillary.fixture.place(93, "building", "yes", "house", "0.0", "\"housenumber\":\"1\",${three.replace("@", "Parkweg")}", "8.7911", "50.7901"))
-        dump.push(capillary.fixture.place(94, "building", "yes", "house", "0.0", "\"housenumber\":\"9\",${three.replace("@", "Mühlenpfad")}", "8.7901", "50.7901"))
-        assert ask_in(dump, "M%C3%BChlenpfad+9", "&layer=house&limit=1")? == "Mühlenpfad 9, Marburg"
-    }
-}
-
-test "a wrong postcode that exists elsewhere costs the same as one that does not" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let czech = capillary.fixture.area("Praha", "", "Praha", "54321").replace("\"de\"", "\"cz\"").replace("\"street\":\"@\",", "")
-        let house = capillary.fixture.area("Praha", "", "Praha", "54321").replace("\"de\"", "\"cz\"").replace("@", "Broad Elm")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Broad Elm\"},$czech", "14.4", "50.08"))
-        dump.push(capillary.fixture.place(91, "building", "yes", "house", "0.0", "\"housenumber\":\"7\",$house", "14.4", "50.0801"))
-        dump.push(capillary.fixture.place(92, "amenity", "cafe", "house", "0.0", "\"name\":{\"name\":\"Broad\"},${capillary.fixture.area("Brno", "", "Brno", "12345").replace("\"de\"", "\"cz\"").replace("@", "Elm 7")}", "16.6", "49.2"))
-        assert ask_in(dump, "Broad+Elm+7+12345", "&limit=1")? == "Broad Elm 7, Praha"
-    }
-}
-
-test "a Czech house is found by the number in its street" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let czech = capillary.fixture.area("Praha", "", "Praha", "11000").replace("\"de\"", "\"cz\"")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Dlouhá\"},${czech.replace("\"street\":\"@\",", "")}", "14.4", "50.08"))
-        dump.push(capillary.fixture.place(91, "building", "yes", "house", "0.0", "\"housenumber\":\"727/39\",${czech.replace("@", "Dlouhá")}", "14.4", "50.0801"))
-        dump.push(capillary.fixture.place(92, "building", "yes", "house", "0.0", "\"housenumber\":\"39 / 5\",${czech.replace("@", "Dlouhá")}", "14.4", "50.0802"))
-        assert ask_in(dump, "Dlouh%C3%A1+39", "&limit=1")? == "Dlouhá 727/39, Praha"
-        assert ask_in(dump, "Dlouh%C3%A1+727", "&limit=1")? == "Dlouhá 727/39, Praha"
-        assert ask_in(dump, "Dlouh%C3%A1+727/39", "&limit=1")? == "Dlouhá 727/39, Praha"
-        assert ask_in(dump, "Dlouh%C3%A1+5", "&limit=1")? == "Dlouhá 39 / 5, Praha"
-        dump.push(capillary.fixture.place(93, "building", "yes", "house", "0.0", "\"housenumber\":\"5\",${czech.replace("@", "Dlouhá")}", "14.4", "50.0803"))
-        assert ask_in(dump, "Dlouh%C3%A1+5", "&limit=1")? == "Dlouhá 5, Praha"
-    }
-}
-
-test "of two houses that fit equally the nearer one is meant" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let house = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("@", "Königsberger Straße")
-        dump.push(capillary.fixture.place(95, "building", "yes", "house", "0.0", "\"housenumber\":\"8a\",$house", "8.7710", "50.7785"))
-        dump.push(capillary.fixture.place(96, "building", "yes", "house", "0.0", "\"housenumber\":\"8b\",$house", "8.7790", "50.7785"))
-        assert ask_in(dump, "K%C3%B6nigsberger%20Stra%C3%9Fe%208", "&limit=1&lat=50.7785&lon=8.7710")? == "Königsberger Straße 8a, Marburg"
-        assert ask_in(dump, "K%C3%B6nigsberger%20Stra%C3%9Fe%208", "&limit=1&lat=50.7785&lon=8.7790")? == "Königsberger Straße 8b, Marburg"
-    }
-}
-
-test "a street whose name begins like its village is still a street" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let berg = capillary.fixture.area("Berg", "", "Marburg-Biedenkopf", "35999")
-        dump.push(capillary.fixture.place(60, "place", "village", "city", "0.3", "\"name\":{\"name\":\"Berg\"},\"country_code\":\"de\"", "8.9", "50.9"))
-        dump.push(capillary.fixture.place(61, "building", "yes", "house", "0.0", "\"housenumber\":\"4\",${berg.replace("@", "Bergstraße")}", "8.901", "50.9"))
-        assert ask_in(dump, "Bergstra%C3%9Fe", "&layer=street")? == "Bergstraße, Berg"
-        // And a house of the village is none of that street.
-        let street = berg.replace("\"street\":\"@\",", "")
-        dump.push(capillary.fixture.place(62, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Bergstraße\"},$street", "8.902", "50.9"))
-        dump.push(capillary.fixture.place(63, "building", "yes", "house", "0.0", "\"housenumber\":\"7\",${berg.replace("@", "Berg")}", "8.902", "50.9001"))
-        assert ask_in(dump, "Berg+7", "&layer=house&limit=1")? == "Berg 7, Berg"
-        assert ask_in(dump, "Bergstra%C3%9Fe+7", "&layer=house")? == ""
-    }
-}
-
-test "'Str' is the word for street before words that begin like it" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let marburg = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("\"street\":\"@\",", "")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Berliner Straße\"},$marburg", "8.79", "50.79"))
-        dump.push(capillary.fixture.place(91, "highway", "residential", "street", "0.15", "\"name\":{\"name\":\"Berliner Strauchweg\"},$marburg", "8.80", "50.80"))
-        assert ask_in(dump, "Berliner+Str", "&limit=1")? == "Berliner Straße, Marburg"
-        assert ask_in(dump, "Berliner+Strau", "&limit=1")? == "Berliner Strauchweg, Marburg"
-    }
-}
-
-test "a house joins a street only by its real name, and is found by its own spelling" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let area = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043")
-        let street = area.replace("\"street\":\"@\",", "")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Calle C\"},$street", "8.79", "50.79"))
-        dump.push(capillary.fixture.place(91, "building", "yes", "house", "0.0", "\"housenumber\":\"7\",${area.replace("@", "Calle G")}", "8.791", "50.79"))
-        assert ask_in(dump, "Calle+C+7", "&layer=house&match=name")? == ""
-        assert ask_in(dump, "Calle+G+7", "&layer=house&match=name")? == "Calle G 7, Marburg"
-        dump.push(capillary.fixture.place(92, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Rue Delacroix\"},$street", "8.80", "50.80"))
-        dump.push(capillary.fixture.place(93, "building", "yes", "house", "0.0", "\"housenumber\":\"8\",${area.replace("@", "Rue de la Croix")}", "8.80", "50.8001"))
-        assert ask_in(dump, "Rue+de+la+Croix+8", "&layer=house&match=name")? == "Rue de la Croix 8, Marburg"
-        assert ask_in(dump, "Rue+Delacroix+8", "&layer=house&match=name")? == "Rue de la Croix 8, Marburg"
-    }
-}
-
-test "a number typed without a space still finds the house" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let area = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Elmweg\"},${area.replace("\"street\":\"@\",", "")}", "8.79", "50.79"))
-        dump.push(capillary.fixture.place(91, "building", "yes", "house", "0.0", "\"housenumber\":\"123\",${area.replace("@", "Elmweg")}", "8.79", "50.7901"))
-        assert ask_in(dump, "Elmweg123", "&layer=house&match=name")? == "Elmweg 123, Marburg"
-        dump.push(capillary.fixture.place(93, "building", "yes", "house", "0.0", "\"housenumber\":\"7\",${area.replace("@", "Elmweg")}", "8.79", "50.7902"))
-        assert ask_in(dump, "Elmweg7", "&layer=house&match=name")? == "Elmweg 7, Marburg"
-        assert ask_in(dump, "K%C3%B6nigsbergerstra%C3%9Fe6,+Marburg", "&layer=house&limit=1")? == "Königsberger Straße 6, Marburg"
-        assert ask_in(dump, "K%C3%B6nigsberger%20Stra%C3%9Fe6,+Marburg", "&layer=house&limit=1")? == "Königsberger Straße 6, Marburg"
-        // The same with a place of that name.
-        dump.push(capillary.fixture.place(92, "tourism", "attraction", "other", "0.1", "\"name\":{\"name\":\"123\"},${area.replace("\"street\":\"@\",", "")}", "8.80", "50.80"))
-        assert ask_in(dump, "Elmweg123", "&layer=house&match=name")? == "Elmweg 123, Marburg"
-    }
-}
-
-test "near a point every house number counts, but nothing twice" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.header()
-        let area = capillary.fixture.area("Marburg", "", "Marburg-Biedenkopf", "35043").replace("@", "Elmweg")
-        // One building with two numbers, and one with two tags.
-        for number in ["121", "123"] { dump.push(capillary.fixture.place(90, "building", "yes", "house", "0.0", "\"housenumber\":\"$number\",$area", "8.79", "50.79")) }
-        for tag in ["cafe", "bar"] { dump.push(capillary.fixture.place(91, "amenity", tag, "house", "0.0", "\"name\":{\"name\":\"Eck\"},\"housenumber\":\"5\",$area", "8.7901", "50.79")) }
-        dump.push(capillary.fixture.place(91, "amenity", "cafe", "house", "0.0", "\"name\":{\"name\":\"Eck\"},\"housenumber\":\"7\",$area", "8.7902", "50.79"))
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
-        let d = std.sys.Fs.read("test.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let hits: Vec<Hit> = []
-        let fetcher = capillary.paging.Fetcher.new()
-        capillary.reverse.nearest(db, Point { lat: 507_900_000, lon: 87_900_000 }, 5, 0, mut fetcher, mut hits)
-        assert hits.len() == 4
-        assert hits[0].house != NONE && hits[1].house != NONE && hits[2].house == NONE && hits[3].house == NONE
-    }
-}
-
-test "a postcode before the town is not the house, and other forms of numbers and streets" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let is = capillary.fixture.area("Reykjavík", "", "Reykjavík", "101").replace("\"de\"", "\"is\"")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Laugavegur\"},${is.replace("\"street\":\"@\",", "")}", "-21.9", "64.14"))
-        for n in ["20", "30a", "101", "82 rosso"] { dump.push(capillary.fixture.place(91, "building", "yes", "house", "0.0", "\"housenumber\":\"$n\",${is.replace("@", "Laugavegur")}", "-21.9", "64.1401")) }
-        assert ask_in(dump, "101+Reykjav%C3%ADk+Laugavegur+20", "&layer=house&limit=1")? == "Laugavegur 20, Reykjavík"
-        assert ask_in(dump, "101+Reykjav%C3%ADk+Laugavegur", "&limit=1")? == "Laugavegur, Reykjavík"
-        assert ask_in(dump, "101+Reykjav%C3%ADk+Laugavegur+30", "&layer=house&limit=1")? == "Laugavegur 30a, Reykjavík"
-        assert ask_in(dump, "Laugavegur+101,+101+Reykjav%C3%ADk", "&layer=house&limit=1")? == "Laugavegur 101, Reykjavík"
-        for form in ["82rosso", "82ROSSO", "82+Rosso"] { assert ask_in(dump, "Laugavegur+$form", "&layer=house&limit=1")? == "Laugavegur 82 rosso, Reykjavík" }
-        for name in ["Main Steps", "Main Street"] { dump.push(capillary.fixture.place(95, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"$name\"},${is.replace("\"street\":\"@\",", "")}", "-21.9", "64.14")) }
-        assert ask_in(dump, "Main+St", "&limit=1")? == "Main Street, Reykjavík"
-        assert ask_in(dump, "Main+Ste", "&limit=1")? == "Main Steps, Reykjavík"
-    }
-}
-
-test "a piece of the street with houses is offered before a longer one without" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let one = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("\"street\":\"@\",", "")
-        let two = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35041")
-        dump.push(capillary.fixture.place(90, "highway", "primary", "street", "0.15", "\"name\":{\"name\":\"Parkweg\"},$one", "8.790", "50.79"))
-        dump.push(capillary.fixture.place(91, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Parkweg\"},${two.replace("\"street\":\"@\",", "")}", "8.791", "50.79"))
-        dump.push(capillary.fixture.place(92, "building", "yes", "house", "0.0", "\"housenumber\":\"7\",${two.replace("@", "Parkweg")}", "8.791", "50.7901"))
-        assert ask_in(dump, "Parkweg", "&layer=house&layer=street&houses=1&limit=1")? == "Parkweg 7, Marburg"
-        assert ask_in(dump, "Parkweg", "&layer=street&limit=1")? == "Parkweg, Marburg"
-    }
-}
-
-test "a long street behind a name does not hide the place" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let street = "Avenue du Général de Division Charles de Gaulle"
-        dump.push(capillary.fixture.place(90, "tourism", "attraction", "other", "0.0", "\"name\":{\"name\":\"Luna\"},${capillary.fixture.area("Metz", "", "Moselle", "57000").replace("@", street)}", "6.17", "49.1"))
-        assert ask_in(dump, "Luna+${street.replace(" ", "+")}", "&match=name")? == "Luna, Metz"
-    }
-}
-
-test "a wrong postcode without a town does not lead through every street with a common first word" {
-    let dump = capillary.fixture.dump()
-    let french = capillary.fixture.area("Tours", "", "Tours", "37000").replace("\"de\"", "\"fr\"")
-    let bare = french.replace("\"street\":\"@\",", "")
-    dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Rue Alleron\"},$bare", "0.69", "47.39"))
-    dump.push(capillary.fixture.place(91, "building", "yes", "house", "0.0", "\"housenumber\":\"7\",${french.replace("@", "Rue Alleron")}", "0.69", "47.3901"))
-    dump.push(capillary.fixture.place(92, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Rue Verdi\"},${bare.replace("37000", "37200")}", "0.71", "47.36"))
-    for i in 0..200 {
-        dump.push(capillary.fixture.place(100 + i, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Rue Q${1000 + i}x\"},$bare", "0.70", "47.38"))
-    }
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "rue.geo")?
-        let d = std.sys.Fs.read("rue.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        search(db, b"7 Rue Alleron 37200", capillary.params.read(b"q=x", capillary.params.Ask.Typing)?.request, mut s)
-        assert std.bytes.eq(db.string(db.house(s.hits[0].house).number), b"7")
-        assert s.looked_at < 100
-    }
-}
-
-test "American addresses: directions, endings, states, five digits, streets with a number for a name" {
-    let dump = capillary.fixture.dump()
-    let area = capillary.fixture.area("Haymarket", "", "Prince William", "20169").replace("\"de\"", "\"us\"").replace("\"Hessen\",\"state:en\":\"Hesse\"", "\"VA\"")
-    let bare = area.replace("\"street\":\"@\",", "")
-    let at = 90
-    for x in [("Admiral Baker Circle", "15402", "11.10"), ("South 93rd Street", "3601", "11.11"), ("North 93rd Street", "3601", "11.13"), ("West Main Street", "12", "11.12")] {
-        dump.push(capillary.fixture.place(at, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"${x.0}\"},$bare", x.2, "47.39"))
-        dump.push(capillary.fixture.place(at + 1, "building", "yes", "house", "0.0", "\"housenumber\":\"${x.1}\",${area.replace("@", "${x.0}")}", x.2, "47.3901"))
-        at += 2
-    }
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        for q in ["15402+Admiral+Baker+Cir,+Haymarket,+VA+20169", "15402+Admiral+Baker+Circle,+Haymarket,+Virginia,+USA", "15402+Admiral+Baker+Cir+20169", "15402+Admirral+Baker+Cir,+Haymarket"] {
-            assert ask_in(dump, q, "&layer=house&layer=street&limit=1")? == "Admiral Baker Circle 15402, Haymarket"
-        }
-        // Every word is known, so another street in Haymarket is no answer.
-        assert ask_in(dump, "West+Main+St,+Haymarket,+Virginia,+USA", "&match=name&limit=1")? == "West Main Street, Haymarket"
-        assert ask_in(dump, "3601+S+93rd+St,+20169", "&layer=house&layer=street&limit=1")? == "South 93rd Street 3601, Haymarket"
-        assert ask_in(dump, "3601+N+93rd+St,+Haymarket,+VA", "&layer=house&layer=street&limit=1")? == "North 93rd Street 3601, Haymarket"
-        assert ask_in(dump, "12+W+Main+St,+Haymarket", "&layer=house&layer=street&limit=1")? == "West Main Street 12, Haymarket"
-    }
-}
-
-test "directions, streets with a letter for a name, flats and state codes that are also small words" {
-    let dump = capillary.fixture.dump()
-    let at = 90
-    for t in [("Louisville", "KY", "40202", "10.10"), ("Columbus", "IN", "47201", "10.30"), ("Columbus", "OH", "43085", "10.50"), ("Oxford", "OH", "45056", "10.70"), ("Wakefield", "MA", "01880", "10.90")] {
-        let bare = capillary.fixture.area(t.0, "", "Some", t.2).replace("\"de\"", "\"us\"").replace("\"Hessen\",\"state:en\":\"Hesse\"", "\"${t.1}\"").replace("\"street\":\"@\",", "")
-        let standing = if t.1 == "OH" { "0.6" } else { "0.4" }
-        dump.push(capillary.fixture.place(at, "place", "town", "city", standing, "\"name\":{\"name\":\"${t.0}\"},$bare", t.3, "47.39"))
-        at += 1
-        for x in [("South 5th Street", "7"), ("South 2nd Street", "100"), ("North 5th Street", "100"), ("N Street", "1700"), ("Q Street", "1500")] {
-            if t.0 != "Louisville" { continue }
-            dump.push(capillary.fixture.place(at, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"${x.0}\"},$bare", t.3, "47.3${at}"))
-            dump.push(capillary.fixture.place(at + 1, "building", "yes", "house", "0.0", "\"housenumber\":\"${x.1}\",\"address\":{\"street\":\"${x.0}\",${bare.replace("\"address\":{", "")}", t.3, "47.3${at}1"))
-            at += 2
-        }
-        let street = if t.0 == "Oxford" { "High Street" } else if t.0 == "Wakefield" { "High Oxford Street" } else { continue }
-        dump.push(capillary.fixture.place(at, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"$street\"},$bare", t.3, "47.41"))
-        for n in [3u64, 10] { dump.push(capillary.fixture.place(at + n, "building", "yes", "house", "0.0", "\"housenumber\":\"$n\",\"address\":{\"street\":\"$street\",${bare.replace("\"address\":{", "")}", t.3, "47.4101")) }
-        at += 11
-    }
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        for x in [
-            // No house 100 there, but on two streets that look alike.
-            ("100+S+5th+St,+Louisville,+KY", "South 5th Street, Louisville"), ("100+N+5th+St,+Louisville,+KY", "North 5th Street 100, Louisville"),
-            ("1700+N+Street,+Louisville", "N Street 1700, Louisville"), ("1500+N+St,+Louisville", "N Street, Louisville"),
-            ("High+Street,+Oxford", "High Street, Oxford"), ("High+Street+Oxford", "High Street, Oxford"),
-            ("Flat+3,+10+High+Street,+Oxford", "High Street 10, Oxford"), ("10+High+Street,+Flat+3,+Oxford", "High Street 10, Oxford"), ("10+High+St+Apt+4B,+Oxford", "High Street 10, Oxford"),
-        ] { assert ask_in(dump, x.0, "&layer=house&layer=street&limit=1")? == x.1 }
-        // Only the one in Indiana fits.
-        assert ask_in(dump, "Columbus", "")? == "Columbus, Columbus / Columbus, Columbus"
-        for q in ["Columbus,+IN", "Columbus+IN", "Columbus,+Indiana", "Columbus,+IN+47201,+USA"] { assert ask_in(dump, q, "")? == "Columbus, Columbus" }
-    }
-}
-
-test "the town where the mail comes from, a wrong postcode with letters, and five digits before a postcode" {
-    let dump = capillary.fixture.dump()
-    let at = 90
-    // Town, land, state, postcode, street, house.
-    for t in [
-        ("Woodridge", "us", "IL", "60516", "Drover Lane", "3072"), ("Downers Grove", "us", "IL", "60515", "Drover Lane", "5"), ("Downers Grove", "us", "IL", "60516", "Lane Place", "3"),
-        ("Scott Township", "us", "IA", "50662", "18th Street", "12408"), ("Oelwein", "us", "IA", "50662", "18th Street", "7"), ("Toronto", "ca", "ON", "M9P 1A1", "Anthia Drive", "130"),
-    ] {
-        let bare = capillary.fixture.area(t.0, "", "Some", t.3).replace("\"de\"", "\"${t.1}\"").replace("\"Hessen\",\"state:en\":\"Hesse\"", "\"${t.2}\"").replace("\"street\":\"@\",", "")
-        dump.push(capillary.fixture.place(at, "place", "town", "city", "0.4", "\"name\":{\"name\":\"${t.0}\"},$bare", "10.$at", "47.39"))
-        dump.push(capillary.fixture.place(at + 1, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"${t.4}\"},$bare", "10.$at", "47.391"))
-        dump.push(capillary.fixture.place(at + 2, "building", "yes", "house", "0.0", "\"housenumber\":\"${t.5}\",\"address\":{\"street\":\"${t.4}\",${bare.replace("\"address\":{", "")}", "10.$at", "47.3911"))
-        at += 3
-    }
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        for x in [
-            ("3072+Drover+Lane,+Downers+Grove,+IL+60516", "Drover Lane 3072, Woodridge"), ("Drover+Lane+3072,+60516+Downers+Grove", "Drover Lane 3072, Woodridge"),
-            ("5+Drover+Lane,+Downers+Grove,+IL+60515", "Drover Lane 5, Downers Grove"),
-            // Without a postcode the town counts, and the house number is never what is wrong.
-            ("3072+Drover+Lane,+Downers+Grove", "Drover Lane, Downers Grove"), ("3073+Drover+Lane,+Downers+Grove,+IL+60515", "Drover Lane, Downers Grove"),
-            ("12408+18th+Street,+Oelwein+50662", "18th Street 12408, Scott Township"),
-            ("130+Anthia+Drive,+Toronto,+ON+L4L+4T5", "Anthia Drive 130, Toronto"), ("130+Anthia+Drive,+Toronto,+ON+M9P+1A1", "Anthia Drive 130, Toronto"),
-        ] { assert ask_in(dump, x.0, "&layer=house&layer=street&limit=1")? == x.1 }
-    }
-}
-
-test "near is also across the date line" {
+test "fallback, closest house, postcodes, patience, chains, trust and reuse" {
     assert capillary.geo.distance(0, 1_799_999_000, 0, -1_799_999_000) < 30.0
-}
-
-test "a missing house number points to the closest one, and a postcode has a middle and bounds" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let _ = capillary.build.build_from_text(std.bytes.of_str(capillary.fixture.dump()), "p.geo")?
-        let d = std.sys.Fs.read("p.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        for x in [("Königsberger Str. 11, Marburg", "12-14"), ("Königsberger Str. 99, Marburg", "12-14"), ("Königsberger Str. 1, Marburg", "3")] {
-            search(db, std.bytes.of_str(x.0), Request { limit: 1 }, mut s)
-            assert s.hits[0].house == NONE && std.bytes.eq(db.string(db.house(s.hits[0].closest).number), x.1)
+        let dm = build_bytes(with_rows(base(), [city_row(90, "town", "0.5", "Marburg", "de", "8.77", "50.80"),
+            city_row(91, "town", "0.4", "Gladenbach", "de", "8.58", "50.77")]), "m.geo")?; let _l10 = read_l(dm)?; let dbm = mk_db(dm, _l10)
+        let k = "K%C3%B6nigsberger+Str.+6"
+        assert_all(dbm, "&limit=1", "Königsberger Straße 6, Marburg",
+            ["Zahnarztpraxis+Qwertz+und+Partner,+Hinterhaus+links,+$k,+35043+Marburg,+Hessen,+Deutschland",
+            "$k,+35043+Marburg,+$k,+35043+Marburg", "$k,+Postfach+1234,+35043+Marburg"])?
+        for x in [("Neue+Str.+4,+35043+Gladenbach", "&limit=1", "Neue Straße, Marburg"),
+            ("Qwertzgasse+12,+Marburg", "&limit=1", "Marburg"), ("Qwertz+Stra%C3%9Fe+12,+Gladenbach", "&limit=1", "Gladenbach"),
+            ("Qwertzgasse+Marburg", "&match=name", "")] { assert ask_db(dbm, x.0, x.1)? == x.2 }
+        let (s, out) = (Searcher.new(), std.bytes.Bytes.new())
+        search(dbm, b"Qwertzgasse 12, 35075", Request { limit: 1 }, mut s); assert s.hits.len() == 1 && s.hits[0].middle is .Some(_)
+        capillary.reply.features(dbm, s.hits, 0, capillary.reply.Shape { sure: true }, mut s.fetcher, mut out); let txt = out.to_str() ?? ""
+        assert txt.contains("\"osm_value\":\"postcode\"") && txt.contains("35075") && txt.contains("\"confidence\":0.")
+        let dp = build_bytes(base(), "p.geo")?; let _l11 = read_l(dp)?; let dbp = mk_db(dp, _l11)
+        search(dbp, b"Hamburg", Request {}, mut s); assert s.hits.len() == 1 && !s.cut_short
+        search(dbp, b"Hamburg", Request { patience_ns: 0 }, mut s); assert s.cut_short
+        for x in [("11", "12-14"), ("99", "12-14"), ("1", "3")] {
+            search(dbp, std.bytes.of_str("Königsberger Str. ${x.0}, Marburg"), Request { limit: 1 }, mut s)
+            assert s.hits[0].house == NONE && std.bytes.eq(dbp.string(dbp.house(s.hits[0].closest).number), x.1)
         }
-        search(db, b"Koenigsberger Str. 6, Marburg", Request { limit: 1 }, mut s)
+        search(dbp, b"Koenigsberger Str. 6, Marburg", Request { limit: 1 }, mut s)
         assert s.hits[0].house != NONE && s.hits[0].closest == NONE
-        let de: u32 = 0x6465
-        let found = capillary.postcode.find(db, b"35043", de, mut s.fetcher)
-        assert found is .Some(_)
-        let .Some(area) = move found else { return }
+        let .Some(area) = capillary.postcode.find(dbp, b"35043", 0x6465, mut s.fetcher) else { assert false; return }
         assert area.bounds.west <= area.lon && area.lon <= area.bounds.east && area.entries > 1
         assert area.lat > 507_000_000 && area.lat < 508_000_000
-        assert capillary.postcode.find(db, b"99999", de, mut s.fetcher) is .None
-        assert capillary.postcode.find(db, b"35043", 0x646b, mut s.fetcher) is .None
+        for x in [(b"99999", 0x6465u32), (b"35043", 0x646bu32)] {
+            assert capillary.postcode.find(dbp, x.0, x.1, mut s.fetcher) is .None
+        }
+        let km = "${jn("Kaufmarkt")},\"address\":{},\"country_code\":\"de\""
+        let dc = build_bytes(with_rows(base(), [pl(x.0, "shop", "supermarket", "house", x.1, km, x.2, x.3) for x in [
+            (81u64, "0.45", "8.0", "49.0"), (82, "0.45", "8.2", "49.0"), (83, "0.45", "8.4", "49.0"),
+            (84, "0.0", "8.7667", "50.81")]]), "c.geo")?; let _l12 = read_l(dc)?; let dbc = mk_db(dc, _l12)
+        search(dbc, b"Kaufmarkt", Request { limit: 1, near: .Some(Point { lat: 508_000_000, lon: 87_600_000 }) }, mut s)
+        assert s.hits[0].place.lat == 508_100_000
+        let dw = build_bytes(with_rows(base(), [city_row(90, "town", "0.4", "Warburg", "de", "9.15", "51.49")]), "w2.geo")?
+        let _lw = read_l(dw)?; let (dbw, sure): (capillary.index.Db, Vec<u64>) = (mk_db(dw, _lw), [])
+        for town in ["Marburg", "Marburk", "Warburg"] {
+            let p = capillary.params.read(std.bytes.of_str("q=K%C3%B6nigsberger+Stra%C3%9Fe+6,+$town&layer=house"),
+                capillary.params.Ask.Address)?; let sw = Searcher.new()
+            search(dbw, p.query, p.request, mut sw); assert sw.hits.len() > 0; sure.push(capillary.trust.percent(sw.hits[0]))
+        }
+        assert sure[0] >= sure[1] && sure[1] > sure[2] && sure[2] < 70
+        let ch = "${jn("Café Hamburg")},${bare(ar("Hamburg", "", "", "20095"))}"
+        let dr = build_bytes(with_rows(base(), [pl(90, "amenity", "cafe", "house", "0.1", ch, "10.0", "53.55")]), "r.geo")?
+        let _lr = read_l(dr)?; let (dbr, sr) = (mk_db(dr, _lr), Searcher.new())
+        search(dbr, b"Hamburg", Request {}, mut sr); assert sr.hits.len() == 2; let second = sr.hits[1].doc
+        search(dbr, b"Hamburg Nonesuch", Request {}, mut sr); search(dbr, b"Hamburg", Request {}, mut sr)
+        assert sr.hits.len() == 2 && sr.hits[1].doc == second
     }
 }
 
 test "a missing number between two known ones is estimated, and nothing else" {
-    let dump = capillary.fixture.header()
-    let id: u64 = 100
-    // A street from west to east in three towns: one that is mapped well, one with a gap, one with two houses of one number far apart.
-    for x in [
-        ("Marburg", "35043", "2", "8.7700"), ("Marburg", "35043", "3", "8.7701"), ("Marburg", "35043", "6 a", "8.7750"), ("Marburg", "35043", "8", "8.7706"),
-        ("Marburg", "35043", "9", "8.7707"), ("Kassel", "34117", "2", "9.4900"), ("Kassel", "34117", "14", "9.4910"), ("Fulda", "36037", "2", "9.6700"),
-        ("Fulda", "36037", "2", "9.6730"), ("Fulda", "36037", "6", "9.6710"),
-    ] {
-        id += 1
-        let area = capillary.fixture.area(x.0, "", x.0, x.1).replace("@", "Am Hang")
-        dump.push(capillary.fixture.place(id, "building", "yes", "house", "0.0", "\"housenumber\":\"${x.2}\",$area", x.3, "50.8"))
-    }
+    let (dump, id) = (hdr(), 100u64)
+    for x in [("Marburg", "35043", "2", "8.7700"), ("Marburg", "35043", "3", "8.7701"), ("Marburg", "35043", "6 a", "8.7750"),
+        ("Marburg", "35043", "8", "8.7706"), ("Marburg", "35043", "9", "8.7707"), ("Kassel", "34117", "2", "9.4900"),
+        ("Kassel", "34117", "14", "9.4910"), ("Fulda", "36037", "2", "9.6700"), ("Fulda", "36037", "2", "9.6730"),
+        ("Fulda", "36037", "6", "9.6710")] { id += 1; dump.push(hs_row(id, x.2, ar(x.0, "", x.0, x.1), "Am Hang", x.3, "50.8")) }
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "e.geo")?
-        let d = std.sys.Fs.read("e.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        // Between 2 and 8, a third of the way; 5 and 7 lie between 3 and 9.
+        let d = build_bytes(dump, "e.geo")?; let _le = read_l(d)?; let (db, s) = (mk_db(d, _le), Searcher.new())
         for x in [("4", 87_702_000i32), ("5", 87_703_000), ("7", 87_705_000)] {
             search(db, std.bytes.of_str("Am Hang ${x.0}, Marburg"), Request { limit: 1 }, mut s)
-            assert s.hits[0].house == NONE && s.hits[0].closest != NONE
-            assert s.hits[0].estimate is .Some(_)
-            let .Some(e) = s.hits[0].estimate else { return }
-            assert e.at.lat == 508_000_000 && e.at.lon - x.1 < 20 && x.1 - e.at.lon < 20
+            let .Some(e) = s.hits[0].estimate else { assert false; return }
+            assert s.hits[0].house == NONE && s.hits[0].closest != NONE && e.at.lat == 508_000_000 && (e.at.lon - x.1).abs() < 20
         }
-        let out = std.bytes.Bytes.new()
-        capillary.reply.features(db, s.hits, 0, false, false, mut s.fetcher, mut out)
-        let text = out.to_str() ?? ""
-        assert text.contains("\"type\":\"house\",\"housenumber\":\"7\",\"estimated\":true,\"street\":\"Am Hang\"") && !text.contains("osm_id") && !text.contains("confidence") && !text.contains("closest")
-        // Whoever wants only houses gets it, and whoever wants only streets gets the street.
+        let out = std.bytes.Bytes.new(); capillary.reply.features(db, s.hits, 0, capillary.reply.Shape {}, mut s.fetcher, mut out)
+        let txt = out.to_str() ?? ""
+        assert txt.contains("\"type\":\"house\",\"housenumber\":\"7\",\"estimated\":true,\"street\":\"Am Hang\"")
+        for no in ["osm_id", "confidence", "closest"] { assert !txt.contains(no) }
         for houses in [true, false] {
             let kind = if houses { capillary.dump.KIND_HOUSE } else { capillary.dump.KIND_STREET }
             search(db, b"Am Hang 7, Marburg", Request { limit: 1, kinds: 1u32 << kind.to_u32() }, mut s)
@@ -930,290 +459,489 @@ test "a missing number between two known ones is estimated, and nothing else" {
         }
         search(db, b"Am Hang 40, Marburg", Request { limit: 1, kinds: 1u32 << capillary.dump.KIND_HOUSE.to_u32() }, mut s)
         assert s.hits.is_empty()
-        // Before the first, after the last, with a letter, 12 numbers apart, and next to a number that is in two places.
         for x in ["1, Marburg", "10, Marburg", "40, Marburg", "4 b, Marburg", "8, Kassel", "4, Fulda"] {
             search(db, std.bytes.of_str("Am Hang $x"), Request { limit: 1 }, mut s)
             assert s.hits[0].house == NONE && s.hits[0].estimate is .None
         }
-        search(db, b"Am Hang 8, Marburg", Request { limit: 1 }, mut s)
-        assert s.hits[0].house != NONE && s.hits[0].estimate is .None
+        search(db, b"Am Hang 8, Marburg", Request { limit: 1 }, mut s); assert s.hits[0].house != NONE && s.hits[0].estimate is .None
     }
 }
 
-test "every way to go through the index finds the same" {
-    let dump = capillary.fixture.dump()
-    let id: u64 = 1000
-    let towns = [("Marburg", "35043", "de"), ("Neustadt", "35279", "de"), ("Ulmen", "56766", "de"), ("Neu Ulm", "54321", "cz"), ("Ulm", "12345", "cz")]
-    let streets = ["Neue Straße", "Ulmer Straße", "Am Markt", "Marburger Weg", "Neustadt", "Alte Ulmer Straße"]
-    // Enough for lists of several blocks.
-    for t in 0..5 {
-        for i in 0..60 {
-            let area = capillary.fixture.area(towns[t].0, "Ort $i", "Kreis ${i % 7}", towns[t].1).replace("\"de\"", "\"${towns[t].2}\"").replace("@", streets[(i + t) % 6])
-            id += 1
-            dump.push(capillary.fixture.place(id, "building", "yes", "house", "0.0", "\"housenumber\":\"${1 + i % 9}\",$area", "${8 + t}.${100 + i}", "50.${100 + i}"))
-            id += 1
-            dump.push(capillary.fixture.place(id, "shop", "yes", "house", "0.0", "\"name\":{\"name\":\"${streets[i % 6]} $t\"},$area", "${8 + t}.${200 + i}", "50.${200 + i}"))
-        }
-    }
-    // The last entry of all, so it is in the last block of every list.
-    let end = capillary.fixture.area("Zz", "", "Zz", "99999").replace("\"de\"", "\"cz\"").replace("Hessen", "Zz").replace("\"street\":\"@\",", "")
-    dump.push(capillary.fixture.place(9000, "highway", "residential", "street", "0.5", "\"name\":{\"name\":\"Zuletzt Straße\"},$end", "17.5", "50.5"))
+test "reverse search: far north, pole and house deduplication" {
+    let (no, area) = ("\"country_code\":\"no\"", on_st(ar("Marburg", "", "Marburg-Biedenkopf", "35043"), "Elmweg"))
+    let north = with_rows(hdr(), [named(1, "amenity", "house", "0.0", n1("East"), no, "19.018", "69.6"),
+        named(2, "amenity", "house", "0.0", n1("North"), no, "19.0", "69.6081")])
+    let dup = with_rows(hdr(), [pl(r.0, r.1, r.2, "house", "0.0", "${r.3},$area", r.4, "50.79") for r in [
+        (90u64, "building", "yes", "\"housenumber\":\"121\"", "8.79"), (90, "building", "yes", "\"housenumber\":\"123\"", "8.79"),
+        (91, "amenity", "cafe", "${jn("Eck")},\"housenumber\":\"5\"", "8.7901"),
+        (91, "amenity", "bar", "${jn("Eck")},\"housenumber\":\"5\"", "8.7901"),
+        (91, "amenity", "cafe", "${jn("Eck")},\"housenumber\":\"7\"", "8.7902")]])
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "w.geo")?
-        let d = std.sys.Fs.read("w.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        let full = Searcher.new()
-        let cz: u32 = 0x637a
+        let dn = build_bytes(north, "north.geo")?; let _l13 = read_l(dn)?; let dbn = mk_db(dn, _l13); let hn = rev_hits(dbn, 696_000_000, 190_000_000, 5)
+        assert hn.len() == 2 && std.bytes.eq(capillary.index.display_name(dbn, dbn.doc(hn[0].doc).names, 0), b"East")
+        assert rev_hits(dbn, 900_000_000, 1_800_000_000, 5).is_empty()
+        let dd = build_bytes(dup, "dup.geo")?; let _ldd = read_l(dd)?; let hd = rev_hits(mk_db(dd, _ldd), 507_900_000, 87_900_000, 5)
+        assert hd.len() == 4 && hd[0].house != NONE && hd[1].house != NONE && hd[2].house == NONE && hd[3].house == NONE
+    }
+}
+
+test "every way to go through the index finds the same, and wrong postcode stays bounded" {
+    let (dump, id) = (base(), 1000u64)
+    let towns = [("Marburg", "35043", "de"), ("Neustadt", "35279", "de"), ("Ulmen", "56766", "de"),
+        ("Neu Ulm", "54321", "cz"), ("Ulm", "12345", "cz")]
+    let streets = ["Neue Straße", "Ulmer Straße", "Am Markt", "Marburger Weg", "Neustadt", "Alte Ulmer Straße"]
+    for t in 0..5 { for i in 0..60 {
+        let a = on_st(cc_ar(ar(towns[t].0, "Ort $i", "Kreis ${i % 7}", towns[t].1), towns[t].2), streets[(i + t) % 6])
+        let (lon, lat, lon2, lat2) = ("${8 + t}.${100 + i}", "50.${100 + i}", "${8 + t}.${200 + i}", "50.${200 + i}")
+        id += 1; dump.push(pl(id, "building", "yes", "house", "0.0", "\"housenumber\":\"${1 + i % 9}\",$a", lon, lat))
+        id += 1; dump.push(pl(id, "shop", "yes", "house", "0.0", "${jn("${streets[i % 6]} $t")},$a", lon2, lat2))
+    } }
+    let end = bare(cc_ar(ar("Zz", "", "Zz", "99999"), "cz").replace("Hessen", "Zz"))
+    dump.push(pl(9000, "highway", "residential", "street", "0.5", "${jn("Zuletzt Straße")},$end", "17.5", "50.5"))
+    let fr = cc_ar(ar("Tours", "", "Tours", "37000"), "fr")
+    let tours = with_rows(base(), [st_row(90, "Rue Alleron", fr, "0.69", "47.39"),
+        hs_row(91, "7", fr, "Rue Alleron", "0.69", "47.3901"), st_row(92, "Rue Verdi", fr.replace("37000", "37200"), "0.71", "47.36")])
+    for i in 0..200 { tours.push(st_row(100 + i, "Rue Q${1000 + i}x", fr, "0.70", "47.38")) }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let d = build_bytes(dump, "w.geo")?; let _lw2 = read_l(d)?; let (db, s, full) = (mk_db(d, _lw2), Searcher.new(), Searcher.new())
         search(db, b"Zuletzt Strasse", Request { limit: 1 }, mut s)
-        assert s.hits.len() == 1
-        let last = s.hits[0].doc
-        assert last.to_u64() + 1 == db.l.docs
-        search(db, b"Strasse ", Request { limit: 1, countries: [cz] }, mut s)
-        assert s.hits[0].doc == last
-        for q in [
-            "Neue Straße 3 Ulm", "Neue Straße Neustadt", "Ulmer Straße 4, 12345 Ulm", "Ulmer Straße 4, 54321 Ulm", "Am Markt 5, 12345 Neu Ulm", "Marburger Weg 2 N", "Marburger Weg 2 Ulm",
-            "Alte Straße U", "Neustadt Ulm", "Neue Strase 3 Ulmen", "Am Markt 77 Marburg", "Neustadt 3, 99999 Ulm", "Ulm Neue", "Straße 3",
-        ] {
+        assert s.hits.len() == 1 && s.hits[0].doc.to_u64() + 1 == db.l.docs; let last = s.hits[0].doc
+        search(db, b"Strasse ", Request { limit: 1, countries: [0x637a] }, mut s); assert s.hits[0].doc == last
+        for q in ["Neue Straße 3 Ulm", "Neue Straße Neustadt", "Ulmer Straße 4, 12345 Ulm", "Ulmer Straße 4, 54321 Ulm",
+            "Am Markt 5, 12345 Neu Ulm", "Marburger Weg 2 N", "Marburger Weg 2 Ulm", "Alte Straße U", "Neustadt Ulm",
+            "Neue Strase 3 Ulmen", "Am Markt 77 Marburg", "Neustadt 3, 99999 Ulm", "Ulm Neue", "Straße 3"] {
             search(db, std.bytes.of_str(q), Request { limit: 5, full_scan: true }, mut full)
             for first_try in [0u64, 5, 2_000] {
                 search(db, std.bytes.of_str(q), Request { limit: 5, first_try }, mut s)
-                assert s.hits.len() == full.hits.len() && !s.cut_short
-                for i in 0..s.hits.len() { assert s.hits[i].score == full.hits[i].score }
+                assert !s.cut_short && [h.score for h in s.hits] == [h.score for h in full.hits]
             }
         }
-    }
-}
-
-test "the next branch of a chain comes before a famous one far away" {
-    let dump = capillary.fixture.dump()
-    for x in [("81", "0.45", "8.0", "49.0"), ("82", "0.45", "8.2", "49.0"), ("83", "0.45", "8.4", "49.0"), ("84", "0.0", "8.7667", "50.81")] {
-        dump.push(capillary.fixture.place(std.num.parse_u64(x.0)?, "shop", "supermarket", "house", x.1, "\"name\":{\"name\":\"Kaufmarkt\"},\"address\":{},\"country_code\":\"de\"", x.2, x.3))
-    }
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "c.geo")?
-        let d = std.sys.Fs.read("c.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        search(db, b"Kaufmarkt", Request { limit: 1, near: .Some(Point { lat: 508_000_000, lon: 87_600_000 }) }, mut s)
-        assert s.hits[0].place.lat == 508_100_000
+        let dt = build_bytes(tours, "rue.geo")?; let _l14 = read_l(dt)?; let dbt = mk_db(dt, _l14)
+        search(dbt, b"7 Rue Alleron 37200", capillary.params.read(b"q=x", capillary.params.Ask.Typing)?.request, mut s)
+        assert std.bytes.eq(dbt.string(dbt.house(s.hits[0].house).number), b"7") && s.looked_at < 100
     }
 }
 
 test "the register's name of a town finds its houses, and none of the next town" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let street = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043").replace("\"street\":\"@\",", "")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"121 Street NW\"},$street", "8.79", "50.79"))
-        // Three of the 60 addresses here have a town that the map does not know, and one has a wrong one.
-        let lines = ""
-        for i in 0..60 { lines.push("50.7785\t8.77${10 + i}\t${100 + i}\tKönigsberger Straße\t35043\t${if i < 56 { "Marburg" } else if i < 59 { "Poststadt" } else { "Irrtum" }}\t\n") }
+        let (dump, lines) = (with_rows(base(), [st_row(90, "121 Street NW", mar("35043"), "8.79", "50.79")]), "")
+        for i in 0..60 {
+            let town = if i < 56 { "Marburg" } else if i < 59 { "Poststadt" } else { "Irrtum" }
+            lines.push("50.7785\t8.77${10 + i}\t${100 + i}\tKönigsberger Straße\t35043\t$town\t\n")
+        }
         lines.push("50.7900\t8.7900\t7\t121 Street Northwest\t35043\tMarburg\t\n")
-        std.sys.Fs.make_dir_all("addresses")?
-        std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t61\n"))?
+        std.sys.Fs.make_dir_all("addresses")?; std.sys.Fs.write("addresses/de.tsv", std.bytes.of_str("${lines}end\t61\n"))?
         std.sys.Fs.write("addresses/counts", std.bytes.of_str("de\t61\n"))?
         let _ = capillary.build.build_with_addresses(std.bytes.of_str(dump), "test.geo", "addresses")?
-        let only = "&layer=house&match=name&limit=1"
-        assert ask_index("K%C3%B6nigsberger+Stra%C3%9Fe+102+Poststadt", only)? == "Königsberger Straße 102, Marburg"
-        assert ask_index("K%C3%B6nigsberger+Stra%C3%9Fe+102+Marburg", only)? == "Königsberger Straße 102, Marburg"
-        assert ask_index("K%C3%B6nigsberger+Stra%C3%9Fe+102+Irrtum", only)? == ""
-        // The register writes "Northwest" and the map "NW". It is one street.
-        assert ask_index("121+Street+NW+7", only)? == "121 Street NW 7, Marburg"
-        assert ask_index("121+Street", "&layer=street")? == "121 Street NW, Marburg"
+        let d = std.sys.Fs.read("test.geo")?; let _l15 = read_l(d)?; let db = mk_db(d, _l15)
+        let (only, k): (view str, view str) = ("&layer=house&match=name&limit=1", "K%C3%B6nigsberger+Stra%C3%9Fe")
+        for c in [("$k+102+Poststadt", only, "Königsberger Straße 102, Marburg"), ("$k+102+Irrtum", only, ""),
+            ("$k+102+Marburg", only, "Königsberger Straße 102, Marburg"), ("121+Street+NW+7", only, "121 Street NW 7, Marburg"),
+            ("121+Street", "&layer=street", "121 Street NW, Marburg")] { assert ask_db(db, c.0, c.1)? == c.2 }
     }
 }
 
-test "a town that is spelled nearly like the one that was typed is less sure" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        dump.push(capillary.fixture.place(90, "place", "town", "city", "0.4", "\"name\":{\"name\":\"Warburg\"},\"country_code\":\"de\"", "9.15", "51.49"))
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
-        let d = std.sys.Fs.read("test.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let sure: Vec<u64> = []
-        // "Marburk" exists nowhere, "Warburg" does.
-        for town in ["Marburg", "Marburk", "Warburg"] {
-            let p = capillary.params.read(std.bytes.of_str("q=K%C3%B6nigsberger+Stra%C3%9Fe+6,+$town&layer=house"), capillary.params.Ask.Address)?
-            let s = Searcher.new()
-            search(db, p.query, p.request, mut s)
-            assert s.hits.len() > 0
-            sure.push(capillary.trust.percent(s.hits[0]))
-        }
-        assert sure[0] >= sure[1] && sure[1] > sure[2] && sure[2] < 70
-    }
-}
-
-test "the word for street may be missing on the map" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let area = capillary.fixture.area("Marburg", "Cappel", "Marburg-Biedenkopf", "35043")
-        dump.push(capillary.fixture.place(90, "highway", "residential", "street", "0.05", "\"name\":{\"name\":\"Rukki\"},${area.replace("\"street\":\"@\",", "")}", "8.79", "50.79"))
-        dump.push(capillary.fixture.place(91, "building", "yes", "house", "0.0", "\"housenumber\":\"4\",${area.replace("@", "Rukki")}", "8.79", "50.7901"))
-        let whole = "&layer=house&limit=1"
-        for typed in ["Rukki+t%C3%A4nav+4,+Marburg", "Rukki+tn+4,+Marburg", "Rukki+ulice+4,+Marburg"] { assert ask_in(dump, typed, whole)? == "Rukki 4, Marburg" }
-    }
-}
-
-test "discarding part of a street in one search does not hide places in the next" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let city = capillary.fixture.area("Hamburg", "", "", "20095").replace("\"street\":\"@\",", "")
-        dump.push(capillary.fixture.place(90, "amenity", "cafe", "house", "0.1", "\"name\":{\"name\":\"Café Hamburg\"},$city", "10.0", "53.55"))
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
-        let d = std.sys.Fs.read("test.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        search(db, b"Hamburg", Request {}, mut s)
-        assert s.hits.len() == 2
-        let second = s.hits[1].doc
-        search(db, b"Hamburg Nonesuch", Request {}, mut s)
-        search(db, b"Hamburg", Request {}, mut s)
-        assert s.hits.len() == 2
-        assert s.hits[1].doc == second
-    }
-}
-
-test "area membership keeps adjacent bits across 64-entry and 4096-entry boundaries" {
-    let bits = BitSet.new()
-    bits.reset(10_000)
-    bits.mark_range(0, 1)
-    bits.mark_range(63, 193)
-    bits.mark_range(194, 194)
-    bits.mark_range(255, 256)
-    bits.mark_range(4090, 8200)
-    assert bits.has(0) && !bits.has(1) && !bits.has(62) && bits.has(63)
-    assert bits.has(128) && bits.has(192) && !bits.has(193) && !bits.has(194)
-    assert !bits.has(254) && bits.has(255) && !bits.has(256)
-    assert !bits.has(4089) && bits.has(4090) && bits.has(4096) && bits.has(8191) && bits.has(8199) && !bits.has(8200)
-    // Middle full 1024-doc chunks (4096..8192 = chunks 4..8) use CHUNK_FULL sentinel (0 extra chunk memory).
-    assert bits.dir[4] == CHUNK_FULL && bits.dir[7] == CHUNK_FULL
-    bits.reset(10_000)
+test "bitsets, prefixes, long addresses, split postcodes, compound and number lists" {
+    let bits = BitSet.new(); bits.reset(10_000)
+    for r in [(0u32, 1u32), (63, 193), (194, 194), (255, 256), (4090, 8200)] { bits.mark_range(r.0, r.1) }
+    for id in [0u64, 63, 128, 192, 255, 4090, 4096, 8191, 8199] { assert bits.has(id) }
+    for id in [1u64, 62, 193, 194, 254, 256, 4089, 8200] { assert !bits.has(id) }
+    assert bits.dir[4] == CHUNK_FULL && bits.dir[7] == CHUNK_FULL; bits.reset(10_000)
     assert !bits.has(0) && !bits.has(4096) && !bits.has(8199)
-}
-
-test "a prefix may match an entry through its name, its street or its town" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
-        let d = std.sys.Fs.read("test.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        search(db, b"Cafe", Request {}, mut s)
-        let cafe = s.hits[0].doc.to_u64()
-        for query in ["Caf", "Königsber", "Marbur", "Hambur"] {
-            s.tokens.clear()
-            let text = std.bytes.of_str(query)
-            capillary.text.tokenize(text, mut s.tokens)
-            read_words(db, text, true, mut s)
-            mark_matches(db, Request {}, s.words[0], true, true, mut s)
-            assert s.matches.has(cafe) == (query != "Hambur")
-            mark_matches(db, Request {}, s.words[0], true, false, mut s)
-            assert s.matches.has(cafe) == (query == "Caf")
+        let d = build_bytes(base(), "test.geo")?; let _lt = read_l(d)?; let (db, s) = (mk_db(d, _lt), Searcher.new())
+        search(db, b"Cafe", Request {}, mut s); let cafe = s.hits[0].doc.to_u64()
+        for q in ["Caf", "Königsber", "Marbur", "Hambur"] {
+            parse_words(db, q, true, mut s)
+            mark_matches(db, Request {}, s.words[0], MatchScope { names: true, around: true }, mut s); assert s.matches.has(cafe) == (q != "Hambur")
+            mark_matches(db, Request {}, s.words[0], MatchScope { names: true, around: false }, mut s); assert s.matches.has(cafe) == (q == "Caf")
         }
-    }
-}
-
-test "number lists cover country boundaries, suffixes, named places and second numbers" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let dump = capillary.fixture.dump()
-        // More than one byte between entries in different countries.
-        let area = capillary.fixture.area("Aachen", "", "", "52062").replace("\"street\":\"@\",", "")
-        for i in 0..180 {
-            dump.push(capillary.fixture.place(500 + i, "place", "village", "city", "0.4", "\"name\":{\"name\":\"Ort $i\"},$area", "6.1", "50.7"))
-        }
-        let czech = capillary.fixture.area("Praha", "", "Praha", "11000").replace("\"de\"", "\"cz\"").replace("@", "Dlouhá")
-        for pair in [(701u64, "727/39"), (702u64, "6"), (703u64, "6a"), (704u64, "0"), (705u64, "16384")] {
-            dump.push(capillary.fixture.place(pair.0, "building", "yes", "house", "0.0", "\"housenumber\":\"${pair.1}\",$czech", "14.4", "50.0801"))
-        }
-        dump.push(capillary.fixture.place(706, "amenity", "cafe", "house", "0.0", "\"name\":{\"name\":\"Bistro\"},\"housenumber\":\"1.2\",$czech", "14.4", "50.0801"))
-        let _ = capillary.build.build_from_text(std.bytes.of_str(dump), "test.geo")?
-        let d = std.sys.Fs.read("test.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        assert db.l.docs > 180
-        for value in [0u32, 3u32, 6u32, 12u32, 39u32, 727u32, 16384u32, 9999u32] {
-            s.second.reset(db.l.docs)
-            mark_numbers(db, capillary.index.number_list(value), mut s)
-            let hits: u64 = 0
-            for i in 0..db.l.docs {
-                let marked = s.second.has(i)
-                if !db.has(i.to_u32()) {
-                    assert !marked
-                    continue
-                }
-                let doc = db.entry(i.to_u32())
-                let expected = false
-                for h in doc.first_house..doc.first_house + doc.houses {
-                    if db.house_value(h) == value { expected = true }
-                }
-                if doc.number != 0 {
-                    let text = db.string(doc.number)
-                    if (value == 3 && std.bytes.eq(text, b"3")) || (value == 12 && std.bytes.eq(text, b"1.2")) { expected = true }
-                }
-                assert expected == marked
-                if marked { hits += 1 }
+        let pt = "Praça Antonio Fogaça Bloco 5, Barcelos, Vila Boa e Vila Frescainha (São Martinho e São Pedro), Portugal"
+        search(db, std.bytes.of_str(pt), Request {}, mut s); assert !s.cut_short && s.words.len() == 17
+        let many = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"
+        search(db, std.bytes.of_str("$many seventeen eighteen nineteen twenty a b c d e f g h i j k l"), Request {}, mut s)
+        assert s.cut_short
+        for q in ["calle 53B S-73 Cr 87, Bogotá", "HD8 8JG", "206/53. S", "11 Rua 25 de "]
+        { parse_words(db, q, true, mut s); assert (typed_codes(s).0 != 0) == (q == "HD8 8JG") }
+        let (from, to) = (BitSet.new(), BitSet.new())
+        from.reset(256); to.reset(256); for id in [0u64, 60, 129, 192] { from.set(id) }
+        copy_bit_ranges([Range { from: 60, to: 130 }], from, mut to); assert to.has(60) && to.has(129) && !to.has(192)
+        s.matches.reset(256); s.matches.set(5); s.tidy()
+        assert !s.matches.has(5) && s.matches.used.is_empty() && s.matches.chunks.is_empty()
+        for q in ["六合路 35之1號, 屏東縣", "Заречная улица 35 к1, Санкт-Петербург", "1216. Sokak 2/IE, Diyarbakır"]
+        { parse_words(db, q, false, mut s); assert !s.numbers.is_empty() }
+        parse_words(db, "East 14th Place 13675, Aurora", false, mut s); assert has_five_digit(s)
+        let (dump, aa, cz) = (base(), bare(ar("Aachen", "", "", "52062")), cc_ar(ar("Praha", "", "Praha", "11000"), "cz"))
+        for i in 0..180 { dump.push(pl(500 + i, "place", "village", "city", "0.4", "${jn("Ort $i")},$aa", "6.1", "50.7")) }
+        for p in [(701u64, "727/39"), (702, "6"), (703, "6a"), (704, "0"), (705, "16384")]
+        { dump.push(hs_row(p.0, p.1, cz, "Dlouhá", "14.4", "50.0801")) }
+        let bistro = "${jn("Bistro")},\"housenumber\":\"1.2\",${on_st(cz, "Dlouhá")}"
+        dump.push(pl(706, "amenity", "cafe", "house", "0.0", bistro, "14.4", "50.0801"))
+        let dn = build_bytes(dump, "num.geo")?; let _l16 = read_l(dn)?; let dbn = mk_db(dn, _l16); assert dbn.l.docs > 180
+        for value in [0u32, 3, 6, 12, 39, 727, 16384, 9999] {
+            s.second.reset(dbn.l.docs); mark_numbers(dbn, capillary.index.number_list(value), mut s); let hits: u64 = 0
+            for i in 0..dbn.l.docs {
+                let marked = s.second.has(i); if !dbn.has(i.to_u32()) { assert !marked; continue }
+                let (doc, expected) = (dbn.entry(i.to_u32()), false)
+                for h in doc.first_house..doc.first_house + doc.houses { if dbn.house_value(h) == value { expected = true } }
+                if doc.number != 0 && ((value == 3 && std.bytes.eq(dbn.string(doc.number), b"3"))
+                    || (value == 12 && std.bytes.eq(dbn.string(doc.number), b"1.2"))) { expected = true }
+                assert expected == marked; if marked { hits += 1 }
             }
-            if value == 6 { assert hits == 3 }
-            else if value == 9999 { assert hits == 0 }
-            else { assert hits > 0 }
+            if value == 6 { assert hits == 3 } else if value == 9999 { assert hits == 0 } else { assert hits > 0 }
         }
         assert capillary.index.number_list(16384) == capillary.index.number_list(10000)
     }
 }
 
-test "long address, split postcode and unit prefix keep their distinct readings" {
+@budget(max_heap_allocs: 0)
+priv fn run_search_zero_alloc(db: capillary.index.Db, query: [u8], request: Request,
+    mut s: Searcher, mut out: std.bytes.Bytes) -> u64 needs { capillary.paging.Ahead }
+{
+    out.clear(); search(db, query, request, mut s)
+    capillary.reply.features(db, s.hits, request.lang, capillary.reply.Shape { cut_short: s.cut_short }, mut s.fetcher, mut out); s.tidy(); out.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_reverse_zero_alloc(db: capillary.index.Db, at: Point, request: Request,
+    mut rev: capillary.reverse.Scratch, mut s: Searcher, mut out: std.bytes.Bytes) -> u64 needs { capillary.paging.Ahead }
+{
+    out.clear(); capillary.reverse.nearest_with(db, at, request, mut rev, mut s.fetcher, mut s.hits)
+    capillary.reply.features(db, s.hits, request.lang, capillary.reply.Shape {}, mut s.fetcher, mut out); out.len()
+}
+
+test "steady-state forward and reverse searches allocate nothing" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let _ = capillary.build.build_from_text(std.bytes.of_str(capillary.fixture.dump()), "test.geo")?
-        let d = std.sys.Fs.read("test.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        search(db, std.bytes.of_str("Praça Antonio Fogaça Bloco 5, Barcelos, Vila Boa e Vila Frescainha (São Martinho e São Pedro), Portugal"), Request {}, mut s)
-        assert !s.cut_short
-        assert s.words.len() == 17
-        search(db, b"one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty a b c d e f g h i j k l", Request {}, mut s)
-        assert s.cut_short
-        for query in ["calle 53B S-73 Cr 87, Bogotá", "HD8 8JG", "206/53. S", "11 Rua 25 de "] {
-            s.tokens.clear()
-            let text = std.bytes.of_str(query)
-            capillary.text.tokenize(text, mut s.tokens)
-            read_words(db, text, true, mut s)
-            assert (typed_codes(s).0 != 0) == (query == "HD8 8JG")
-        }
-        let from = BitSet.new()
-        let to = BitSet.new()
-        from.reset(256)
-        to.reset(256)
-        from.set(0)
-        from.set(60)
-        from.set(129)
-        from.set(192)
-        copy_bit_ranges([Range { from: 60, to: 130 }], from, mut to)
-        assert to.has(60) && to.has(129) && !to.has(192)
-        s.matches.reset(256)
-        s.matches.set(5)
-        s.tidy()
-        assert !s.matches.has(5) && s.matches.used.is_empty() && s.matches.chunks.is_empty()
+        let a = bare(ar("Wien", "", "", "1010"))
+        let dom = "${jn("Cafe Dom")},\"housenumber\":\"2\",\"street\":\"Stephansplatz\",$a"
+        let dump = with_rows(base(), [
+            pl(10, "highway", "residential", "street", "0.3", "${jn("Stephansplatz")},$a", "16.3738", "48.2082"),
+            pl(11, "building", "yes", "house", "0.1", "\"housenumber\":\"1\",\"street\":\"Stephansplatz\",$a", "16.3739", "48.2083"),
+            pl(12, "amenity", "cafe", "house", "0.2", dom, "16.3740", "48.2081")])
+        let d = build_bytes(dump, "budget.geo")?
+        let _lb = read_l(d)?; let (db, s, rev) = (mk_db(d, _lb), Searcher.new(), capillary.reverse.Scratch.new())
+        let (out, pt) = (std.bytes.Bytes.with_capacity(4096), Point { lat: 482_082_000, lon: 163_738_000 })
+        s.fetcher.disabled = true; let req = Request { limit: 5, near: .Some(pt) }
+        search(db, b"Stephansplatz 1 Wien", req, mut s); s.tidy()
+        capillary.reverse.nearest_with(db, pt, req, mut rev, mut s.fetcher, mut s.hits)
+        assert run_search_zero_alloc(db, b"Stephansplatz 1 Wien", req, mut s, mut out) > 40
+        assert run_reverse_zero_alloc(db, pt, req, mut rev, mut s, mut out) > 40
     }
 }
 
-test "compound CJK, Russian, slash-letter and 5-digit house numbers parse cleanly" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
-        let _ = capillary.build.build_from_text(std.bytes.of_str(capillary.fixture.dump()), "test.geo")?
-        let d = std.sys.Fs.read("test.geo")?
-        let db = capillary.index.Db { d, l: capillary.index.read_layout(d)? }
-        let s = Searcher.new()
-        for q in ["六合路 35之1號, 屏東縣", "Заречная улица 35 к1, Санкт-Петербург", "1216. Sokak 2/IE, Diyarbakır"] {
-            s.tokens.clear()
-            let text = std.bytes.of_str(q)
-            capillary.text.tokenize(text, mut s.tokens)
-            read_words(db, text, false, mut s)
-            assert !s.numbers.is_empty()
+test "verify BitSet agrees with bool reference across set, mark_range, copy, collect, and reset" {
+    verify.property(seed: 91, trials: 100) { mut t =>
+        let (docs, fb, src) = (1 + t.pick(4096), BitSet.new(), BitSet.new())
+        for _round in 0..3 {
+            fb.reset(docs); let model: Vec<bool> = Vec.filled(docs, false)
+            for _op in 0..t.pick(24) {
+                match t.pick(3) {
+                    0 => { let id = t.pick(docs); fb.set(id); model[id] = true },
+                    1 => { let a = t.pick(docs); let b = a + t.pick(docs - a + 1)
+                        fb.mark_range(a.to_u32(), b.to_u32()); for i in a..b { model[i] = true } },
+                    _ => { src.reset(docs); let sm: Vec<bool> = Vec.filled(docs, false)
+                        for _k in 0..t.pick(8) { let id = t.pick(docs); src.set(id); sm[id] = true }
+                        let a = t.pick(docs); let b = a + t.pick(docs - a + 1)
+                        copy_bit_ranges([Range { from: a.to_u32(), to: b.to_u32() }], src, mut fb)
+                        if a < b { for w in a / 64..(b - 1) / 64 + 1 {
+                            for bit in 0..64 { let idx = w * 64 + bit; if idx < docs && sm[idx] { model[idx] = true } }
+                        } } },
+                }
+            }
+            for i in 0..docs { if fb.has(i) != model[i] { return false } }
+            let col: Vec<u32> = []
+            if collect_bitset_docs(fb, BitSet.new(), [], BitMask { use_req: false, inside: false }, docs + 1, mut col) {
+                col.sort_unstable(); if col != [i.to_u32() for i in 0..docs if model[i]] { return false }
+            }
+        }; true
+    }
+}
+
+@derive(Show)
+priv struct FixtureDiffCase {
+    q: str, limit: u64, kinds: u32, whole: bool, houses: bool, lang: u64,
+    has_near: bool, near_lat: i32, near_lon: i32, has_box: bool,
+}
+
+priv fn gen_fixture_query(mut t: std.Tape) -> str {
+    let pool: [view str; 16] = [
+        "Königsberger Straße", "Neue Straße", "Halle", "Halle (Saale)", "Köln", "Cologne",
+        "Hamburg", "Marburg", "Gladenbach", "Cappel", "35043", "35075", "6", "6 a", "12-14", "Café",
+    ]
+    let out = std.bytes.Bytes.new()
+    let parts = 1 + t.pick(3)
+    for i in 0..parts {
+        if i > 0 { for _sp in 0..1 + t.pick(2) { out.push_byte(' ') } }
+        let piece = std.bytes.of_str(pool[t.pick(16)])
+        let start = out.len()
+        for b in piece {
+            let ch = if t.pick(12) == 0 && b >= 'a' && b <= 'z' { b - 32 }
+                else if t.pick(12) == 0 && b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            out.push_byte(ch)
         }
-        // "East 14th Place 13675, Aurora" recognizes 13675 as a 5-digit house candidate.
-        s.tokens.clear()
-        let us = b"East 14th Place 13675, Aurora"
-        capillary.text.tokenize(us, mut s.tokens)
-        read_words(db, us, false, mut s)
-        assert has_five_digit(s)
+        if t.pick(6) == 0 && out.len() > start + 3 {
+            let pos = start + 1 + t.pick(out.len() - start - 2)
+            if out.byte(pos) < 128 && out.byte(pos + 1) < 128 {
+                let tmp = out.byte(pos); out.set(pos, out.byte(pos + 1)); out.set(pos + 1, tmp)
+            }
+        }
+    }
+    out.to_str() ?? "Halle"
+}
+
+priv fn fixture_req(inp: FixtureDiffCase, full_scan: bool) -> Request {
+    let near: Option<Point> = if inp.has_near { .Some(Point { lat: inp.near_lat, lon: inp.near_lon }) } else { .None }
+    let box: Option<capillary.dump.Bounds> = if inp.has_box {
+        .Some(capillary.dump.Bounds { west: 80_000_000, south: 500_000_000, east: 120_000_000, north: 540_000_000 })
+    } else { .None }
+    Request { limit: inp.limit, lang: inp.lang, kinds: inp.kinds, whole_name: inp.whole, houses: inp.houses, near, box, full_scan }
+}
+
+priv fn fixture_scores(db: capillary.index.Db, inp: FixtureDiffCase, full_scan: bool) -> Vec<i64> {
+    let s = Searcher.new(); s.fetcher.disabled = true
+    provide { capillary.paging.Ahead.Off } { search(db, std.bytes.of_str(inp.q), fixture_req(inp, full_scan), mut s) }
+    [h.score for h in s.hits]
+}
+
+@derive(Copy, Show) priv struct ReverseCase { lat: i32, lon: i32, limit: u64, radius_m: f64 }
+
+priv fn brute_reverse_houses(db: capillary.index.Db, inp: ReverseCase) -> Vec<(u32, u32)> {
+    let scale = capillary.geo.lon_scale(inp.lat)
+    let cutoff = inp.radius_m * inp.radius_m
+    let cands: Vec<(f64, u32, u32)> = []
+    for id in 0..db.l.docs {
+        let doc_id = id.to_u32(); if !db.has(doc_id) { continue }
+        let doc = db.doc(doc_id)
+        for h in doc.first_house..doc.first_house + doc.houses {
+            let hs = db.house(h)
+            let d2 = capillary.geo.distance_sq_scaled(inp.lat, inp.lon, hs.lat, hs.lon, scale)
+            if d2 <= cutoff { cands.push((d2, doc_id, h)) }
+        }
+        if doc.kind == capillary.dump.KIND_HOUSE && doc.houses == 0 {
+            let d2 = capillary.geo.distance_sq_scaled(inp.lat, inp.lon, doc.lat, doc.lon, scale)
+            if d2 <= cutoff { cands.push((d2, doc_id, NONE)) }
+        }
+    }
+    cands.sort_unstable_by { (a: (f64, u32, u32), b: (f64, u32, u32)) -> Ordering =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater }
+        else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    let out: Vec<(u32, u32)> = []
+    let seen_osm: Vec<u64> = []
+    for c in cands {
+        if out.len() >= inp.limit { break }
+        let osm = if c.2 != NONE { db.house(c.2).osm } else { db.doc(c.1).osm }
+        if osm != 0 && seen_osm.contains(osm) { continue }
+        if osm != 0 { seen_osm.push(osm) }
+        out.push((c.1, c.2))
+    }
+    out
+}
+
+test "verify EntryGroup, DetailsGroup, fast vs full_scan, Searcher reuse, and reverse oracle" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let d = build_bytes(base(), "verify_fixture.geo")?; let _l17 = read_l(d)?; let db = mk_db(d, _l17)
+        let (eg, dg) = (capillary.index.EntryGroup.none(), capillary.index.DetailsGroup.none())
+        for id in 0..db.l.docs {
+            let doc_id = id.to_u32(); if !db.has(doc_id) { continue }
+            let (grp, k) = (id / capillary.index.BLOCK, id % capillary.index.BLOCK)
+            if eg.grp != grp { eg.open(db, grp) }; if dg.grp != grp { dg.open(db, grp) }
+            let (e1, e2) = (db.entry(doc_id), eg.entry(db, doc_id, k))
+            let (p_lat, p_lon) = eg.point(db.d, k)
+            assert e1 == e2 && p_lat == e1.lat && p_lon == e1.lon
+            let (d1, d2) = (db.details(doc_id, e1.lat, e1.lon), dg.get(k, e1.lat, e1.lon))
+            assert d1.tag == d2.tag && d1.west == d2.west && d1.north == d2.north
+            assert d1.east == d2.east && d1.south == d2.south && dg.osm(db.d, k) == d1.osm
+        }
+        let o1 = verify.TrialOptions { seed: 73, trials: 40, shrink_replays: 2, replay: "", regress: [], name: "fixture_fast_vs_full" }
+        verify.compare(o1, { mut t => FixtureDiffCase {
+            q: gen_fixture_query(mut t), limit: 1 + t.pick(8),
+            kinds: if t.bool() { 0u32 } else { 1u32 << t.pick(9).to_u32() },
+            whole: t.bool(), houses: t.bool(), lang: t.pick(3),
+            has_near: t.pick(4) == 0, near_lat: 507_700_000 + t.pick(20_000).to_i32(),
+            near_lon: 85_800_000 + t.pick(20_000_000).to_i32(), has_box: t.pick(4) == 0,
+        } }, { inp => fixture_scores(db, inp, false) }, { inp => fixture_scores(db, inp, true) })
+
+        let o2 = verify.TrialOptions { seed: 79, trials: 30, shrink_replays: 2, replay: "", regress: [], name: "searcher_reuse" }
+        verify.compare(o2, { mut t =>
+            let seq: Vec<str> = []
+            for _i in 0..3 + t.pick(3) { seq.push(gen_fixture_query(mut t)) }
+            seq
+        }, { seq =>
+            let (s, out): (Searcher, Vec<Vec<(u32, u32, i64)>>) = (Searcher.new(), [])
+            s.fetcher.disabled = true
+            provide { capillary.paging.Ahead.Off } {
+                for q in seq {
+                    search(db, std.bytes.of_str(q), Request { limit: 5 }, mut s)
+                    out.push([(h.doc, h.house, h.score) for h in s.hits]); s.tidy()
+                }
+            }
+            out
+        }, { seq =>
+            let out: Vec<Vec<(u32, u32, i64)>> = []
+            provide { capillary.paging.Ahead.Off } {
+                for q in seq {
+                    let s = Searcher.new(); s.fetcher.disabled = true
+                    search(db, std.bytes.of_str(q), Request { limit: 5 }, mut s)
+                    out.push([(h.doc, h.house, h.score) for h in s.hits])
+                }
+            }
+            out
+        })
+
+        let house_kind = 1u32 << capillary.dump.KIND_HOUSE.to_u32()
+        let o3 = verify.TrialOptions { seed: 83, trials: 40, shrink_replays: 2, replay: "", regress: [], name: "reverse_house_oracle" }
+        verify.compare(o3, { mut t => ReverseCase {
+            lat: 507_650_000 + t.pick(200_000).to_i32(),
+            lon: 85_750_000 + t.pick(2_100_000).to_i32(),
+            limit: 1 + t.pick(6),
+            radius_m: 100.0 + t.pick(5_000).to_f64(),
+        } }, { inp =>
+            let (hits, f, r): (Vec<Hit>, capillary.paging.Fetcher, capillary.reverse.Scratch) =
+                ([], capillary.paging.Fetcher.new(), capillary.reverse.Scratch.new())
+            provide { capillary.paging.Ahead.Off } {
+                capillary.reverse.nearest_with(db, Point { lat: inp.lat, lon: inp.lon },
+                    Request { limit: inp.limit, radius_m: inp.radius_m, kinds: house_kind }, mut r, mut f, mut hits)
+            }
+            assert hits.len() <= inp.limit
+            let (scale, prev): (f64, f64) = (capillary.geo.lon_scale(inp.lat), 0.0)
+            for h in hits {
+                let (hlat, hlon) = if h.house != NONE { let hs = db.house(h.house); (hs.lat, hs.lon) }
+                    else { let doc = db.doc(h.doc); (doc.lat, doc.lon) }
+                let d2 = capillary.geo.distance_sq_scaled(inp.lat, inp.lon, hlat, hlon, scale)
+                assert d2 + 1.0e-6 >= prev; prev = d2
+            }
+            [(h.doc, h.house) for h in hits]
+        }, { inp => brute_reverse_houses(db, inp) })
+    }
+}
+
+test "reverse longitude scaling, radius vs ranking penalty, and long winding street geometry" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let mb = capillary.fixture.mar("35043")
+        let rows: Vec<str> = [
+            // 1. East-west street ~10 m north of (50.7780, 8.7750)
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"501\",\"object_type\":\"W\",\"object_id\":501,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"Near Street\"},${capillary.fixture.bare(mb)},\"centroid\":[8.7750,50.77809],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.7740,50.77809],[8.7760,50.77809]]}}]}\n",
+            // 2. North-south street ~150 m east of (50.7780, 8.7750) (previously underestimated ~90x as ~1.7 m)
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"502\",\"object_type\":\"W\",\"object_id\":502,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"East Street\"},${capillary.fixture.bare(mb)},\"centroid\":[8.77713,50.7780],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.77713,50.7770],[8.77713,50.7790]]}}]}\n",
+            // 3. Footway (25 m ranking penalty) directly under (50.7850, 8.7750)
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"503\",\"object_type\":\"W\",\"object_id\":503,\"osm_key\":\"highway\",\"osm_value\":\"footway\",\"address_type\":\"street\",\"importance\":0.01,\"name\":{\"name\":\"Close Path\"},${capillary.fixture.bare(mb)},\"centroid\":[8.7750,50.7850],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.7745,50.7850],[8.7755,50.7850]]}}]}\n",
+            // 4. Waterway (30 m ranking penalty) directly under (50.7900, 8.7750)
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"504\",\"object_type\":\"W\",\"object_id\":504,\"osm_key\":\"waterway\",\"osm_value\":\"stream\",\"address_type\":\"other\",\"importance\":0.01,\"name\":{\"name\":\"Close Creek\"},${capillary.fixture.bare(mb)},\"centroid\":[8.7750,50.7900]}]}\n",
+            // 5. House 26 m north + street 22 m north of (50.7800, 8.7850): house beats penalized street across 25 m ring
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"505\",\"object_type\":\"W\",\"object_id\":505,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"Ring Street\"},${capillary.fixture.bare(mb)},\"centroid\":[8.7850,50.780198],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.7845,50.780198],[8.7855,50.780198]]}}]}\n",
+            capillary.fixture.hs_row(506, "1", mb, "Ring Street", "8.7850", "50.780234"),
+        ]
+        // 6. Long winding street with 70 alternating bends (past old 48-point truncation limit)
+        let coords = ""
+        for i in 0..70 {
+            if i > 0 { coords.push(",") }
+            let lon_u = 87_900_000 + i * 3_000
+            let lat_u = 507_800_000u64 + if i % 2 == 0 { 0u64 } else { 4_000u64 }
+            coords.push("[${lon_u / 10_000_000}.${lon_u % 10_000_000},${lat_u / 10_000_000}.${lat_u % 10_000_000}]")
+        }
+        rows.push("{\"type\":\"Place\",\"content\":[{\"place_id\":\"507\",\"object_type\":\"W\",\"object_id\":507,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"Winding Road\"},${capillary.fixture.bare(mb)},\"centroid\":[8.8000,50.7802],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[${coords}]}}]}\n")
+
+        let d = build_bytes(capillary.fixture.with_rows(capillary.fixture.header(), rows), "rev_fixes.geo")?
+        let _l18 = read_l(d)?; let db = mk_db(d, _l18)
+        let (sc, f, hits) = (capillary.reverse.Scratch.new(), capillary.paging.Fetcher.disabled(), Vec.new<Hit>())
+
+        // (a) East-west longitude scaling: Near Street (10 m north) beats East Street (150 m east); 50 m radius excludes East Street
+        capillary.reverse.nearest_with(db, Point { lat: 507_780_000, lon: 87_750_000 }, Request { limit: 5, radius_m: 50.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Near Street")
+
+        // (b) Radius filtering ignores ranking penalties: 3 m search finds street, footway, and waterway directly beneath query
+        capillary.reverse.nearest_with(db, Point { lat: 507_780_900, lon: 87_750_000 }, Request { limit: 1, radius_m: 3.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Near Street")
+
+        capillary.reverse.nearest_with(db, Point { lat: 507_850_000, lon: 87_750_000 }, Request { limit: 1, radius_m: 3.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Close Path")
+
+        capillary.reverse.nearest_with(db, Point { lat: 507_900_000, lon: 87_750_000 }, Request { limit: 1, radius_m: 3.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Close Creek")
+
+        // (c) Ring early-stop uses penalized key: house at 26 m beats street at 22 m (22 + 5 = 27 m > 26 m)
+        capillary.reverse.nearest_with(db, Point { lat: 507_800_000, lon: 87_850_000 }, Request { limit: 1, radius_m: 100.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && hits[0].house != NONE
+
+        // (d) Long winding street: vertex 65 (past old 48-point limit) is preserved and matched within 3 m
+        let (v65_lon, v65_lat) = (87_900_000i32 + 65 * 3_000, 507_800_000i32 + 4_000)
+        capillary.reverse.nearest_with(db, Point { lat: v65_lat, lon: v65_lon }, Request { limit: 1, radius_m: 3.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db, db.doc(hits[0].doc).names, 0), b"Winding Road")
+
+        // (e) Street-geometry origin rounding: centroid with raw 1e-7 remainder >= 50 (e.g. .xx960) stays aligned within 1 m
+        let r2 = [
+            "{\"type\":\"Place\",\"content\":[{\"place_id\":\"508\",\"object_type\":\"W\",\"object_id\":508,\"osm_key\":\"highway\",\"osm_value\":\"residential\",\"address_type\":\"street\",\"importance\":0.05,\"name\":{\"name\":\"Rounded Origin Way\"},${capillary.fixture.bare(mb)},\"centroid\":[8.775096,50.778096],\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.774500,50.778096],[8.775500,50.778096]]}}]}\n",
+        ]
+        let d2 = build_bytes(capillary.fixture.with_rows(capillary.fixture.header(), r2), "rev_origin.geo")?
+        let _l19 = read_l(d2)?; let db2 = mk_db(d2, _l19)
+        capillary.reverse.nearest_with(db2, Point { lat: 507_781_000, lon: 87_750_000 }, Request { limit: 1, radius_m: 1.0 }, mut sc, mut f, mut hits)
+        assert hits.len() == 1 && std.bytes.eq(capillary.index.display_name(db2, db2.doc(hits[0].doc).names, 0), b"Rounded Origin Way")
+    }
+}
+
+test "reverse finds the nearest street in a cell crossed between vertices" {
+    let area = bare(mar("35043"))
+    let diag = "\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.0001,50.0019],[8.00205,50.0038]]}"
+    let side = "\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[8.0008,50.00295],[8.0013,50.00295]]}"
+    let dump = with_rows(hdr(), [
+        pl(1, "highway", "residential", "street", "0.05", "${jn("Diagonal Road")},$area,$diag", "8.001075", "50.00285"),
+        pl(2, "highway", "residential", "street", "0.05", "${jn("Side Road")},$area,$side", "8.00105", "50.00295")])
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let d = build_bytes(dump, "diagonal.geo")?; let l = read_l(d)?; let db = mk_db(d, l)
+        let (s, r) = (Searcher.new(), capillary.reverse.Scratch.new())
+        let pt = Point { lat: 500_028_500, lon: 80_010_750 }
+        for radius in [3.0f64, 1000.0] {
+            capillary.reverse.nearest_with(db, pt, Request { limit: 1, radius_m: radius }, mut r, mut s.fetcher, mut s.hits)
+            assert s.hits.len() == 1
+            assert std.bytes.eq(capillary.index.display_name(db, db.doc(s.hits[0].doc).names, 0), b"Diagonal Road")
+        }
+    }
+}
+
+test "dense house blocks use the short distance across the date line in both directions" {
+    let a = mar("35043")
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        for sign in [-1i32, 1] {
+            let prefix = if sign > 0 { "-" } else { "" }
+            let dump = with_rows(hdr(), [st_row(1, "Ocean Road", a, "${prefix}179.99990", "0.001"),
+                hs_row(2, "12", a, "Ocean Road", "${prefix}179.99990", "0.001"),
+                hs_row(3, "14", a, "Ocean Road", "${prefix}179.99989", "0.001"),
+                hs_row(4, "16", a, "Ocean Road", "${prefix}179.99988", "0.001")])
+            let d = build_bytes(dump, "date.geo")?; let l = read_l(d)?; let db = mk_db(d, l)
+            let (s, r) = (Searcher.new(), capillary.reverse.Scratch.new())
+            let pt = Point { lat: 10_000, lon: sign * 1_799_999_000 }
+            let req = Request { limit: 5, radius_m: 30.0, kinds: 1 }
+            capillary.reverse.nearest_with(db, pt, req, mut r, mut s.fetcher, mut s.hits)
+            assert s.hits.len() == 3
+            assert std.bytes.eq(db.string(db.house(s.hits[0].house).number), b"12")
+        }
+    }
+}
+
+test "reusing a searcher across equal sized indexes refreshes terms and country ranges" {
+    let a = mar("35043")
+    let one = with_rows(hdr(), [st_row(1, "Oak Road", cc_ar(a, "fr"), "8.0", "50.0")])
+    let two = with_rows(hdr(), [st_row(1, "Oak Lane", cc_ar(a, "at"), "8.0", "50.0")])
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, capillary.paging.Ahead.Off } {
+        let d1 = build_bytes(one, "one.geo")?; let l1 = read_l(d1)?; let db1 = mk_db(d1, l1)
+        let d2 = build_bytes(two, "two.geo")?; let l2 = read_l(d2)?; let db2 = mk_db(d2, l2)
+        let (s, fresh) = (Searcher.new(), Searcher.new())
+        let req = Request { limit: 5, finished: true }
+        search(db1, b"Oak Road", req, mut s)
+        assert s.hits.len() == 1 && s.home.is_empty()
+        search(db2, b"Ln", req, mut fresh)
+        assert fresh.hits.len() == 1 && fresh.home.len() == 1
+        search(db2, b"Ln", req, mut s)
+        assert s.hits.len() == 1 && s.hits[0].score == fresh.hits[0].score
+        assert s.home.len() == 1
+        search(db1, b"Rd", req, mut s)
+        assert s.hits.len() == 1 && s.home.is_empty()
+
+        let (first, second) = (Prepared.new(db1), Prepared.new(db2))
+        second.search(db2, b"Ln", req, mut s)
+        assert s.hits.len() == 1 && s.hits[0].score == fresh.hits[0].score && s.home.len() == 1
+        first.search(db1, b"Rd", req, mut s)
+        assert s.hits.len() == 1 && s.home.is_empty()
     }
 }

@@ -1,178 +1,107 @@
-/// Where a postcode is: the middle and the bounds of all that has it in its address.
+/// Postcode centroid, bounds, and same-name place clustering.
 namespace capillary.postcode
 
-pub struct Area {
-    pub lat: i32,
-    pub lon: i32,
-    pub bounds: capillary.dump.Bounds,
-    /// How many streets and places have the postcode.
-    pub entries: u64,
-    /// One of them.
-    pub doc: u32,
-}
-
-/// The middle of some entries and the one next to it. Half of them lie closer than `metres`.
-@derive(Copy)
-pub struct Middle { pub lat: i32, pub lon: i32, pub doc: u32, pub metres: f64, pub entries: u64 }
-
-/// A postcode that is wrong on the map must not tear the area apart: what lies behind an empty stretch of about 15 km does not belong
-/// to it, in units of the map.
-priv const GAP: i64 = 1_500_000
-/// More entries than that tell nothing new.
+@derive(Copy) pub struct Area { pub lat: i32, pub lon: i32, pub bounds: capillary.dump.Bounds, pub entries: u64, pub doc: u32 }
+@derive(Copy) pub struct Middle { pub lat: i32, pub lon: i32, pub doc: u32, pub metres: f64, pub entries: u64 }
+priv const GAP: i64 = 1_500_000          // ~15 km gap splits outlier entries from bounds
 priv const MOST_ENTRIES: u64 = 20_000
+priv const ONE_PLACE_METRES: f64 = 60_000.0
 
-/// `country` as in `Request.countries`. Spaces, dashes and case in the postcode do not matter.
-pub fn find(db: capillary.index.Db, code: [u8], country: u32, mut fetcher: capillary.paging.Fetcher) -> Option<Area> needs { capillary.paging.Ahead } {
-    let land = land_of(db, country)?
-    let tokens = capillary.text.Tokens.new()
+/// Finds centroid and bounds for `code` in `country` (spaces, dashes, case ignored).
+pub fn find(
+    db: capillary.index.Db, code: [u8], country: u32, mut f: capillary.paging.Fetcher,
+) -> Option<Area> needs { capillary.paging.Ahead } {
+    let (land, tokens) = (land_of(db, country)?, capillary.text.Tokens.new())
     capillary.text.tokenize(code, mut tokens)
-    for i in 0..tokens.len() { fetcher.fetch(db.d, db.page_at(db.page_for(tokens.token(i))), capillary.index.PAGE) }
-    // The rarest part of "SW1A 2AA" leads to the fewest areas.
-    let best: Option<(u64, u64)> = .None
-    let fewest = std.u64.MAX
+    for i in 0..tokens.len() { f.fetch(db.d, db.page_at(db.page_for(tokens.token(i))), capillary.index.PAGE) }
+    let (best, fewest): (Option<(u64, u64)>, u64) = (.None, std.u64.MAX)
     for i in 0..tokens.len() {
-        let term = db.lower_term(tokens.token(i))
-        if term.to_u64() >= db.l.terms || !std.bytes.eq(db.term(term), tokens.token(i)) { return .None }
+        let (term, exact) = db.lower_term_exact(tokens.token(i)); if !exact { return .None }
         let (lo, hi) = db.sums(capillary.index.AT_RANGES, term, term + 1)
-        if hi - lo >= fewest { continue }
-        fewest = hi - lo
-        best = .Some((lo, hi))
+        if hi - lo < fewest { fewest = hi - lo; best = .Some((lo, hi)) }
     }
-    let (lo, hi) = best?
-    fetcher.fetch(db.d, db.l.spans[capillary.index.AREA_RANGES].at + lo * 8, std.num.min((hi - lo) * 8, 1 << 20))
-    let docs: Vec<u32> = []
+    let ((lo, hi), ar, docs): ((u64, u64), u64, Vec<u32>) = (best?, capillary.index.AREA_RANGES, [])
+    f.fetch(db.d, db.l.spans[ar].at + lo * 8, std.num.min((hi - lo) * 8, 1 << 20))
     for i in lo..hi {
-        for doc in std.num.max(db.u32_at(capillary.index.AREA_RANGES, i * 2), land.0)..std.num.min(db.u32_at(capillary.index.AREA_RANGES, i * 2 + 1), land.1) {
+        for doc in std.num.max(db.u32_at(ar, i * 2), land.0)..std.num.min(db.u32_at(ar, i * 2 + 1), land.1) {
             if docs.len() < MOST_ENTRIES { docs.push(doc) }
         }
     }
+    prefetch_groups(db, docs, mut f)
+    let (lats, lons, one): (Vec<i64>, Vec<i64>, u32) = ([], [], 0)
+    for doc in docs {
+        if !db.has(doc) { continue }; let e = db.entry(doc)
+        if same_code(db.text(db.area_postcode(e.area)), code) { lats.push(e.lat.to_i64()); lons.push(e.lon.to_i64()); one = doc }
+    }
+    let entries = lats.len(); if entries == 0 { return .None }
+    let ((lat, south, north), (lon, west, east)) = (middle(mut lats), middle(mut lons))
+    let bounds = capillary.dump.Bounds { west: west.to_i32(), south: south.to_i32(), east: east.to_i32(), north: north.to_i32() }
+    .Some(Area { lat: lat.to_i32(), lon: lon.to_i32(), entries, doc: one, bounds })
+}
+priv fn prefetch_groups(db: capillary.index.Db, docs: Vec<u32>, mut f: capillary.paging.Fetcher) needs { capillary.paging.Ahead } {
     let group = std.u64.MAX
     for doc in docs {
-        if doc.to_u64() / capillary.index.BLOCK == group { continue }
-        group = doc.to_u64() / capillary.index.BLOCK
-        let (at, len) = db.group(doc)
-        fetcher.fetch(db.d, at, len)
+        let g = doc.to_u64() / capillary.index.BLOCK
+        if g != group { group = g; let (at, len) = db.group(doc); f.fetch(db.d, at, len) }
     }
-    let lats: Vec<i64> = []
-    let lons: Vec<i64> = []
-    let one: u32 = 0
-    for doc in docs {
-        if !db.has(doc) { continue }
-        let e = db.entry(doc)
-        if !same_code(db.text(db.area_postcode(e.area)), code) { continue }
-        lats.push(e.lat.to_i64())
-        lons.push(e.lon.to_i64())
-        one = doc
-    }
-    if lats.is_empty() { return .None }
-    let (lat, south, north) = middle(lats)
-    let (lon, west, east) = middle(lons)
-    .Some(Area {
-        lat: lat.to_i32(), lon: lon.to_i32(), entries: lats.len(), doc: one,
-        bounds: capillary.dump.Bounds { west: west.to_i32(), south: south.to_i32(), east: east.to_i32(), north: north.to_i32() },
-    })
 }
 
-/// Entries further apart than this belong to different places of the same name.
-priv const ONE_PLACE_METRES: f64 = 60_000.0
-
-/// The places that some entries belong to, the one with the most of them first: "Springfield" is many towns, and "75015" is in Paris and in Bretten.
-/// At most `most`; what has more parts than that is one big place.
-pub fn places_of(db: capillary.index.Db, docs: Vec<u32>, most: u64, mut fetcher: capillary.paging.Fetcher) -> Vec<Middle> needs { capillary.paging.Ahead } {
-    let out: Vec<Middle> = []
-    let group = std.u64.MAX
-    for doc in docs {
-        if doc.to_u64() / capillary.index.BLOCK == group { continue }
-        group = doc.to_u64() / capillary.index.BLOCK
-        let (at, len) = db.group(doc)
-        fetcher.fetch(db.d, at, len)
-    }
-    let points: Vec<(i32, i32, u32)> = []
-    for doc in docs {
-        let e = db.entry(doc)
-        points.push((e.lat, e.lon, doc))
-    }
-    let whole = points.clone()
+/// Clusters `docs` into at most `most` distinct places (largest first); collapses to one if dispersed.
+pub fn places_of(
+    db: capillary.index.Db, docs: Vec<u32>, most: u64, mut f: capillary.paging.Fetcher,
+) -> Vec<Middle> needs { capillary.paging.Ahead } {
+    prefetch_groups(db, docs, mut f)
+    let points: Vec<(i32, i32, u32)> = [{ let e = db.entry(doc); (e.lat, e.lon, doc) } for doc in docs]
+    let (out, whole): (Vec<Middle>, Vec<(i32, i32, u32)>) = ([], points.clone())
     while !points.is_empty() && out.len() <= most {
-        let first = points[0]
-        let near: Vec<(i32, i32, u32)> = []
-        let others: Vec<(i32, i32, u32)> = []
-        for x in points { if capillary.geo.distance(first.0, first.1, x.0, x.1) <= ONE_PLACE_METRES { near.push(x) } else { others.push(x) } }
-        out.push(middle_of(near))
-        points = move others
+        let (first, near, others): ((i32, i32, u32), Vec<(i32, i32, u32)>, Vec<(i32, i32, u32)>) = (points[0], [], [])
+        for x in points {
+            if capillary.geo.distance(first.0, first.1, x.0, x.1) <= ONE_PLACE_METRES { near.push(x) } else { others.push(x) }
+        }
+        out.push(middle_of(near)); points = move others
     }
     if out.len() > most && out[0].entries * 2 < whole.len() { return [middle_of(whole)] }
-    out.sort_unstable_by { (a: Middle, b: Middle) -> Ordering => if a.entries == b.entries { a.doc.cmp(b.doc) } else { b.entries.cmp(a.entries) } }
-    out.truncate(most)
-    out
+    out.sort_unstable_by { a, b => if a.entries == b.entries { a.doc.cmp(b.doc) } else { b.entries.cmp(a.entries) } }
+    out.truncate(most); out
 }
-
 priv fn middle_of(points: Vec<(i32, i32, u32)>) -> Middle {
-    let lats: Vec<i64> = []
-    let lons: Vec<i64> = []
+    let (lats, lons): (Vec<i64>, Vec<i64>) = ([x.0.to_i64() for x in points], [x.1.to_i64() for x in points])
+    let (lat, lon) = (middle(mut lats).0.to_i32(), middle(mut lons).0.to_i32())
+    let (least, next, far): (f64, u32, Vec<i64>) = (std.f64.INFINITY, 0, [])
     for x in points {
-        lats.push(x.0.to_i64())
-        lons.push(x.1.to_i64())
+        let m = capillary.geo.distance(lat, lon, x.0, x.1); far.push(m.to_i64()); if m < least { least = m; next = x.2 }
     }
-    let lat = middle(lats).0.to_i32()
-    let lon = middle(lons).0.to_i32()
-    let least = std.f64.INFINITY
-    let next: u32 = 0
-    let far: Vec<i64> = []
-    for x in points {
-        let metres = capillary.geo.distance(lat, lon, x.0, x.1)
-        far.push(metres.to_i64())
-        if metres < least {
-            least = metres
-            next = x.2
-        }
-    }
-    far.sort_unstable_by { (a: i64, b: i64) -> Ordering => a.cmp(b) }
-    Middle { lat, lon, doc: next, metres: far[far.len() / 2].to_f64(), entries: points.len() }
+    far.sort_unstable(); Middle { lat, lon, doc: next, metres: far[far.len() / 2].to_f64(), entries: points.len() }
 }
-
-/// The median, and how far one gets from it to both sides without a gap.
-priv fn middle(values: Vec<i64>) -> (i64, i64, i64) {
-    let sorted = values.clone()
-    sorted.sort_unstable_by { (a: i64, b: i64) -> Ordering => a.cmp(b) }
-    let mid = sorted.len() / 2
-    let first = mid
-    let last = mid
-    while first > 0 && sorted[first] - sorted[first - 1] <= GAP { first -= 1 }
-    while last + 1 < sorted.len() && sorted[last + 1] - sorted[last] <= GAP { last += 1 }
-    (sorted[mid], sorted[first], sorted[last])
+priv fn middle(mut values: Vec<i64>) -> (i64, i64, i64) {
+    values.sort_unstable()
+    let (mid, first, last) = (values.len() / 2, values.len() / 2, values.len() / 2)
+    while first > 0 && values[first] - values[first - 1] <= GAP { first -= 1 }
+    while last + 1 < values.len() && values[last + 1] - values[last] <= GAP { last += 1 }
+    (values[mid], values[first], values[last])
 }
-
 priv fn land_of(db: capillary.index.Db, country: u32) -> Option<(u32, u32)> {
-    for i in 0..db.l.spans[capillary.index.COUNTRIES].len / (capillary.index.COUNTRY_WORDS * 4) {
-        let row = i * capillary.index.COUNTRY_WORDS
-        if db.u32_at(capillary.index.COUNTRIES, row) == country { return .Some((db.u32_at(capillary.index.COUNTRIES, row + 1), db.u32_at(capillary.index.COUNTRIES, row + 2))) }
+    let (s, w) = (capillary.index.COUNTRIES, capillary.index.COUNTRY_WORDS)
+    for i in 0..db.country_count() {
+        if db.u32_at(s, i * w) == country { return .Some((db.u32_at(s, i * w + 1), db.u32_at(s, i * w + 2))) }
     }
     .None
 }
-
-/// "922 03" is "92203", "sw1a2aa" is "SW1A 2AA".
 priv fn same_code(a: [u8], b: [u8]) -> bool {
-    let i: u64 = 0
-    let k: u64 = 0
+    let (i, k) = (0u64, 0u64)
     loop {
         while i < a.len() && (a[i] == ' ' || a[i] == '-') { i += 1 }
         while k < b.len() && (b[k] == ' ' || b[k] == '-') { k += 1 }
         if i == a.len() || k == b.len() { return i == a.len() && k == b.len() }
         if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[k]) { return false }
-        i += 1
-        k += 1
+        i += 1; k += 1
     }
 }
-
 test "the middle ignores what lies far away" {
-    let (mid, first, last) = middle([500_000_000i64, 500_010_000, 500_020_000, 500_040_000, 700_000_000])
-    assert mid == 500_020_000 && first == 500_000_000 && last == 500_040_000
+    let v: Vec<i64> = [500_000_000, 500_010_000, 500_020_000, 500_040_000, 700_000_000]
+    assert middle(mut v) == (500_020_000, 500_000_000, 500_040_000)
 }
-
 test "postcodes are the same with and without spaces" {
-    assert same_code(b"922 03", b"92203")
-    assert same_code(b"SW1A 2AA", b"sw1a2aa")
-    assert !same_code(b"92203", b"9220")
-    assert !same_code(b"1016", b"1016 DV")
+    assert same_code(b"922 03", b"92203") && same_code(b"SW1A 2AA", b"sw1a2aa")
+    assert !same_code(b"92203", b"9220") && !same_code(b"1016", b"1016 DV")
 }

@@ -41,13 +41,19 @@ Measured on a dedicated Hetzner Cloud CCX33 (4 dedicated AMD EPYC-Milan vCPUs pe
 
 ## Quick start
 
-Use x86-64 Linux with Docker Engine, Bash and curl. Run these commands from the repository root.
+Use x86-64 Linux with Blood `0.0.30` (or Docker Engine), Bash and curl. Run these commands from the repository root.
 This example builds a small Luxembourg index from OpenStreetMap. It needs no account or API key.
 
 ```sh
-docker build -t capillary-blood:0.0.23 container
-./run.sh --net blood pkg fetch
+# With a local Blood 0.0.30 install (no Docker daemon needed for compilation):
+(cd src && blood pkg fetch)
 ./build-programs.sh
+
+# Or inside the pinned compiler container (buildable with bpack or Docker):
+# bpack build -t capillary-blood:0.0.30 container   # or: docker build -t capillary-blood:0.0.30 container
+# ./run.sh --net blood pkg fetch
+# CAPILLARY_USE_DOCKER=1 ./build-programs.sh
+
 ./build-index.sh europe/luxemburg lux lu
 ```
 
@@ -95,14 +101,17 @@ optional address registers (`19.1 GB` final index; `build-index.sh` caps the bui
 for regional builds, coverage and attribution.
 
 > [!NOTE]
-> Version 0.14.0 uses index format 13 (unchanged from 0.13.0 — existing format-13 indexes work without rebuilding).
-> If upgrading from `0.12.0` or earlier, **rebuild older indexes** with the matching importer before upgrading the server.
+> Capillary uses index format 14 (see [index format](docs/index-format.md)). **Rebuild older indexes** with the matching importer before upgrading the server.
 
-From a clean Git checkout, `./build-image.sh` builds a minimal server image tagged with the commit ID
-(with `MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072` baked in so freed search
-buffers return immediately to Linux). Run it with the index mounted read-only and a private state
-directory writable by UID `10001` (`serve.sh` starts 2 processes × `<loops>` workers — e.g. `2` for
-4 vCPUs):
+From a clean Git checkout, `./build-image.sh` builds a minimal OCI server image tagged with the
+commit ID using [bpack](https://github.com/anomalyco/bpack) by default (no Docker daemon required;
+falls back to Docker if `bpack` is not installed, or set `CAPILLARY_BUILDER=docker`). Pass extra
+`bpack` flags directly — e.g. `./build-image.sh -o type=oci,dest=capillary.tar` to export an OCI
+archive (loadable via `docker load < capillary.tar` or `podman load < capillary.tar`), or `--push`
+to publish to a registry. `MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072` are
+baked in so freed search buffers return immediately to Linux. Run it with the index mounted
+read-only and a private state directory writable by UID `10001` (`serve.sh` starts 2 processes ×
+`<loops>` workers — e.g. `2` for 4 vCPUs):
 
 ```sh
 docker run -d --restart unless-stopped -p 127.0.0.1:2322:2322 \

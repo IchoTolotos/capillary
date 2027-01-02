@@ -1,74 +1,51 @@
-/// Stores each distinct byte string once and gives it a number.
+/// Stores each distinct byte string once and gives it a number (0 is always "").
 namespace capillary.intern
 
-pub struct Interner {
-    priv bytes: std.bytes.Bytes,
-    priv ends: Vec<u64>,
-    priv hashes: Vec<u32>,
-    /// Open addressing, id + 1; 0 is free. Length is a power of two.
-    priv slots: Vec<u32>,
-}
+pub struct Interner { priv bytes: std.bytes.Bytes, priv ends: Vec<u64>, priv hashes: Vec<u64>, priv slots: Vec<u32> }
 
-/// Number 0 is always the empty string.
 pub fn Interner.new(slots: u64) -> Interner {
-    let it = Interner {
-        bytes: std.bytes.Bytes.with_capacity(slots * 8),
-        ends: Vec.with_capacity(slots / 2),
-        hashes: Vec.with_capacity(slots / 2),
-        slots: Vec.filled(slots, 0u32),
-    }
+    let it = Interner { bytes: std.bytes.Bytes.with_capacity(slots * 8), ends: Vec.with_capacity(slots / 2), hashes: Vec.with_capacity(slots / 2), slots: Vec.filled(slots, 0u32) }
     let _ = it.add(b"")
     it
 }
 
 pub fn Interner.len(it: Interner) -> u64 { it.ends.len() }
 
+@inline
 pub fn Interner.at(it: Interner, id: u32) -> [u8] {
     let i = id.to_u64()
-    let lo = if i == 0 { 0 } else { it.ends[i - 1] }
-    let hi = it.ends[i]
-    it.bytes.view_range(lo, hi)
+    it.bytes.view_range(if i == 0 { 0 } else { it.ends[i - 1] }, it.ends[i])
 }
 
-pub fn Interner.find(it: Interner, s: [u8]) -> Option<u32> {
-    let mask = it.slots.len() - 1
-    let h = capillary.text.hash(s)
-    let slot = h & mask
+@inline
+priv fn probe(it: Interner, s: [u8], h: u64) -> (u64, Option<u32>) {
+    let (mask, slot) = (it.slots.len() - 1, h & (it.slots.len() - 1))
     loop {
         let held = it.slots[slot]
-        if held == 0 { break .None }
+        if held == 0 { break (slot, .None) }
         let id = held - 1
-        if it.hashes[id.to_u64()] == (h >> 32).to_u32() && std.bytes.eq(it.at(id), s) { break .Some(id) }
+        if it.hashes[id.to_u64()] == h && std.bytes.eq(it.at(id), s) { break (slot, .Some(id)) }
         slot = (slot + 1) & mask
     }
 }
+
+pub fn Interner.find(it: Interner, s: [u8]) -> Option<u32> { probe(it, s, capillary.text.hash(s)).1 }
 
 pub fn Interner.add(mut it: Interner, s: [u8]) -> u32 {
     if (it.ends.len() + 1) * 2 > it.slots.len() { it.grow() }
-    let mask = it.slots.len() - 1
     let h = capillary.text.hash(s)
-    let slot = h & mask
-    loop {
-        let held = it.slots[slot]
-        if held == 0 { break }
-        let id = held - 1
-        if it.hashes[id.to_u64()] == (h >> 32).to_u32() && std.bytes.eq(it.at(id), s) { return id }
-        slot = (slot + 1) & mask
-    }
+    let (slot, found) = probe(it, s, h)
+    if found is .Some(id) { return id }
     let id = it.ends.len().to_u32()
-    it.bytes.push_bytes(s)
-    it.ends.push(it.bytes.len())
-    it.hashes.push((h >> 32).to_u32())
-    it.slots[slot] = id + 1
+    it.bytes.push_bytes(s); it.ends.push(it.bytes.len()); it.hashes.push(h); it.slots[slot] = id + 1
     id
 }
 
 priv fn Interner.grow(mut it: Interner) {
-    let size = it.slots.len() * 2
-    let mask = size - 1
-    let next: Vec<u32> = Vec.filled(size, 0u32)
+    let mask = it.slots.len() * 2 - 1
+    let next = Vec.filled(mask + 1, 0u32)
     for i in 0..it.ends.len() {
-        let slot = capillary.text.hash(it.at(i.to_u32())) & mask
+        let slot = it.hashes[i] & mask
         while next[slot] != 0 { slot = (slot + 1) & mask }
         next[slot] = i.to_u32() + 1
     }

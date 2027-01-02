@@ -1,68 +1,40 @@
-/// One test for every known compiler bug that could touch this code. Each shows the wrong result if
-/// the bug is present in the way we write code. Bug numbers refer to github.com/anomalyco/blood.
+/// Regression tests for compiler bugs (github.com/anomalyco/blood) that could affect our idioms.
 namespace capillary.compiler_bugs
 
-/// #917: `f(v, g(mut v))` lets `f` see the change made by `g`. We never pass a value and its change in
-/// one call; this is the form we use instead.
-test "917: reading before changing in two steps" {
-    let v: Vec<u64> = [1, 2]
-    let before = v.len()
-    v.push(3)
-    assert before == 2
-    assert v.len() == 3
-}
-
 @derive(Copy) struct ErrA {}
-
 priv fn may_fail(no: bool) -> u64 fails { ErrA } { if no { fail ErrA {} } else { 10 } }
+priv const TABLE: [[u8; 3]; 2] = [b"abc", b"xyz"]
 
-/// #5452: `r?` inside `try` leaves the function if the function returns a `Result`. None of our
-/// functions returns a `Result`; they use `fails`.
+test "917: reading before changing in two steps" {
+    let v: Vec<u64> = [1, 2]; let before = v.len(); v.push(3); assert before == 2 && v.len() == 3
+}
+
 test "5452: a caught failure stays in its try block" {
-    let r = try may_fail(true)
-    let v = try { r? + may_fail(false)? } catch { ErrA {} => 99 }
-    assert v == 99
+    let r = try may_fail(true); assert (try { r? + may_fail(false)? } catch { ErrA {} => 99 }) == 99
 }
 
-/// #2786: `f32` array literals. We use whole numbers and `f64` only.
 test "2786: arrays built from computed values keep their slots" {
-    let a: f64 = 2.0 / (3.0 - 1.0)
-    let b: f64 = 2.0 / (100.0 - 0.5)
-    let m: [f64; 6] = [a, 0.0, b, 0.0, a, b]
-    assert m[0] == a && m[2] == b && m[4] == a && m[5] == b
-    let w: [i32; 4] = [0, 0, 0, 0]
+    let (a, b): (f64, f64) = (2.0 / (3.0 - 1.0), 2.0 / (100.0 - 0.5))
+    let (m, w): ([f64; 6], [i32; 4]) = ([a, 0.0, b, 0.0, a, b], [0, 0, 0, 0])
     for i in 0..4 { w[i] = capillary.dump.degrees(i.to_f64()) }
-    assert w[0] == 0 && w[1] == 10_000_000 && w[3] == 30_000_000
+    assert m[0] == a && m[2] == b && m[4] == a && m[5] == b && w[0] == 0 && w[1] == 10_000_000 && w[3] == 30_000_000
 }
 
-/// #5180: comparisons of refined types ignore their own rules. We compare plain numbers.
 test "5180: hits are ordered by score, then by number" {
     let s: Vec<(u64, u64)> = [(3, 1), (1, 2), (2, 0)]
     s.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) }
     assert s[0].0 == 1 && s[1].0 == 2 && s[2].0 == 3
 }
 
-/// #3996: `v[i] + f()?` skips the bounds check on `v[i]` when `f` fails. The failure must still arrive.
 test "3996: a failure after an index read is not lost" {
-    let v: Vec<u64> = [5]
-    let got = try {
-        let first = v[0]
-        first + may_fail(true)?
-    } catch { ErrA {} => 7 }
-    assert got == 7
+    let v: Vec<u64> = [5]; assert (try { let first = v[0]; first + may_fail(true)? } catch { ErrA {} => 7 }) == 7
 }
 
-priv const TABLE: [[u8; 3]; 2] = [b"abc", b"xyz"]
-
-/// #1079: a view of an element of a constant array.
 test "1079: constant tables read the same every time" {
-    for _i in 0..100 { assert std.bytes.eq(TABLE[1], b"xyz") }
-    assert std.bytes.eq(TABLE[0], b"abc")
+    for _i in 0..100 { assert std.bytes.eq(TABLE[1], b"xyz") }; assert std.bytes.eq(TABLE[0], b"abc")
 }
 
-/// #1770: `a <= 0.0 || b <= 0.0` can be folded wrongly in release builds.
 test "1770: distances of zero length lines" {
-    let p: Vec<i32> = [500000000, 80000000, 500000000, 80000000]
-    let d = capillary.geo.line_distance(500000000, 80000000, capillary.geo.lon_scale(500000000), p)
-    assert d == 0.0
+    let p: [i32; 4] = [500000000, 80000000, 500000000, 80000000]
+    assert capillary.geo.line_distance(500000000, 80000000, capillary.geo.lon_scale(500000000), p) == 0.0
 }
